@@ -22,7 +22,8 @@ static CONSUMER: AtomicU64 = AtomicU64::new(INVALID);
 
 thread_local! {
     // ProcessTrace delivers every event on its own thread, so no locking is needed.
-    static INSPECTOR: RefCell<Option<Inspector>> = const { RefCell::new(None) };
+    // The inspector is created on the first event.
+    static INSPECTOR: RefCell<Inspector> = RefCell::new(Inspector::default());
 }
 
 // ETW writes the session name into the space following its properties.
@@ -77,11 +78,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let (name, path, metadata) = if property(event, w!("ImageName"), bytes) {
         let end = image.iter().position(|&c| c == 0).unwrap_or(image.len());
         let native = String::from_utf16_lossy(&image[..end]);
-        let (path, metadata) = INSPECTOR.with_borrow_mut(|inspector| {
-            inspector
-                .get_or_insert_with(Inspector::default)
-                .lookup(&native)
-        });
+        let (path, metadata) = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(&native));
         let name = path.rsplit('\\').next().unwrap_or_default().to_owned();
         (name, path, metadata)
     } else {
@@ -101,7 +98,8 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
             value.replace(|c: char| c.is_control(), " ")
         }
     };
-    let optional = |value: Option<String>| field(&value.unwrap_or_default());
+    // Metadata text is already cleaned and never empty.
+    let optional = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
     let line = [
         u32::from_le_bytes(pid).to_string(),
         field(&name),

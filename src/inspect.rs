@@ -13,9 +13,9 @@ use std::{
 use windows::{
     Win32::Storage::FileSystem::{
         FILE_VER_GET_NEUTRAL, GetDriveTypeW, GetFileVersionInfoExW, GetFileVersionInfoSizeExW,
-        GetLogicalDrives, QueryDosDeviceW, VS_FIXEDFILEINFO, VerQueryValueW,
+        GetLogicalDrives, QueryDosDeviceW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO, VerQueryValueW,
     },
-    core::PCWSTR,
+    core::HSTRING,
 };
 
 const CACHE_CAPACITY: usize = 512;
@@ -25,15 +25,15 @@ const MAX_TEXT: usize = 256;
 
 /// Where an ETW image name points and whether it may be inspected.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Location {
-    pub display: String,
+struct Location {
+    path: String,
     /// Set only for drive-letter paths on local (non-network) volumes.
-    pub local: Option<String>,
+    local: bool,
 }
 
 /// Maps NT device names such as `\Device\HarddiskVolume3` to local drive letters.
-#[derive(Debug, Default)]
-pub struct Devices {
+#[derive(Debug)]
+struct Devices {
     /// `(device, drive)` pairs, e.g. `("\Device\HarddiskVolume3", 'C')`.
     map: Vec<(String, char)>,
     system_root: String,
@@ -45,29 +45,30 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &text[prefix.len()..])
 }
 
+/// Returns the NT device name a drive letter currently maps to.
+fn dos_device(letter: char) -> Option<String> {
+    let mut target = [0u16; 512];
+    let len = unsafe { QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut target)) };
+    let first = target[..len as usize].split(|&c| c == 0).next()?;
+    String::from_utf16(first).ok()
+}
+
 impl Devices {
     /// Reads the current drive letters of local volumes. Network, unknown and
     /// unmounted drive types are left out so their files are never opened.
-    pub fn query() -> Self {
+    fn query() -> Self {
         let mut map = Vec::new();
         let drives = unsafe { GetLogicalDrives() };
         for (bit, letter) in ('A'..='Z').enumerate() {
             if drives & (1 << bit) == 0 {
                 continue;
             }
-            let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+            let root = HSTRING::from(format!("{letter}:\\"));
             // Removable, fixed, CD-ROM and RAM disk.
-            if !matches!(
-                unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) },
-                2 | 3 | 5 | 6
-            ) {
+            if !matches!(unsafe { GetDriveTypeW(&root) }, 2 | 3 | 5 | 6) {
                 continue;
             }
-            let name: Vec<u16> = format!("{letter}:\0").encode_utf16().collect();
-            let mut target = [0u16; 512];
-            let len = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) };
-            let first = target[..len as usize].split(|&c| c == 0).next();
-            if let Some(Ok(device)) = first.map(String::from_utf16)
+            if let Some(device) = dos_device(letter)
                 && strip_prefix_ci(&device, "\\Device\\").is_some()
             {
                 map.push((device, letter));
@@ -88,47 +89,33 @@ impl Devices {
                 .any(|&(_, d)| d.eq_ignore_ascii_case(&char::from(bytes[0])))
     }
 
-    fn drive_path(&self, path: String) -> Location {
-        let local = self.is_local_drive(&path).then(|| path.clone());
-        Location {
-            display: path,
-            local,
-        }
-    }
-
-    /// Converts an ETW (NT namespace) image name into a Win32 path.
-    pub fn resolve(&self, native: &str) -> Location {
-        let other = |display: String| Location {
-            display,
-            local: None,
-        };
+    /// Converts an NT namespace image name into a Win32 path, if it has one.
+    fn win32_path(&self, native: &str) -> Option<String> {
         let path = strip_prefix_ci(native, "\\??\\")
             .or_else(|| strip_prefix_ci(native, "\\\\?\\"))
             .unwrap_or(native);
         if let Some(rest) = strip_prefix_ci(path, "UNC\\") {
-            return other(format!("\\\\{rest}"));
-        }
-        if path.starts_with("\\\\") {
-            return other(path.into());
+            return Some(format!("\\\\{rest}"));
         }
         if let Some(rest) = strip_prefix_ci(path, "\\SystemRoot\\") {
-            return self.drive_path(format!("{}\\{rest}", self.system_root));
+            return Some(format!("{}\\{rest}", self.system_root));
         }
         for (device, letter) in &self.map {
             if let Some(rest) = strip_prefix_ci(path, device)
                 && rest.starts_with('\\')
             {
-                return self.drive_path(format!("{letter}:{rest}"));
+                return Some(format!("{letter}:{rest}"));
             }
         }
-        if path.len() >= 3 && path.as_bytes()[1] == b':' {
-            return self.drive_path(path.into());
-        }
-        other(native.into())
+        let drive = path.len() >= 3 && path.as_bytes()[1] == b':';
+        (drive || path.starts_with("\\\\")).then(|| path.into())
     }
 
-    pub fn needs_refresh(&self, native: &str) -> bool {
-        strip_prefix_ci(native, "\\Device\\").is_some() && self.resolve(native).local.is_none()
+    /// Resolves an ETW image name; only local drive paths may be inspected.
+    fn resolve(&self, native: &str) -> Location {
+        let path = self.win32_path(native).unwrap_or_else(|| native.into());
+        let local = self.is_local_drive(&path);
+        Location { path, local }
     }
 }
 
@@ -142,7 +129,7 @@ pub struct Metadata {
     pub file_version: Option<String>,
 }
 
-pub fn machine_name(machine: u16) -> String {
+fn machine_name(machine: u16) -> String {
     match machine {
         0x014c => "x86".into(),
         0x8664 => "x64".into(),
@@ -155,7 +142,7 @@ pub fn machine_name(machine: u16) -> String {
 }
 
 /// Reads the COFF machine field of a PE image without loading it.
-pub fn pe_machine(mut reader: impl Read + Seek) -> Option<u16> {
+fn pe_machine(mut reader: impl Read + Seek) -> Option<u16> {
     let mut dos = [0u8; 64];
     reader.read_exact(&mut dos).ok()?;
     if &dos[..2] != b"MZ" {
@@ -176,7 +163,7 @@ pub fn pe_machine(mut reader: impl Read + Seek) -> Option<u16> {
 }
 
 /// Trims, removes control characters and bounds untrusted resource text.
-pub fn clean(text: &str) -> Option<String> {
+fn clean(text: &str) -> Option<String> {
     let text = text.split('\0').next().unwrap_or_default();
     let cleaned: String = text
         .chars()
@@ -191,10 +178,9 @@ struct VersionBlock(Vec<u32>);
 
 impl VersionBlock {
     fn load(path: &str) -> Option<Self> {
-        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        let name = PCWSTR(wide.as_ptr());
+        let name = HSTRING::from(path);
         let mut handle = 0;
-        let size = unsafe { GetFileVersionInfoSizeExW(FILE_VER_GET_NEUTRAL, name, &mut handle) };
+        let size = unsafe { GetFileVersionInfoSizeExW(FILE_VER_GET_NEUTRAL, &name, &mut handle) };
         if size == 0 || size > MAX_VERSION_INFO {
             return None;
         }
@@ -203,7 +189,7 @@ impl VersionBlock {
         unsafe {
             GetFileVersionInfoExW(
                 FILE_VER_GET_NEUTRAL,
-                name,
+                &name,
                 None,
                 size,
                 block.as_mut_ptr().cast(),
@@ -215,13 +201,12 @@ impl VersionBlock {
 
     /// Returns the bytes of a value, checked to lie inside the block.
     fn query(&self, sub_block: &str) -> Option<&[u8]> {
-        let wide: Vec<u16> = sub_block.encode_utf16().chain([0]).collect();
         let mut pointer = std::ptr::null_mut();
         let mut len = 0u32;
         let found = unsafe {
             VerQueryValueW(
                 self.0.as_ptr().cast(),
-                PCWSTR(wide.as_ptr()),
+                &HSTRING::from(sub_block),
                 &mut pointer,
                 &mut len,
             )
@@ -261,7 +246,7 @@ impl VersionBlock {
             return None;
         }
         let info = unsafe { bytes.as_ptr().cast::<VS_FIXEDFILEINFO>().read_unaligned() };
-        (info.dwSignature == 0xfeef04bd).then_some(info)
+        (info.dwSignature == VS_FFI_SIGNATURE as u32).then_some(info)
     }
 
     fn translations(&self) -> Vec<String> {
@@ -297,9 +282,9 @@ fn dotted(high: u32, low: u32) -> String {
 }
 
 /// Reads version resource strings, falling back to the fixed version numbers.
-pub fn version_info(path: &str, metadata: &mut Metadata) {
+fn version_info(path: &str) -> Metadata {
     let Some(block) = VersionBlock::load(path) else {
-        return;
+        return Metadata::default();
     };
     let tables = block.translations();
     let text = |key: &str| {
@@ -307,10 +292,13 @@ pub fn version_info(path: &str, metadata: &mut Metadata) {
             .iter()
             .find_map(|t| block.text(&format!("\\StringFileInfo\\{t}\\{key}")))
     };
-    metadata.product = text("ProductName");
-    metadata.company = text("CompanyName");
-    metadata.product_version = text("ProductVersion");
-    metadata.file_version = text("FileVersion");
+    let mut metadata = Metadata {
+        product: text("ProductName"),
+        company: text("CompanyName"),
+        product_version: text("ProductVersion"),
+        file_version: text("FileVersion"),
+        ..Default::default()
+    };
     if let Some(fixed) = block.fixed() {
         metadata
             .product_version
@@ -319,23 +307,23 @@ pub fn version_info(path: &str, metadata: &mut Metadata) {
             .file_version
             .get_or_insert_with(|| dotted(fixed.dwFileVersionMS, fixed.dwFileVersionLS));
     }
+    metadata
 }
 
 /// Inspects a local file. Missing or malformed parts are left as `None`.
-pub fn inspect(path: &str) -> Metadata {
-    let mut metadata = Metadata {
-        arch: File::open(path).ok().and_then(pe_machine).map(machine_name),
-        ..Default::default()
-    };
-    if metadata.arch.is_some() {
-        version_info(path, &mut metadata);
+fn inspect(path: &str) -> Metadata {
+    match File::open(path).ok().and_then(pe_machine) {
+        Some(machine) => Metadata {
+            arch: Some(machine_name(machine)),
+            ..version_info(path)
+        },
+        None => Metadata::default(),
     }
-    metadata
 }
 
 /// Identifies one version of a file; any change forces a fresh read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
+struct Stamp {
     size: u64,
     modified: u64,
     created: u64,
@@ -343,7 +331,7 @@ pub struct Stamp {
 
 impl Stamp {
     /// Reads the file's attributes without following a final reparse point.
-    pub fn of(path: &str) -> Option<Self> {
+    fn of(path: &str) -> Option<Self> {
         let info = std::fs::symlink_metadata(path).ok()?;
         if !info.is_file() {
             return None;
@@ -363,14 +351,14 @@ struct Entry {
 }
 
 /// A bounded least-recently-used cache keyed by case-folded path.
-pub struct Cache {
+struct Cache {
     entries: HashMap<String, Entry>,
     capacity: usize,
     clock: u64,
 }
 
 impl Cache {
-    pub fn new(capacity: usize) -> Self {
+    fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
             capacity: capacity.max(1),
@@ -379,7 +367,7 @@ impl Cache {
     }
 
     /// Returns cached metadata when the stamp still matches, else loads it.
-    pub fn get(
+    fn get(
         &mut self,
         path: &str,
         stamp: Option<Stamp>,
@@ -440,17 +428,23 @@ impl Default for Inspector {
 
 impl Inspector {
     pub fn lookup(&mut self, native: &str) -> (String, Metadata) {
+        let mut location = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, at most every few seconds.
-        if self.devices.needs_refresh(native) && self.refreshed.elapsed() >= REFRESH_INTERVAL {
+        if !location.local
+            && self.refreshed.elapsed() >= REFRESH_INTERVAL
+            && strip_prefix_ci(native, "\\Device\\").is_some()
+        {
             self.devices = Devices::query();
             self.refreshed = Instant::now();
+            location = self.devices.resolve(native);
         }
-        let location = self.devices.resolve(native);
-        let metadata = match &location.local {
-            Some(path) => self.cache.get(path, Stamp::of(path), || inspect(path)),
-            None => Metadata::default(),
+        let Location { path, local } = location;
+        let metadata = if local {
+            self.cache.get(&path, Stamp::of(&path), || inspect(&path))
+        } else {
+            Metadata::default()
         };
-        (location.display, metadata)
+        (path, metadata)
     }
 }
 
@@ -471,15 +465,15 @@ mod tests {
 
     fn local(path: &str) -> Location {
         Location {
-            display: path.into(),
-            local: Some(path.into()),
+            path: path.into(),
+            local: true,
         }
     }
 
     fn remote(path: &str) -> Location {
         Location {
-            display: path.into(),
-            local: None,
+            path: path.into(),
+            local: false,
         }
     }
 
@@ -498,8 +492,6 @@ mod tests {
             d.resolve("\\Device\\HarddiskVolume100\\a.exe"),
             remote("\\Device\\HarddiskVolume100\\a.exe")
         );
-        assert!(d.needs_refresh("\\Device\\HarddiskVolume100\\a.exe"));
-        assert!(!d.needs_refresh("\\Device\\HarddiskVolume1\\a.exe"));
     }
 
     #[test]
@@ -535,17 +527,8 @@ mod tests {
     fn resolves_live_system_volume() {
         let root = std::env::var("SystemRoot").unwrap();
         let d = Devices::query();
-        let drive = &root[..2];
-        let name: Vec<u16> = format!("{drive}\0").encode_utf16().collect();
-        let mut target = [0u16; 512];
-        let len = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) };
-        assert!(len > 0);
-        let device = target[..len as usize].split(|&c| c == 0).next().unwrap();
-        let native = format!(
-            "{}{}\\System32\\cmd.exe",
-            String::from_utf16(device).unwrap(),
-            &root[2..]
-        );
+        let device = dos_device(root.chars().next().unwrap()).unwrap();
+        let native = format!("{device}{}\\System32\\cmd.exe", &root[2..]);
         let expected = format!("{root}\\System32\\cmd.exe");
         assert_eq!(d.resolve(&native), local(&expected));
     }
