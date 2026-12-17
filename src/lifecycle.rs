@@ -153,15 +153,10 @@ impl<C: Cleanup> Lifecycle<C> {
         let mut session = self.lock();
         if self.cancelled() {
             // A consumer closed during or just before ProcessTrace.
-            if matches!(
-                status,
-                ERROR_SUCCESS | ERROR_CANCELLED | ERROR_INVALID_HANDLE
-            ) {
+            if matches!(status, ERROR_CANCELLED | ERROR_INVALID_HANDLE) {
                 return Ok(());
             }
-            return status.ok();
-        }
-        if status == ERROR_SUCCESS {
+        } else if status == ERROR_SUCCESS {
             *session = None;
             self.cancelled.store(true, Ordering::SeqCst);
             return Err(Error::from_hresult(EXTERNAL_STOP));
@@ -178,7 +173,11 @@ impl<C: Cleanup> Lifecycle<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Arc, thread};
+    use std::{
+        sync::Barrier,
+        thread,
+        time::{Duration, Instant},
+    };
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
 
     #[derive(Default)]
@@ -244,49 +243,54 @@ mod tests {
 
     #[test]
     fn handler_waiting_during_start_stops_the_published_session() {
-        let lifecycle = Arc::new(Lifecycle::new(Fake::default()));
-        let mut handler = None;
-        let started = lifecycle
-            .start(|| {
-                // Ctrl+C arrives while StartTraceW runs under the lock.
-                let shared = Arc::clone(&lifecycle);
-                handler = Some(thread::spawn(move || shared.shutdown()));
-                while !lifecycle.cancelled() {
-                    thread::yield_now();
-                }
-                Ok(SESSION)
-            })
-            .unwrap();
-        assert!(started);
-        assert!(!lifecycle.enable(|_| panic!("enabled")).unwrap());
-        assert_eq!(lifecycle.open(|| panic!("opened")).unwrap(), None);
-        handler.unwrap().join().unwrap();
+        let lifecycle = Lifecycle::new(Fake::default());
+        thread::scope(|scope| {
+            let started = lifecycle
+                .start(|| {
+                    // Ctrl+C arrives while StartTraceW runs under the lock. The
+                    // handler must request shutdown before it waits for the lock.
+                    scope.spawn(|| lifecycle.shutdown());
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !lifecycle.cancelled() {
+                        assert!(Instant::now() < deadline, "shutdown not requested");
+                        thread::yield_now();
+                    }
+                    Ok(SESSION)
+                })
+                .unwrap();
+            assert!(started);
+            assert!(!lifecycle.enable(|_| panic!("enabled")).unwrap());
+            assert_eq!(lifecycle.open(|| panic!("opened")).unwrap(), None);
+        });
         lifecycle.shutdown();
         assert_eq!(calls(&lifecycle), (vec![], vec![SESSION]));
     }
 
     #[test]
     fn concurrent_shutdowns_clean_up_exactly_once() {
-        for _ in 0..50 {
-            let lifecycle = Arc::new(running(Fake::default()));
-            let threads: Vec<_> = (0..8)
-                .map(|i| {
-                    let lifecycle = Arc::clone(&lifecycle);
-                    thread::spawn(move || {
+        const CONTENDERS: usize = 8;
+        let lifecycles: Vec<_> = (0..50).map(|_| running(Fake::default())).collect();
+        let barrier = Barrier::new(CONTENDERS);
+        thread::scope(|scope| {
+            for i in 0..CONTENDERS {
+                let (lifecycles, barrier) = (&lifecycles, &barrier);
+                scope.spawn(move || {
+                    for lifecycle in lifecycles {
+                        // Release all contenders together on each lifecycle.
+                        barrier.wait();
                         // The callback cancels; the handler and main shut down.
                         if i % 3 == 0 {
                             lifecycle.cancel();
                         } else {
                             lifecycle.shutdown();
                         }
-                    })
-                })
-                .collect();
-            for thread in threads {
-                thread.join().unwrap();
+                    }
+                });
             }
+        });
+        for lifecycle in &lifecycles {
             lifecycle.shutdown();
-            assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![SESSION]));
+            assert_eq!(calls(lifecycle), (vec![CONSUMER], vec![SESSION]));
             assert!(lifecycle.result().is_ok());
         }
     }
