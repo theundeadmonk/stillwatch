@@ -65,7 +65,8 @@ time and last write time) and file version. The inventory column reports:
 - `new` the first time a path is launched,
 - `changed <old> -> <new>` the first time a path is launched after its file
   changed, with the old and new file versions (`-` where a version is
-  missing; plain `changed` when neither is known).
+  missing; plain `changed` when neither is known),
+- `uncached` for a path launched after the inventory is full (see below).
 
 A launch whose file is unchanged since its last report prints nothing, and its
 file is not read again beyond the stamp check. A file replaced with identical
@@ -74,9 +75,15 @@ values for all three stamp parts is treated as unchanged.
 Paths are compared case-insensitively and tracked separately, so a copy of a
 program in another folder is reported as new. A launch whose file is missing,
 unreadable or not a PE image prints nothing and leaves any earlier entry
-unchanged, so a passing read failure is never reported as new or changed. The
-inventory is never trimmed during a run, so a repeat stays silent however many
-other paths have been launched; it grows by one small entry per distinct path.
+unchanged, so a passing read failure is never reported as new or changed.
+
+The inventory holds at most 10,000 distinct paths, one small entry each. It is
+never trimmed during a run, so a tracked path stays silent when unchanged and
+is still reported when it changes, however many other paths are launched.
+When the inventory first becomes full, Stillwatch prints one warning to
+stderr. After that, every launch of an untracked path that can be inspected
+is reported as `uncached`, including repeats, and the path is not stored and
+displaces nothing.
 Nothing is stored on disk and nothing is scanned in the background: the
 inventory starts empty with each run and holds only launches seen since.
 

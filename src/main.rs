@@ -102,6 +102,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let optional = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
     let change = match change {
         Change::New => "new".to_owned(),
+        Change::Uncached => "uncached".to_owned(),
         Change::Changed {
             old: None,
             new: None,

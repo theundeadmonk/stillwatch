@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::MetadataExt,
     time::{Duration, Instant},
 };
@@ -21,6 +21,8 @@ use windows::{
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_VERSION_INFO: u32 = 1 << 20;
 const MAX_TEXT: usize = 256;
+/// Most distinct paths remembered in one session, bounding inventory memory.
+const MAX_INVENTORY: usize = 10_000;
 
 /// Where an ETW image name points and whether it may be inspected.
 #[derive(Debug, PartialEq, Eq)]
@@ -333,6 +335,8 @@ pub enum Change {
         old: Option<String>,
         new: Option<String>,
     },
+    /// A path not in the full inventory; it is reported on every launch.
+    Uncached,
 }
 
 /// A launch of a new or changed local executable.
@@ -372,16 +376,20 @@ struct Seen {
     file_version: Option<String>,
 }
 
-/// Every executable path launched this session, keyed by case-folded path.
+/// Executable paths launched this session, up to `MAX_INVENTORY`, keyed by
+/// case-folded path.
 #[derive(Default)]
 struct Inventory {
     seen: HashMap<String, Seen>,
+    warned: bool,
 }
 
 impl Inventory {
     /// Inspects a new or changed file and records it. Returns `None` for an
     /// unchanged repeat, or without recording anything when the file cannot
-    /// be inspected, so a passing failure never resets the path.
+    /// be inspected, so a passing failure never resets the path. Once full,
+    /// tracked paths are still updated, but other paths are only reported
+    /// as uncached and never stored.
     fn record(
         &mut self,
         path: &str,
@@ -389,10 +397,15 @@ impl Inventory {
         inspect: impl FnOnce() -> Option<Metadata>,
     ) -> Option<(Metadata, Change)> {
         let key = path.to_lowercase();
-        if self.seen.get(&key).is_some_and(|seen| seen.stamp == stamp) {
-            return None;
-        }
+        let tracked = match self.seen.get(&key) {
+            Some(seen) if seen.stamp == stamp => return None,
+            Some(_) => true,
+            None => self.seen.len() < MAX_INVENTORY,
+        };
         let metadata = inspect()?;
+        if !tracked {
+            return Some((metadata, Change::Uncached));
+        }
         let seen = Seen {
             stamp,
             file_version: metadata.file_version.clone(),
@@ -405,6 +418,13 @@ impl Inventory {
             None => Change::New,
         };
         Some((metadata, change))
+    }
+
+    /// Returns true only the first time the inventory is found full.
+    fn just_filled(&mut self) -> bool {
+        let first = !self.warned && self.seen.len() >= MAX_INVENTORY;
+        self.warned |= first;
+        first
     }
 }
 
@@ -445,7 +465,15 @@ impl Inspector {
         }
         // A missing or unreadable file is skipped like a failed inspection.
         let stamp = Stamp::of(&path)?;
-        let (metadata, change) = self.inventory.record(&path, stamp, || inspect(&path))?;
+        let result = self.inventory.record(&path, stamp, || inspect(&path));
+        if self.inventory.just_filled() {
+            // Never panic in the ETW callback if stderr is closed.
+            let _ = writeln!(
+                io::stderr(),
+                "Stillwatch: inventory full at {MAX_INVENTORY} paths; other new paths are reported as uncached on every launch."
+            );
+        }
+        let (metadata, change) = result?;
         Some(Launch {
             path,
             metadata,
@@ -733,21 +761,44 @@ mod tests {
     }
 
     #[test]
-    fn inventory_remembers_every_path_for_the_session() {
-        let stamp = stamp(1);
+    fn full_inventory_keeps_tracked_paths_and_reports_others_uncached() {
         let mut inventory = Inventory::default();
-        let paths: Vec<String> = (0..2000).map(|i| format!("C:\\tools\\{i}.exe")).collect();
+        let mut warnings = 0;
+        let mut record = |inventory: &mut Inventory, path: &str, stamp, version: &str| {
+            let result = inventory.record(path, stamp, || Some(self::version(version)));
+            warnings += usize::from(inventory.just_filled());
+            result.map(|(_, change)| change)
+        };
+        let paths: Vec<String> = (0..MAX_INVENTORY)
+            .map(|i| format!("C:\\tools\\{i}.exe"))
+            .collect();
         for path in &paths {
-            let (_, change) = inventory
-                .record(path, stamp, || Some(Metadata::default()))
-                .unwrap();
-            assert_eq!(change, Change::New);
+            assert_eq!(
+                record(&mut inventory, path, stamp(1), "1"),
+                Some(Change::New)
+            );
         }
-        // The inventory is never trimmed, so every repeat stays silent.
+        // Every tracked repeat stays silent and is not reinspected.
         for path in paths.iter().rev() {
-            assert_eq!(inventory.record(path, stamp, || unreachable!()), None);
+            assert_eq!(inventory.record(path, stamp(1), || unreachable!()), None);
         }
-        assert_eq!(inventory.seen.len(), paths.len());
+        // Another path is reported on each launch but never stored or evicting.
+        for _ in 0..3 {
+            assert_eq!(
+                record(&mut inventory, "C:\\extra.exe", stamp(1), "1"),
+                Some(Change::Uncached)
+            );
+        }
+        assert_eq!(inventory.record("C:\\extra.exe", stamp(1), || None), None);
+        // Tracked paths still report and record changes while full.
+        assert_eq!(
+            record(&mut inventory, &paths[0], stamp(2), "2"),
+            Some(changed("1", "2"))
+        );
+        assert_eq!(record(&mut inventory, &paths[0], stamp(2), "3"), None);
+        assert_eq!(inventory.seen.len(), MAX_INVENTORY);
+        assert!(!inventory.seen.contains_key("c:\\extra.exe"));
+        assert_eq!(warnings, 1);
     }
 
     #[test]
