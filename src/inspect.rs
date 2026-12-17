@@ -234,8 +234,10 @@ impl VersionBlock {
     fn text(&self, sub_block: &str) -> Option<String> {
         let units: Vec<u16> = self
             .query(sub_block)?
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
             .collect();
         clean(&String::from_utf16_lossy(&units))
     }
@@ -253,11 +255,13 @@ impl VersionBlock {
         let mut found: Vec<String> = self
             .query("\\VarFileInfo\\Translation")
             .unwrap_or_default()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(8)
-            .map(|c| {
-                let lang = u16::from_le_bytes([c[0], c[1]]);
-                let page = u16::from_le_bytes([c[2], c[3]]);
+            .map(|&[l0, l1, p0, p1]| {
+                let lang = u16::from_le_bytes([l0, l1]);
+                let page = u16::from_le_bytes([p0, p1]);
                 format!("{lang:04x}{page:04x}")
             })
             .collect();
