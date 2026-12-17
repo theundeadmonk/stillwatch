@@ -325,6 +325,21 @@ fn inspect(path: &str) -> Metadata {
     }
 }
 
+/// How a launch compares with this session's inventory of executables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Change {
+    /// Seen before and unchanged, or not inventoried (missing, unreadable or not local).
+    #[default]
+    None,
+    /// First launch of this path seen in the session.
+    New,
+    /// The file differs from the previous launch of this path; file versions when known.
+    Changed {
+        old: Option<String>,
+        new: Option<String>,
+    },
+}
+
 /// Identifies one version of a file; any change forces a fresh read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
@@ -354,7 +369,8 @@ struct Entry {
     used: u64,
 }
 
-/// A bounded least-recently-used cache keyed by case-folded path.
+/// A bounded least-recently-used cache keyed by case-folded path. It is also
+/// the session's executable inventory: a path evicted from it is new again.
 struct Cache {
     entries: HashMap<String, Entry>,
     capacity: usize,
@@ -370,28 +386,38 @@ impl Cache {
         }
     }
 
-    /// Returns cached metadata when the stamp still matches, else loads it.
+    /// Returns cached metadata when the stamp still matches, else loads it,
+    /// along with how the file compares with its previous launch.
     fn get(
         &mut self,
         path: &str,
         stamp: Option<Stamp>,
         load: impl FnOnce() -> Metadata,
-    ) -> Metadata {
-        let key = path.to_lowercase();
+    ) -> (Metadata, Change) {
+        // A missing or unreadable file is not reported and keeps any earlier
+        // entry, so a passing read failure never looks like a new or changed file.
         let Some(stamp) = stamp else {
-            // The file is gone or unreadable, so nothing can be validated later.
-            self.entries.remove(&key);
-            return Metadata::default();
+            return Default::default();
         };
+        let key = path.to_lowercase();
         self.clock += 1;
-        if let Some(entry) = self.entries.get_mut(&key)
-            && entry.stamp == stamp
-        {
-            entry.used = self.clock;
-            return entry.metadata.clone();
-        }
+        let previous = match self.entries.get_mut(&key) {
+            Some(entry) if entry.stamp == stamp => {
+                entry.used = self.clock;
+                return (entry.metadata.clone(), Change::None);
+            }
+            Some(entry) => Some(entry.metadata.file_version.clone()),
+            None => None,
+        };
         let metadata = load();
-        if !self.entries.contains_key(&key)
+        let change = match previous {
+            Some(old) => Change::Changed {
+                old,
+                new: metadata.file_version.clone(),
+            },
+            None => Change::New,
+        };
+        if change == Change::New
             && self.entries.len() >= self.capacity
             && let Some(oldest) = self
                 .entries
@@ -409,7 +435,7 @@ impl Cache {
                 used: self.clock,
             },
         );
-        metadata
+        (metadata, change)
     }
 }
 
@@ -431,7 +457,7 @@ impl Default for Inspector {
 }
 
 impl Inspector {
-    pub fn lookup(&mut self, native: &str) -> (String, Metadata) {
+    pub fn lookup(&mut self, native: &str) -> (String, Metadata, Change) {
         let mut location = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, at most every few seconds.
         if !location.local
@@ -443,12 +469,12 @@ impl Inspector {
             location = self.devices.resolve(native);
         }
         let Location { path, local } = location;
-        let metadata = if local {
+        let (metadata, change) = if local {
             self.cache.get(&path, Stamp::of(&path), || inspect(&path))
         } else {
-            Metadata::default()
+            Default::default()
         };
-        (path, metadata)
+        (path, metadata, change)
     }
 }
 
@@ -628,30 +654,103 @@ mod tests {
     }
 
     #[test]
-    fn cache_reuses_unchanged_files_and_reloads_changed_ones() {
-        let path = scratch("cached.exe");
+    fn inventory_reports_new_and_changed_files_once() {
+        let path = scratch("inventory.exe");
+        let other = scratch("other.exe");
         let name = path.to_str().unwrap();
         std::fs::write(&path, "one").unwrap();
+        std::fs::write(&other, "one").unwrap();
         let mut cache = Cache::new(4);
         let mut loads = 0;
         let mut load = |cache: &mut Cache, key: &str| {
-            cache.get(key, Stamp::of(name), || {
+            cache.get(key, Stamp::of(key), || {
                 loads += 1;
                 Metadata {
-                    product: Some(format!("load {loads}")),
+                    file_version: Some(format!("{loads}.0")),
                     ..Default::default()
                 }
             })
         };
-        assert_eq!(load(&mut cache, name).product.as_deref(), Some("load 1"));
+        let changed = |old: &str, new: &str| Change::Changed {
+            old: Some(old.into()),
+            new: Some(new.into()),
+        };
+        let (metadata, change) = load(&mut cache, name);
+        assert_eq!(metadata.file_version.as_deref(), Some("1.0"));
+        assert_eq!(change, Change::New);
+        // Unchanged repeats, in any case, reuse the result and are not reported.
         let upper = name.to_uppercase();
-        assert_eq!(load(&mut cache, &upper).product.as_deref(), Some("load 1"));
+        assert_eq!(load(&mut cache, &upper), (metadata, Change::None));
+        // A distinct path is inventoried separately.
+        assert_eq!(load(&mut cache, other.to_str().unwrap()).1, Change::New);
         std::fs::write(&path, "changed").unwrap();
-        assert_eq!(load(&mut cache, name).product.as_deref(), Some("load 2"));
+        assert_eq!(load(&mut cache, name).1, changed("1.0", "3.0"));
+        assert_eq!(load(&mut cache, name).1, Change::None);
+        // A missing file is not reported and does not reset the inventory.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(load(&mut cache, name), Metadata::default());
-        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(load(&mut cache, name), Default::default());
+        assert_eq!(cache.entries.len(), 2);
+        std::fs::write(&path, "replaced file").unwrap();
+        assert_eq!(load(&mut cache, name).1, changed("3.0", "4.0"));
+        assert_eq!(loads, 4);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&other).unwrap();
         assert!(Stamp::of(std::env::temp_dir().to_str().unwrap()).is_none());
+    }
+
+    #[test]
+    fn inventory_tracks_real_executables_by_native_path() {
+        let system = format!("{}\\System32", std::env::var("SystemRoot").unwrap());
+        let path = scratch("tool.exe");
+        let win32 = path.to_str().unwrap();
+        let native = format!(
+            "{}{}",
+            dos_device(win32.chars().next().unwrap()).unwrap(),
+            &win32[2..]
+        );
+        let mut inspector = Inspector::default();
+        std::fs::copy(format!("{system}\\cmd.exe"), &path).unwrap();
+        let (found, first, change) = inspector.lookup(&native);
+        assert_eq!(found, win32);
+        assert_eq!(change, Change::New);
+        assert_eq!(
+            inspector.lookup(&native),
+            (found, first.clone(), Change::None)
+        );
+        std::fs::copy(format!("{system}\\whoami.exe"), &path).unwrap();
+        let (_, second, change) = inspector.lookup(&native);
+        assert_eq!(
+            change,
+            Change::Changed {
+                old: first.file_version,
+                new: second.file_version.clone(),
+            }
+        );
+        assert!(second.file_version.is_some());
+        assert_eq!(inspector.lookup(&native).2, Change::None);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn inventory_without_versions_still_reports_changes() {
+        let stamp = |size| Stamp {
+            size,
+            modified: 1,
+            created: 1,
+        };
+        let mut cache = Cache::new(2);
+        assert_eq!(
+            cache.get("a", Some(stamp(1)), Metadata::default).1,
+            Change::New
+        );
+        let change = cache.get("a", Some(stamp(2)), Metadata::default).1;
+        assert_eq!(
+            change,
+            Change::Changed {
+                old: None,
+                new: None
+            }
+        );
     }
 
     #[test]
@@ -663,13 +762,17 @@ mod tests {
         };
         let mut cache = Cache::new(2);
         let mut loads = Vec::new();
+        let mut changes = Vec::new();
         for key in ["a", "b", "a", "c", "a", "b"] {
-            cache.get(key, Some(stamp), || {
+            let (_, change) = cache.get(key, Some(stamp), || {
                 loads.push(key);
                 Metadata::default()
             });
+            changes.push(change == Change::New);
         }
         assert_eq!(loads, ["a", "b", "c", "b"]);
+        // An evicted path is forgotten, so its next launch is reported as new.
+        assert_eq!(changes, [true, true, false, true, false, true]);
         assert_eq!(cache.entries.len(), 2);
     }
 }

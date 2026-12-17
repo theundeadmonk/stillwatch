@@ -1,6 +1,6 @@
 mod inspect;
 
-use inspect::{Inspector, Metadata};
+use inspect::{Change, Inspector, Metadata};
 use std::{
     cell::RefCell,
     io::{self, Write},
@@ -75,12 +75,13 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     // A u16 array is contiguous and every bit pattern is a valid u16.
     let bytes =
         unsafe { std::slice::from_raw_parts_mut(image.as_mut_ptr().cast(), size_of_val(&image)) };
-    let (name, path, metadata) = if property(event, w!("ImageName"), bytes) {
+    let (name, path, metadata, change) = if property(event, w!("ImageName"), bytes) {
         let end = image.iter().position(|&c| c == 0).unwrap_or(image.len());
         let native = String::from_utf16_lossy(&image[..end]);
-        let (path, metadata) = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(&native));
+        let (path, metadata, change) =
+            INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(&native));
         let name = path.rsplit('\\').next().unwrap_or_default().to_owned();
-        (name, path, metadata)
+        (name, path, metadata, change)
     } else {
         Default::default()
     };
@@ -100,6 +101,17 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     };
     // Metadata text is already cleaned and never empty.
     let optional = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
+    let change = match change {
+        Change::None => "-".to_owned(),
+        Change::New => "new".to_owned(),
+        Change::Changed {
+            old: None,
+            new: None,
+        } => "changed".to_owned(),
+        Change::Changed { old, new } => {
+            format!("changed {} -> {}", optional(old), optional(new))
+        }
+    };
     let line = [
         u32::from_le_bytes(pid).to_string(),
         field(&name),
@@ -109,6 +121,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         optional(company),
         optional(product_version),
         optional(file_version),
+        change,
     ]
     .join("\t");
     // Never panic across the native callback if stdout is closed.

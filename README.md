@@ -27,11 +27,11 @@ during bursts.
 
 Each process start prints one tab-separated line:
 
-    PID  name  path  architecture  product  company  product-version  file-version
+    PID  name  path  architecture  product  company  product-version  file-version  inventory
 
 For example (tabs shown as spaces):
 
-    4242  cmd.exe  C:\WINDOWS\System32\cmd.exe  x64  Microsoft® Windows® Operating System  Microsoft Corporation  10.0.26100.9818  10.0.26100.9818 (WinBuild.160101.0800)
+    4242  cmd.exe  C:\WINDOWS\System32\cmd.exe  x64  Microsoft® Windows® Operating System  Microsoft Corporation  10.0.26100.9818  10.0.26100.9818 (WinBuild.160101.0800)  new
 
 A `-` marks a value that is missing, unreadable or not applicable.
 Architecture comes from the PE header machine field (x86, x64, ARM64,
@@ -55,6 +55,25 @@ available after a short-lived process exits, but not if its file was deleted.
 Up to 512 results are cached by path. Each lookup checks the file size,
 creation time and last write time, and any change causes a fresh read. A file
 replaced with identical values for all three would keep its old result.
+
+## Executable inventory
+
+The cache doubles as an in-memory inventory of executables seen during the
+session. The inventory column reports:
+
+- `new` the first time a path is seen,
+- `changed <old> -> <new>` on the next launch after the file at a known path
+  changed, with its old and new file versions (`-` where a version is missing;
+  plain `changed` when neither is known),
+- `-` for unchanged repeats and for paths that are not inspected.
+
+Paths are compared case-insensitively and tracked separately, so a copy of a
+program in another folder is reported as new. A launch whose file is missing
+or unreadable is reported as `-` and keeps any earlier entry, so a passing read
+failure is never reported as new or changed. Nothing is stored on disk and
+nothing is scanned in the background: the inventory starts empty with each
+run and holds only launches seen since. When 512 paths are held, the least
+recently launched one is forgotten and reported as `new` if it starts again.
 
 ## Initial Windows x64 release baseline
 
