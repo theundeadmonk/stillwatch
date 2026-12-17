@@ -5,15 +5,30 @@
 
 use std::{
     collections::HashMap,
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::MetadataExt,
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::Storage::FileSystem::{
-        FILE_VER_GET_NEUTRAL, GetDriveTypeW, GetFileVersionInfoExW, GetFileVersionInfoSizeExW,
-        GetLogicalDrives, QueryDosDeviceW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO, VerQueryValueW,
+    Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_VER_GET_NEUTRAL, FileIdInfo, GetDriveTypeW,
+            GetFileInformationByHandleEx, GetFileVersionInfoExW, GetFileVersionInfoSizeExW,
+            GetLogicalDrives, QueryDosDeviceW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO, VerQueryValueW,
+        },
+        System::{
+            IO::DeviceIoControl,
+            Ioctl::{
+                FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_FILE_USN_DATA, READ_FILE_USN_DATA,
+                USN_JOURNAL_DATA_V0, USN_RECORD_V2, USN_RECORD_V3,
+            },
+        },
     },
     core::HSTRING,
 };
@@ -347,27 +362,155 @@ pub struct Launch {
     pub change: Change,
 }
 
-/// Identifies one version of a file; any change counts as a new version.
+/// Identifies one version of a file; any difference in any part, including a
+/// part becoming available or unavailable, counts as a new version. Equal
+/// stamps are not proof of equal content: parts that cannot be read add no
+/// evidence, and the USN only moves while the volume's change journal is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
     size: u64,
     modified: u64,
     created: u64,
+    /// Volume serial number and file ID: a file replaced by another has a new ID.
+    file: Option<(u64, [u8; 16])>,
+    /// The file's last USN, which moves whenever the active change journal
+    /// records a change to the file, including metadata-only changes. `None`
+    /// when the file system has none (FAT, exFAT) or the reply is invalid.
+    usn: Option<i64>,
+    /// ID of the change journal that issued `usn`, telling apart equal USNs
+    /// from different journals. Best effort: `None` when the journal cannot
+    /// be queried through the file's handle or did not issue `usn`.
+    journal: Option<u64>,
 }
 
 impl Stamp {
-    /// Reads the file's attributes without following a final reparse point.
+    /// Reads the file's attributes, ID and USN through one handle opened
+    /// without following a final reparse point and without read access to
+    /// its data. Nothing is written and the change journal is only queried.
     fn of(path: &str) -> Option<Self> {
-        let info = std::fs::symlink_metadata(path).ok()?;
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .ok()?;
+        let info = file.metadata().ok()?;
         if !info.is_file() {
             return None;
         }
+        let handle = HANDLE(file.as_raw_handle());
+        let usn = file_usn(handle);
         Some(Self {
             size: info.file_size(),
             modified: info.last_write_time(),
             created: info.creation_time(),
+            file: file_id(handle),
+            usn,
+            // Queried after the USN, so a journal that issued it has a later next USN.
+            journal: usn.and_then(|usn| journal_id(handle, usn)),
         })
     }
+}
+
+/// Returns the volume serial number and 128-bit file ID of an open file.
+fn file_id(handle: HANDLE) -> Option<(u64, [u8; 16])> {
+    let mut info = FILE_ID_INFO::default();
+    // The buffer is a FILE_ID_INFO of the size passed; the handle is open.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+        .ok()?;
+    }
+    Some((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+/// Returns the file's USN, read through its own handle.
+fn file_usn(handle: HANDLE) -> Option<i64> {
+    let request = READ_FILE_USN_DATA {
+        MinMajorVersion: 2,
+        MaxMajorVersion: 3,
+    };
+    // Room for a version 3 record with a 255-character name.
+    let mut record = [0u8; 1024];
+    let mut returned = 0;
+    // The buffers are local, of the sizes passed, and the call is synchronous.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_READ_FILE_USN_DATA,
+            Some((&raw const request).cast()),
+            size_of_val(&request) as u32,
+            Some(record.as_mut_ptr().cast()),
+            record.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .ok()?;
+    }
+    record_usn(record.get(..returned as usize)?)
+}
+
+/// Returns the ID of the active change journal if it issued `usn`.
+///
+/// Microsoft documents `FSCTL_QUERY_USN_JOURNAL` for volume handles. Opening
+/// the volume on each launch would cost more than this context is worth, so
+/// it is asked through the file's handle, which NTFS accepts, and any failure
+/// only leaves the ID out.
+fn journal_id(handle: HANDLE, usn: i64) -> Option<u64> {
+    let mut journal = USN_JOURNAL_DATA_V0::default();
+    let mut returned = 0;
+    // The buffer is local, of the size passed, and the call is synchronous.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_QUERY_USN_JOURNAL,
+            None,
+            0,
+            Some((&raw mut journal).cast()),
+            size_of_val(&journal) as u32,
+            Some(&mut returned),
+            None,
+        )
+        .ok()?;
+    }
+    if (returned as usize) < size_of_val(&journal) {
+        return None;
+    }
+    issued_by(&journal, usn)
+}
+
+/// Returns the journal's ID if `usn` lies in the range it has issued: from
+/// its lowest valid USN, below which USNs predate the journal, up to its
+/// next USN, at or past which they come from an earlier journal.
+fn issued_by(journal: &USN_JOURNAL_DATA_V0, usn: i64) -> Option<u64> {
+    (journal.LowestValidUsn..journal.NextUsn)
+        .contains(&usn)
+        .then_some(journal.UsnJournalID)
+}
+
+/// Offset of the USN in a version 2 or 3 USN record.
+fn usn_offset(major: u16) -> Option<usize> {
+    match major {
+        2 => Some(std::mem::offset_of!(USN_RECORD_V2, Usn)),
+        3 => Some(std::mem::offset_of!(USN_RECORD_V3, Usn)),
+        _ => None,
+    }
+}
+
+/// Reads the USN from a version 2 or 3 USN record, rejecting malformed ones.
+fn record_usn(bytes: &[u8]) -> Option<i64> {
+    let field = |at: usize, len: usize| bytes.get(at..at + len);
+    let length = u32::from_le_bytes(field(0, 4)?.try_into().ok()?) as usize;
+    let at = usn_offset(u16::from_le_bytes(field(4, 2)?.try_into().ok()?))?;
+    if length > bytes.len() || length < at + 8 {
+        return None;
+    }
+    let usn = i64::from_le_bytes(field(at, 8)?.try_into().ok()?);
+    (usn >= 0).then_some(usn)
 }
 
 /// The last version seen at a path.
@@ -666,7 +809,248 @@ mod tests {
             size,
             modified: 1,
             created: 1,
+            file: Some((1, [1; 16])),
+            usn: Some(1),
+            journal: Some(1),
         }
+    }
+
+    /// A version 2 or 3 USN record with a short name, as the file system returns it.
+    fn usn_record(major: u16, usn: i64) -> Vec<u8> {
+        let at = usn_offset(major).unwrap_or(std::mem::offset_of!(USN_RECORD_V3, Usn));
+        let mut bytes = vec![0u8; at + 40];
+        let length = bytes.len() as u32;
+        bytes[..4].copy_from_slice(&length.to_le_bytes());
+        bytes[4..6].copy_from_slice(&major.to_le_bytes());
+        bytes[at..at + 8].copy_from_slice(&usn.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn parses_usn_records_and_rejects_invalid_ones() {
+        assert_eq!(record_usn(&usn_record(2, 7)), Some(7));
+        assert_eq!(record_usn(&usn_record(3, 1 << 40)), Some(1 << 40));
+        for major in [0, 1, 4, u16::MAX] {
+            assert_eq!(record_usn(&usn_record(major, 7)), None);
+        }
+        assert_eq!(record_usn(&usn_record(3, -1)), None);
+        // A record cut short, or claiming more bytes than were returned.
+        let record = usn_record(3, 7);
+        assert_eq!(record_usn(&record[..44]), None);
+        assert_eq!(record_usn(&record[..6]), None);
+        assert_eq!(record_usn(&[]), None);
+        let mut long = record.clone();
+        long[..4].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(record_usn(&long), None);
+        let mut short = record;
+        short[..4].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(record_usn(&short), None);
+    }
+
+    #[test]
+    fn handles_without_ids_or_journals_have_none() {
+        // A pipe has neither a file ID nor a change journal.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let handle = HANDLE(reader.as_raw_handle());
+        assert_eq!(file_id(handle), None);
+        assert_eq!(file_usn(handle), None);
+        assert_eq!(journal_id(handle, 1), None);
+    }
+
+    #[test]
+    fn journal_id_only_for_usns_the_journal_issued() {
+        let journal = USN_JOURNAL_DATA_V0 {
+            UsnJournalID: 9,
+            LowestValidUsn: 100,
+            NextUsn: 200,
+            ..Default::default()
+        };
+        assert_eq!(issued_by(&journal, 100), Some(9));
+        assert_eq!(issued_by(&journal, 199), Some(9));
+        // Left from before the journal, or from an earlier journal.
+        assert_eq!(issued_by(&journal, 99), None);
+        assert_eq!(issued_by(&journal, 200), None);
+        // An inconsistent reply issues nothing.
+        let reversed = USN_JOURNAL_DATA_V0 {
+            LowestValidUsn: 200,
+            NextUsn: 100,
+            ..journal
+        };
+        assert_eq!(issued_by(&reversed, 150), None);
+    }
+
+    /// Rewrites a file in place and replaces it by rename, each time keeping
+    /// its size and times. Without a journal or file IDs the stamp cannot
+    /// tell these apart, so `require` demands both are available.
+    fn check_changes_that_keep_size_and_times(file: &str, require: bool) {
+        let path = scratch(file);
+        let name = path.to_str().unwrap();
+        let set_mtime = |path: &PathBuf| {
+            let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        std::fs::write(&path, "one").unwrap();
+        set_mtime(&path);
+        let mut inventory = Inventory::default();
+        let stamp = Stamp::of(name).unwrap();
+        let (_, change) = inventory
+            .record(name, stamp, || Some(version("1")))
+            .unwrap();
+        assert_eq!(change, Change::New);
+        assert_eq!(
+            inventory.record(name, Stamp::of(name).unwrap(), || unreachable!()),
+            None
+        );
+        std::fs::write(&path, "two").unwrap();
+        set_mtime(&path);
+        let rewritten = Stamp::of(name).unwrap();
+        assert_eq!(
+            (
+                rewritten.size,
+                rewritten.modified,
+                rewritten.created,
+                rewritten.file
+            ),
+            (stamp.size, stamp.modified, stamp.created, stamp.file)
+        );
+        // A journal that issued the new USN moved it past the old one.
+        let journaled = rewritten.journal.is_some();
+        assert!(journaled || !require);
+        if journaled {
+            assert!(rewritten.usn > stamp.usn);
+        }
+        let expected = (rewritten != stamp).then(|| changed("1", "2"));
+        assert_eq!(
+            inventory
+                .record(name, rewritten, || Some(version("2")))
+                .map(|(_, change)| change),
+            expected
+        );
+        let last = if expected.is_some() { "2" } else { "1" };
+        // A different file renamed over the path has a new ID.
+        let other = scratch(&format!("other-{file}"));
+        std::fs::write(&other, "two").unwrap();
+        set_mtime(&other);
+        std::fs::rename(&other, &path).unwrap();
+        let replaced = Stamp::of(name).unwrap();
+        assert_eq!(
+            (replaced.size, replaced.modified),
+            (rewritten.size, rewritten.modified)
+        );
+        assert!(replaced.file.is_some() || !require);
+        if replaced.file.is_some() {
+            assert_ne!(replaced.file, rewritten.file);
+        }
+        assert_eq!(
+            inventory
+                .record(name, replaced, || Some(version("3")))
+                .map(|(_, change)| change),
+            (replaced != rewritten).then(|| changed(last, "3"))
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn stamp_detects_changes_that_keep_size_and_times_when_supported() {
+        check_changes_that_keep_size_and_times("rewrite.exe", false);
+    }
+
+    /// Needs a temp folder on a volume with an active change journal and file
+    /// IDs, such as a default NTFS system volume: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs an active change journal on the temp volume"]
+    fn stamp_detects_changes_that_keep_size_and_times_with_journal() {
+        check_changes_that_keep_size_and_times("journal.exe", true);
+    }
+
+    #[test]
+    fn identity_and_usn_differences_or_transitions_are_changes() {
+        let base = stamp(1);
+        let variants = [
+            Stamp {
+                file: Some((2, [1; 16])),
+                ..base
+            },
+            Stamp {
+                file: Some((1, [2; 16])),
+                ..base
+            },
+            Stamp { file: None, ..base },
+            Stamp {
+                usn: Some(2),
+                ..base
+            },
+            Stamp { usn: None, ..base },
+            Stamp {
+                journal: Some(2),
+                ..base
+            },
+            // A valid USN whose journal context is unavailable.
+            Stamp {
+                journal: None,
+                ..base
+            },
+        ];
+        for variant in variants {
+            let mut inventory = Inventory::default();
+            inventory.record("a", base, || Some(version("1"))).unwrap();
+            assert_eq!(
+                inventory
+                    .record("a", variant, || Some(version("1")))
+                    .unwrap()
+                    .1,
+                changed("1", "1")
+            );
+            // The reverse transition, such as a journal becoming available, too.
+            assert_eq!(
+                inventory
+                    .record("a", base, || Some(version("1")))
+                    .unwrap()
+                    .1,
+                changed("1", "1")
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_stamps_without_ids_or_usns_stay_silent() {
+        // Volumes without file IDs or change journals fall back to the other parts.
+        let weak = Stamp {
+            file: None,
+            usn: None,
+            journal: None,
+            ..stamp(1)
+        };
+        let mut inventory = Inventory::default();
+        let (_, change) = inventory.record("a", weak, || Some(version("1"))).unwrap();
+        assert_eq!(change, Change::New);
+        assert_eq!(inventory.record("a", weak, || unreachable!()), None);
+        let (_, change) = inventory
+            .record("a", Stamp { size: 2, ..weak }, || Some(version("2")))
+            .unwrap();
+        assert_eq!(change, changed("1", "2"));
+        // A valid USN without journal context is still compared on its own.
+        let unjournaled = Stamp {
+            journal: None,
+            ..stamp(1)
+        };
+        let mut inventory = Inventory::default();
+        inventory
+            .record("b", unjournaled, || Some(version("1")))
+            .unwrap();
+        assert_eq!(inventory.record("b", unjournaled, || unreachable!()), None);
+        let moved = Stamp {
+            usn: Some(2),
+            ..unjournaled
+        };
+        assert_eq!(
+            inventory
+                .record("b", moved, || Some(version("1")))
+                .unwrap()
+                .1,
+            changed("1", "1")
+        );
     }
 
     fn changed(old: &str, new: &str) -> Change {
