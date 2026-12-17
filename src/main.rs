@@ -1,4 +1,8 @@
+mod inspect;
+
+use inspect::{Inspector, Metadata};
 use std::{
+    cell::RefCell,
     io::{self, Write},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -15,6 +19,12 @@ const PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 const PROCESS: u64 = 0x10;
 const INVALID: u64 = u64::MAX;
 static CONSUMER: AtomicU64 = AtomicU64::new(INVALID);
+
+thread_local! {
+    // ProcessTrace delivers every event on its own thread, so no locking is needed.
+    // The inspector is created on the first event.
+    static INSPECTOR: RefCell<Inspector> = RefCell::new(Inspector::default());
+}
 
 // ETW writes the session name into the space following its properties.
 #[repr(C)]
@@ -65,19 +75,44 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     // A u16 array is contiguous and every bit pattern is a valid u16.
     let bytes =
         unsafe { std::slice::from_raw_parts_mut(image.as_mut_ptr().cast(), size_of_val(&image)) };
-    let name = if property(event, w!("ImageName"), bytes) {
+    let (name, path, metadata) = if property(event, w!("ImageName"), bytes) {
         let end = image.iter().position(|&c| c == 0).unwrap_or(image.len());
-        let path = &image[..end];
-        String::from_utf16_lossy(
-            path.rsplit(|&c| c == b'\\' as u16)
-                .next()
-                .unwrap_or_default(),
-        )
+        let native = String::from_utf16_lossy(&image[..end]);
+        let (path, metadata) = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(&native));
+        let name = path.rsplit('\\').next().unwrap_or_default().to_owned();
+        (name, path, metadata)
     } else {
-        "<unknown>".into()
+        Default::default()
     };
+    let Metadata {
+        arch,
+        product,
+        company,
+        product_version,
+        file_version,
+    } = metadata;
+    let field = |value: &str| {
+        if value.is_empty() {
+            "-".to_owned()
+        } else {
+            value.replace(|c: char| c.is_control(), " ")
+        }
+    };
+    // Metadata text is already cleaned and never empty.
+    let optional = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
+    let line = [
+        u32::from_le_bytes(pid).to_string(),
+        field(&name),
+        field(&path),
+        optional(arch),
+        optional(product),
+        optional(company),
+        optional(product_version),
+        optional(file_version),
+    ]
+    .join("\t");
     // Never panic across the native callback if stdout is closed.
-    if writeln!(io::stdout(), "{}\t{name}", u32::from_le_bytes(pid)).is_err() {
+    if writeln!(io::stdout(), "{line}").is_err() {
         close_consumer();
     }
 }
