@@ -18,7 +18,6 @@ use windows::{
     core::HSTRING,
 };
 
-const CACHE_CAPACITY: usize = 512;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_VERSION_INFO: u32 = 1 << 20;
 const MAX_TEXT: usize = 256;
@@ -120,7 +119,7 @@ impl Devices {
 }
 
 /// Image details printed for a process start. `None` means missing or unreadable.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Metadata {
     pub arch: Option<String>,
     pub product: Option<String>,
@@ -314,33 +313,37 @@ fn version_info(path: &str) -> Metadata {
     metadata
 }
 
-/// Inspects a local file. Missing or malformed parts are left as `None`.
-fn inspect(path: &str) -> Metadata {
-    match File::open(path).ok().and_then(pe_machine) {
-        Some(machine) => Metadata {
-            arch: Some(machine_name(machine)),
-            ..version_info(path)
-        },
-        None => Metadata::default(),
-    }
+/// Inspects a local file, or returns `None` if its PE header cannot be read.
+/// Missing or malformed version resource parts are left as `None`.
+fn inspect(path: &str) -> Option<Metadata> {
+    let machine = File::open(path).ok().and_then(pe_machine)?;
+    Some(Metadata {
+        arch: Some(machine_name(machine)),
+        ..version_info(path)
+    })
 }
 
-/// How a launch compares with this session's inventory of executables.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// How a launch differs from what this session has seen at its path.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Seen before and unchanged, or not inventoried (missing, unreadable or not local).
-    #[default]
-    None,
     /// First launch of this path seen in the session.
     New,
-    /// The file differs from the previous launch of this path; file versions when known.
+    /// The file changed since the previous launch of this path; file versions when known.
     Changed {
         old: Option<String>,
         new: Option<String>,
     },
 }
 
-/// Identifies one version of a file; any change forces a fresh read.
+/// A launch of a new or changed local executable.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Launch {
+    pub path: String,
+    pub metadata: Metadata,
+    pub change: Change,
+}
+
+/// Identifies one version of a file; any change counts as a new version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
     size: u64,
@@ -363,87 +366,53 @@ impl Stamp {
     }
 }
 
-struct Entry {
+/// The last version seen at a path.
+struct Seen {
     stamp: Stamp,
-    metadata: Metadata,
-    used: u64,
+    file_version: Option<String>,
 }
 
-/// A bounded least-recently-used cache keyed by case-folded path. It is also
-/// the session's executable inventory: a path evicted from it is new again.
-struct Cache {
-    entries: HashMap<String, Entry>,
-    capacity: usize,
-    clock: u64,
+/// Every executable path launched this session, keyed by case-folded path.
+#[derive(Default)]
+struct Inventory {
+    seen: HashMap<String, Seen>,
 }
 
-impl Cache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            capacity: capacity.max(1),
-            clock: 0,
-        }
-    }
-
-    /// Returns cached metadata when the stamp still matches, else loads it,
-    /// along with how the file compares with its previous launch.
-    fn get(
+impl Inventory {
+    /// Inspects a new or changed file and records it. Returns `None` for an
+    /// unchanged repeat, or without recording anything when the file cannot
+    /// be inspected, so a passing failure never resets the path.
+    fn record(
         &mut self,
         path: &str,
-        stamp: Option<Stamp>,
-        load: impl FnOnce() -> Metadata,
-    ) -> (Metadata, Change) {
-        // A missing or unreadable file is not reported and keeps any earlier
-        // entry, so a passing read failure never looks like a new or changed file.
-        let Some(stamp) = stamp else {
-            return Default::default();
-        };
+        stamp: Stamp,
+        inspect: impl FnOnce() -> Option<Metadata>,
+    ) -> Option<(Metadata, Change)> {
         let key = path.to_lowercase();
-        self.clock += 1;
-        let previous = match self.entries.get_mut(&key) {
-            Some(entry) if entry.stamp == stamp => {
-                entry.used = self.clock;
-                return (entry.metadata.clone(), Change::None);
-            }
-            Some(entry) => Some(entry.metadata.file_version.clone()),
-            None => None,
+        if self.seen.get(&key).is_some_and(|seen| seen.stamp == stamp) {
+            return None;
+        }
+        let metadata = inspect()?;
+        let seen = Seen {
+            stamp,
+            file_version: metadata.file_version.clone(),
         };
-        let metadata = load();
-        let change = match previous {
-            Some(old) => Change::Changed {
-                old,
+        let change = match self.seen.insert(key, seen) {
+            Some(previous) => Change::Changed {
+                old: previous.file_version,
                 new: metadata.file_version.clone(),
             },
             None => Change::New,
         };
-        if change == Change::New
-            && self.entries.len() >= self.capacity
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&oldest);
-        }
-        self.entries.insert(
-            key,
-            Entry {
-                stamp,
-                metadata: metadata.clone(),
-                used: self.clock,
-            },
-        );
-        (metadata, change)
+        Some((metadata, change))
     }
 }
 
-/// Resolves ETW image names and inspects local files with caching.
+/// Resolves ETW image names and reports new and changed local executables.
 pub struct Inspector {
     devices: Devices,
     refreshed: Instant,
-    cache: Cache,
+    inventory: Inventory,
 }
 
 impl Default for Inspector {
@@ -451,13 +420,15 @@ impl Default for Inspector {
         Self {
             devices: Devices::query(),
             refreshed: Instant::now(),
-            cache: Cache::new(CACHE_CAPACITY),
+            inventory: Inventory::default(),
         }
     }
 }
 
 impl Inspector {
-    pub fn lookup(&mut self, native: &str) -> (String, Metadata, Change) {
+    /// Returns a launch to report, or `None` for unchanged repeats and for
+    /// images that are not local or cannot be read.
+    pub fn lookup(&mut self, native: &str) -> Option<Launch> {
         let mut location = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, at most every few seconds.
         if !location.local
@@ -469,12 +440,17 @@ impl Inspector {
             location = self.devices.resolve(native);
         }
         let Location { path, local } = location;
-        let (metadata, change) = if local {
-            self.cache.get(&path, Stamp::of(&path), || inspect(&path))
-        } else {
-            Default::default()
-        };
-        (path, metadata, change)
+        if !local {
+            return None;
+        }
+        // A missing or unreadable file is skipped like a failed inspection.
+        let stamp = Stamp::of(&path)?;
+        let (metadata, change) = self.inventory.record(&path, stamp, || inspect(&path))?;
+        Some(Launch {
+            path,
+            metadata,
+            change,
+        })
     }
 }
 
@@ -610,7 +586,7 @@ mod tests {
             "{}\\System32\\cmd.exe",
             std::env::var("SystemRoot").unwrap()
         );
-        let metadata = inspect(&path);
+        let metadata = inspect(&path).unwrap();
         assert!(metadata.arch.is_some());
         assert_eq!(metadata.company.as_deref(), Some("Microsoft Corporation"));
         assert!(metadata.product.is_some());
@@ -621,7 +597,7 @@ mod tests {
     #[test]
     fn reads_architecture_of_unversioned_image() {
         let exe = std::env::current_exe().unwrap();
-        let metadata = inspect(exe.to_str().unwrap());
+        let metadata = inspect(exe.to_str().unwrap()).unwrap();
         let expected = if cfg!(target_arch = "x86_64") {
             "x64"
         } else if cfg!(target_arch = "aarch64") {
@@ -642,15 +618,37 @@ mod tests {
 
     #[test]
     fn missing_and_non_pe_files_have_no_metadata() {
-        assert_eq!(inspect("C:\\stillwatch\\missing.exe"), Metadata::default());
+        assert_eq!(inspect("C:\\stillwatch\\missing.exe"), None);
         let path = scratch("text.exe");
         std::fs::write(&path, "not an image").unwrap();
-        assert_eq!(inspect(path.to_str().unwrap()), Metadata::default());
+        assert_eq!(inspect(path.to_str().unwrap()), None);
         std::fs::write(&path, pe(0x14c, 0x80)).unwrap();
-        let metadata = inspect(path.to_str().unwrap());
+        let metadata = inspect(path.to_str().unwrap()).unwrap();
         assert_eq!(metadata.arch.as_deref(), Some("x86"));
         assert_eq!(metadata.product, None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn version(file_version: &str) -> Metadata {
+        Metadata {
+            file_version: Some(file_version.into()),
+            ..Default::default()
+        }
+    }
+
+    fn stamp(size: u64) -> Stamp {
+        Stamp {
+            size,
+            modified: 1,
+            created: 1,
+        }
+    }
+
+    fn changed(old: &str, new: &str) -> Change {
+        Change::Changed {
+            old: Some(old.into()),
+            new: Some(new.into()),
+        }
     }
 
     #[test]
@@ -660,42 +658,96 @@ mod tests {
         let name = path.to_str().unwrap();
         std::fs::write(&path, "one").unwrap();
         std::fs::write(&other, "one").unwrap();
-        let mut cache = Cache::new(4);
+        let mut inventory = Inventory::default();
         let mut loads = 0;
-        let mut load = |cache: &mut Cache, key: &str| {
-            cache.get(key, Stamp::of(key), || {
+        let mut record = |inventory: &mut Inventory, key: &str| {
+            inventory.record(key, Stamp::of(key)?, || {
                 loads += 1;
-                Metadata {
-                    file_version: Some(format!("{loads}.0")),
-                    ..Default::default()
-                }
+                Some(version(&format!("{loads}.0")))
             })
         };
-        let changed = |old: &str, new: &str| Change::Changed {
-            old: Some(old.into()),
-            new: Some(new.into()),
-        };
-        let (metadata, change) = load(&mut cache, name);
-        assert_eq!(metadata.file_version.as_deref(), Some("1.0"));
-        assert_eq!(change, Change::New);
-        // Unchanged repeats, in any case, reuse the result and are not reported.
-        let upper = name.to_uppercase();
-        assert_eq!(load(&mut cache, &upper), (metadata, Change::None));
+        assert_eq!(
+            record(&mut inventory, name),
+            Some((version("1.0"), Change::New))
+        );
+        // Unchanged repeats, in any case, are silent and not reinspected.
+        assert_eq!(record(&mut inventory, name), None);
+        assert_eq!(record(&mut inventory, &name.to_uppercase()), None);
         // A distinct path is inventoried separately.
-        assert_eq!(load(&mut cache, other.to_str().unwrap()).1, Change::New);
+        let (_, change) = record(&mut inventory, other.to_str().unwrap()).unwrap();
+        assert_eq!(change, Change::New);
         std::fs::write(&path, "changed").unwrap();
-        assert_eq!(load(&mut cache, name).1, changed("1.0", "3.0"));
-        assert_eq!(load(&mut cache, name).1, Change::None);
-        // A missing file is not reported and does not reset the inventory.
+        assert_eq!(
+            record(&mut inventory, name),
+            Some((version("3.0"), changed("1.0", "3.0")))
+        );
+        assert_eq!(record(&mut inventory, name), None);
+        // A missing file is silent and keeps the earlier entry.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(load(&mut cache, name), Default::default());
-        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(record(&mut inventory, name), None);
+        assert_eq!(inventory.seen.len(), 2);
         std::fs::write(&path, "replaced file").unwrap();
-        assert_eq!(load(&mut cache, name).1, changed("3.0", "4.0"));
+        assert_eq!(
+            record(&mut inventory, name).unwrap().1,
+            changed("3.0", "4.0")
+        );
         assert_eq!(loads, 4);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&other).unwrap();
         assert!(Stamp::of(std::env::temp_dir().to_str().unwrap()).is_none());
+    }
+
+    #[test]
+    fn failed_inspection_is_silent_and_keeps_prior_state() {
+        let mut inventory = Inventory::default();
+        assert_eq!(inventory.record("a", stamp(1), || None), None);
+        assert!(inventory.seen.is_empty());
+        // A path that failed once is still new when it can be read.
+        let (_, change) = inventory
+            .record("a", stamp(1), || Some(version("1")))
+            .unwrap();
+        assert_eq!(change, Change::New);
+        assert_eq!(inventory.record("a", stamp(2), || None), None);
+        // The failed read did not replace the recorded version.
+        let (_, change) = inventory
+            .record("a", stamp(2), || Some(version("2")))
+            .unwrap();
+        assert_eq!(change, changed("1", "2"));
+    }
+
+    #[test]
+    fn inventory_without_versions_still_reports_changes() {
+        let mut inventory = Inventory::default();
+        let unversioned = || Some(Metadata::default());
+        assert_eq!(
+            inventory.record("a", stamp(1), unversioned).unwrap().1,
+            Change::New
+        );
+        assert_eq!(
+            inventory.record("a", stamp(2), unversioned).unwrap().1,
+            Change::Changed {
+                old: None,
+                new: None
+            }
+        );
+    }
+
+    #[test]
+    fn inventory_remembers_every_path_for_the_session() {
+        let stamp = stamp(1);
+        let mut inventory = Inventory::default();
+        let paths: Vec<String> = (0..2000).map(|i| format!("C:\\tools\\{i}.exe")).collect();
+        for path in &paths {
+            let (_, change) = inventory
+                .record(path, stamp, || Some(Metadata::default()))
+                .unwrap();
+            assert_eq!(change, Change::New);
+        }
+        // The inventory is never trimmed, so every repeat stays silent.
+        for path in paths.iter().rev() {
+            assert_eq!(inventory.record(path, stamp, || unreachable!()), None);
+        }
+        assert_eq!(inventory.seen.len(), paths.len());
     }
 
     #[test]
@@ -710,69 +762,31 @@ mod tests {
         );
         let mut inspector = Inspector::default();
         std::fs::copy(format!("{system}\\cmd.exe"), &path).unwrap();
-        let (found, first, change) = inspector.lookup(&native);
-        assert_eq!(found, win32);
-        assert_eq!(change, Change::New);
+        let first = inspector.lookup(&native).unwrap();
+        assert_eq!(first.path, win32);
+        assert_eq!(first.change, Change::New);
         assert_eq!(
-            inspector.lookup(&native),
-            (found, first.clone(), Change::None)
+            first.metadata.company.as_deref(),
+            Some("Microsoft Corporation")
         );
+        assert_eq!(inspector.lookup(&native), None);
         std::fs::copy(format!("{system}\\whoami.exe"), &path).unwrap();
-        let (_, second, change) = inspector.lookup(&native);
+        let second = inspector.lookup(&native).unwrap();
+        assert!(second.metadata.file_version.is_some());
         assert_eq!(
-            change,
+            second.change,
             Change::Changed {
-                old: first.file_version,
-                new: second.file_version.clone(),
+                old: first.metadata.file_version,
+                new: second.metadata.file_version.clone(),
             }
         );
-        assert!(second.file_version.is_some());
-        assert_eq!(inspector.lookup(&native).2, Change::None);
+        assert_eq!(inspector.lookup(&native), None);
         std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn inventory_without_versions_still_reports_changes() {
-        let stamp = |size| Stamp {
-            size,
-            modified: 1,
-            created: 1,
-        };
-        let mut cache = Cache::new(2);
+        // Missing and network images are never reported.
+        assert_eq!(inspector.lookup(&native), None);
         assert_eq!(
-            cache.get("a", Some(stamp(1)), Metadata::default).1,
-            Change::New
+            inspector.lookup("\\Device\\Mup\\server\\share\\a.exe"),
+            None
         );
-        let change = cache.get("a", Some(stamp(2)), Metadata::default).1;
-        assert_eq!(
-            change,
-            Change::Changed {
-                old: None,
-                new: None
-            }
-        );
-    }
-
-    #[test]
-    fn cache_evicts_least_recently_used() {
-        let stamp = Stamp {
-            size: 1,
-            modified: 1,
-            created: 1,
-        };
-        let mut cache = Cache::new(2);
-        let mut loads = Vec::new();
-        let mut changes = Vec::new();
-        for key in ["a", "b", "a", "c", "a", "b"] {
-            let (_, change) = cache.get(key, Some(stamp), || {
-                loads.push(key);
-                Metadata::default()
-            });
-            changes.push(change == Change::New);
-        }
-        assert_eq!(loads, ["a", "b", "c", "b"]);
-        // An evicted path is forgotten, so its next launch is reported as new.
-        assert_eq!(changes, [true, true, false, true, false, true]);
-        assert_eq!(cache.entries.len(), 2);
     }
 }

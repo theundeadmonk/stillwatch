@@ -1,6 +1,6 @@
 mod inspect;
 
-use inspect::{Change, Inspector, Metadata};
+use inspect::{Change, Inspector, Launch, Metadata};
 use std::{
     cell::RefCell,
     io::{self, Write},
@@ -75,34 +75,32 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     // A u16 array is contiguous and every bit pattern is a valid u16.
     let bytes =
         unsafe { std::slice::from_raw_parts_mut(image.as_mut_ptr().cast(), size_of_val(&image)) };
-    let (name, path, metadata, change) = if property(event, w!("ImageName"), bytes) {
-        let end = image.iter().position(|&c| c == 0).unwrap_or(image.len());
-        let native = String::from_utf16_lossy(&image[..end]);
-        let (path, metadata, change) =
-            INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(&native));
-        let name = path.rsplit('\\').next().unwrap_or_default().to_owned();
-        (name, path, metadata, change)
-    } else {
-        Default::default()
+    if !property(event, w!("ImageName"), bytes) {
+        return;
+    }
+    let end = image.iter().position(|&c| c == 0).unwrap_or(image.len());
+    let native = String::from_utf16_lossy(&image[..end]);
+    // Only new and changed local executables are reported.
+    let Some(Launch {
+        path,
+        metadata:
+            Metadata {
+                arch,
+                product,
+                company,
+                product_version,
+                file_version,
+            },
+        change,
+    }) = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(&native))
+    else {
+        return;
     };
-    let Metadata {
-        arch,
-        product,
-        company,
-        product_version,
-        file_version,
-    } = metadata;
-    let field = |value: &str| {
-        if value.is_empty() {
-            "-".to_owned()
-        } else {
-            value.replace(|c: char| c.is_control(), " ")
-        }
-    };
+    let name = path.rsplit('\\').next().unwrap_or_default();
+    let field = |value: &str| value.replace(|c: char| c.is_control(), " ");
     // Metadata text is already cleaned and never empty.
     let optional = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
     let change = match change {
-        Change::None => "-".to_owned(),
         Change::New => "new".to_owned(),
         Change::Changed {
             old: None,
@@ -114,7 +112,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     };
     let line = [
         u32::from_le_bytes(pid).to_string(),
-        field(&name),
+        field(name),
         field(&path),
         optional(arch),
         optional(product),
