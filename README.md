@@ -1,8 +1,8 @@
 # Stillwatch
 
-A Windows x64 prototype that prints details of processes started from new or
-changed executables. It uses a real-time ETW session and stores no event
-history.
+A Windows x64 prototype that prints details of the executables of running
+processes at startup, then of processes started from new or changed
+executables. It uses a real-time ETW session and stores no event history.
 
 Build in an ordinary PowerShell terminal with stable Rust (MSVC target),
 Visual Studio C++ Build Tools and the Windows SDK.
@@ -16,20 +16,43 @@ From an administrator PowerShell terminal in the repository, run:
 
     .\target\release\stillwatch.exe
 
-In a second terminal, run cmd.exe /c exit and look for cmd.exe and its
-PID in the listener within a few seconds. Run it again: the repeat prints
-nothing, because cmd.exe has not changed. Press Ctrl+C, then restart to
+Stillwatch first prints the executables of processes already running, then
+waits. In a second terminal, run cmd.exe /c exit and look for cmd.exe and its
+PID in the listener within a few seconds; if a cmd.exe was already running at
+startup it was printed then and this start prints nothing. Run it again: the
+repeat prints nothing, because cmd.exe has not changed. Press Ctrl+C, then restart to
 confirm the session was released. If forced termination leaves a session,
 verify no instance is running before using logman stop Stillwatch -ets.
 
-Only processes started while the listener runs are seen. Console output is
-synchronous and may lag during bursts.
+Console output is synchronous and may lag during bursts.
+
+## Running processes at startup
+
+After the ETW session starts, Stillwatch lists the processes already running
+once and passes each image to the same inventory as later process starts, so
+an executable is printed once whether it is first seen running at startup or
+started later. Starts that occur while the list is read are held in the ETW
+session buffers and processed afterwards; a very long startup listing during
+a burst of process starts can fill those buffers, and the excess starts are
+lost. Ctrl+C stops the listing. If the list cannot be read, a warning goes to
+stderr and monitoring continues.
+
+Each process is opened only with limited query access to read its image
+name, and its handle is closed at once. No command lines or other process
+memory are read. Processes that exit first, protected processes and
+processes the account cannot query are skipped without notice; an ordinary
+terminal sees fewer of them than an administrator terminal. Several processes
+of one executable print one line, with the PID of the first one listed.
+Stillwatch lists itself among the running processes. There is no later
+polling, so a process that started before the session and whose executable
+changes is reported only when it is started again.
 
 ## Output
 
-Each process start from a new or changed local executable prints one
-tab-separated line (see [Executable inventory](#executable-inventory));
-other process starts print nothing:
+Each running process at startup and each process start from a new or changed
+local executable prints one tab-separated line (see
+[Executable inventory](#executable-inventory)); other process starts print
+nothing:
 
     PID  name  path  architecture  product  company  product-version  file-version  inventory
 
@@ -62,7 +85,7 @@ Stillwatch keeps an in-memory inventory of the local executables launched
 during the session, holding only each path's last file stamp (size, creation
 time and last write time) and file version. The inventory column reports:
 
-- `new` the first time a path is launched,
+- `new` the first time a path is seen running at startup or launched,
 - `changed <old> -> <new>` the first time a path is launched after its file
   changed, with the old and new file versions (`-` where a version is
   missing; plain `changed` when neither is known),
@@ -85,7 +108,8 @@ stderr. After that, every launch of an untracked path that can be inspected
 is reported as `uncached`, including repeats, and the path is not stored and
 displaces nothing.
 Nothing is stored on disk and nothing is scanned in the background: the
-inventory starts empty with each run and holds only launches seen since.
+inventory starts empty with each run and holds only the executables of
+processes running at startup and launches seen since.
 
 ## Initial Windows x64 release baseline
 
