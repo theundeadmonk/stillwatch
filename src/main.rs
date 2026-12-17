@@ -34,6 +34,11 @@ struct SessionBuffer {
     name: [u16; 64],
 }
 
+/// False once Ctrl+C or a closed stdout has closed the consumer.
+fn listening() -> bool {
+    CONSUMER.load(Ordering::SeqCst) != INVALID
+}
+
 fn close_consumer() {
     let value = CONSUMER.swap(INVALID, Ordering::SeqCst);
     if value != INVALID {
@@ -86,9 +91,9 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     );
 }
 
-/// Prints a process if its executable is new or changed. Returns false and
-/// stops listening if stdout is closed.
-fn report(pid: u32, native: &str) -> bool {
+/// Prints a process if its executable is new or changed. Stops listening if
+/// stdout is closed.
+fn report(pid: u32, native: &str) {
     // Only new and changed local executables are reported.
     let Some(Launch {
         path,
@@ -103,7 +108,7 @@ fn report(pid: u32, native: &str) -> bool {
         change,
     }) = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(native))
     else {
-        return true;
+        return;
     };
     let name = path.rsplit('\\').next().unwrap_or_default();
     let field = |value: &str| value.replace(|c: char| c.is_control(), " ");
@@ -135,9 +140,7 @@ fn report(pid: u32, native: &str) -> bool {
     // Never panic across the native callback if stdout is closed.
     if writeln!(io::stdout(), "{line}").is_err() {
         close_consumer();
-        return false;
     }
-    true
 }
 
 fn listen(session: CONTROLTRACE_HANDLE, name: &mut [u16]) -> Result<()> {
@@ -174,7 +177,11 @@ fn listen(session: CONTROLTRACE_HANDLE, name: &mut [u16]) -> Result<()> {
         // this thread, so running processes are reported first, and an
         // executable seen by both is reported once by the shared inventory.
         let listing = processes::for_each_running(|pid, native| {
-            CONSUMER.load(Ordering::SeqCst) != INVALID && report(pid, native)
+            let live = listening();
+            if live {
+                report(pid, native);
+            }
+            live
         });
         if let Err(error) = listing {
             let _ = writeln!(
@@ -182,9 +189,14 @@ fn listen(session: CONTROLTRACE_HANDLE, name: &mut [u16]) -> Result<()> {
                 "Stillwatch: could not list running processes: {error}"
             );
         }
+        // Skip ProcessTrace on a consumer closed during the listing. Ctrl+C can
+        // still close it just before ProcessTrace, which then fails; a closed
+        // consumer means a clean stop either way.
+        if !listening() {
+            return Ok(());
+        }
         let status = ProcessTrace(&[trace], None, None);
-        // Ctrl+C or a closed stdout may close the consumer before ProcessTrace.
-        if status == ERROR_CANCELLED || CONSUMER.load(Ordering::SeqCst) == INVALID {
+        if status == ERROR_CANCELLED || !listening() {
             Ok(())
         } else {
             status.ok()

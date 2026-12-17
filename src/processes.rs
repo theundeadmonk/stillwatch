@@ -77,7 +77,6 @@ pub fn for_each_running(mut visit: impl FnMut(u32, &str) -> bool) -> Result<()> 
 mod tests {
     use super::*;
     use crate::inspect::{Change, Inspector};
-    use std::process::{Command, Stdio};
 
     #[test]
     fn skips_processes_that_cannot_be_queried() {
@@ -88,27 +87,15 @@ mod tests {
 
     #[test]
     fn running_processes_are_reported_once_alongside_later_events() {
-        let system = format!("{}\\System32", std::env::var("SystemRoot").unwrap());
-        let dir = std::env::temp_dir().join(format!("stillwatch-snapshot-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("snapshot-child.exe");
-        std::fs::copy(format!("{system}\\cmd.exe"), &path).unwrap();
-        // The child waits on its piped standard input until it is killed.
-        let mut child = Command::new(&path)
-            .args(["/d", "/q", "/k"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        // The test process itself is a running process with a local executable.
+        let own = std::process::id();
+        let exe = std::env::current_exe().unwrap();
         let mut inspector = Inspector::default();
         let mut found = None;
-        let mut own = false;
         let mut visits = 0;
         for_each_running(|pid, native| {
             visits += 1;
-            own |= pid == std::process::id();
-            if pid == child.id() {
+            if pid == own {
                 found = Some((native.to_owned(), inspector.lookup(native)));
             }
             true
@@ -117,11 +104,15 @@ mod tests {
         let (native, launch) = found.unwrap();
         let launch = launch.unwrap();
         assert!(native.starts_with("\\Device\\"));
-        assert_eq!(launch.path, path.to_str().unwrap());
+        assert!(launch.path.eq_ignore_ascii_case(exe.to_str().unwrap()));
         assert_eq!(launch.change, Change::New);
-        assert!(own && visits > 2);
+        assert!(visits > 1);
         // A later ETW start of the same unchanged file prints nothing.
         assert_eq!(inspector.lookup(&native), None);
+    }
+
+    #[test]
+    fn stops_when_visit_returns_false() {
         let mut calls = 0;
         for_each_running(|_, _| {
             calls += 1;
@@ -129,9 +120,5 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 1);
-        child.kill().unwrap();
-        child.wait().unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
     }
 }
