@@ -82,8 +82,8 @@ available after a short-lived process exits, but not if its file was deleted.
 ## Executable inventory
 
 Stillwatch keeps an in-memory inventory of the local executables launched
-during the session, holding only each path's last file stamp (size, creation
-time and last write time) and file version. The inventory column reports:
+during the session, holding only each path's last file stamp and file
+version. The inventory column reports:
 
 - `new` the first time a path is seen running at startup or launched,
 - `changed <old> -> <new>` the first time a path is launched after its file
@@ -92,8 +92,7 @@ time and last write time) and file version. The inventory column reports:
 - `uncached` for a path launched after the inventory is full (see below).
 
 A launch whose file is unchanged since its last report prints nothing, and its
-file is not read again beyond the stamp check. A file replaced with identical
-values for all three stamp parts is treated as unchanged.
+file is not read again beyond the stamp check.
 
 Paths are compared case-insensitively and tracked separately, so a copy of a
 program in another folder is reported as new. A launch whose file is missing,
@@ -110,6 +109,39 @@ displaces nothing.
 Nothing is stored on disk and nothing is scanned in the background: the
 inventory starts empty with each run and holds only the executables of
 processes running at startup and launches seen since.
+
+### File stamp
+
+The stamp is read through one handle that is opened for attribute access
+only, without following a final reparse point, and closed at once. It holds:
+
+- size, creation time and last write time,
+- the volume serial number and file ID, so a different file renamed or moved
+  over the path is a change even with identical size and times,
+- the ID of the volume's NTFS or ReFS change journal and the file's update
+  sequence number (USN), so a rewrite that keeps size and times, or restores
+  them, is a change while the journal is active.
+
+Any difference in any part is reported as `changed`, including a part that
+becomes readable or unreadable, such as a journal being created or deleted,
+or a passing failure of the ID or USN query on a file that can otherwise be
+read. A file's USN at or past the journal's next USN is ignored as left from
+an earlier journal. The USN is read per file with `FSCTL_READ_FILE_USN_DATA`
+and the journal is only queried for its ID and next USN: Stillwatch never
+creates or changes a change journal, never reads its records, and does not
+poll.
+
+Limits: an equal stamp is evidence, not proof, of unchanged content; file
+contents are never hashed. The USN also moves for changes NTFS journals
+without touching the content, such as security, attribute, extended attribute,
+stream, hard link and rename changes, so these can be reported as `changed`
+with the same version. On volumes without an active change journal (FAT,
+exFAT, a deleted journal) the USN is absent, and a file rewritten in place
+with the same size, creation time and last write time is treated as
+unchanged. Deleting or recreating a journal changes every stamp on the
+volume, so each tracked file is reported as `changed` on its next launch.
+File IDs that the file system does not provide are likewise absent and add
+no evidence.
 
 ## Initial Windows x64 release baseline
 
