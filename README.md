@@ -20,11 +20,27 @@ Stillwatch first prints the executables of processes already running, then
 waits. In a second terminal, run cmd.exe /c exit and look for cmd.exe and its
 PID in the listener within a few seconds; if a cmd.exe was already running at
 startup it was printed then and this start prints nothing. Run it again: the
-repeat prints nothing, because cmd.exe has not changed. Press Ctrl+C, then restart to
-confirm the session was released. If forced termination leaves a session,
-verify no instance is running before using logman stop Stillwatch -ets.
+repeat prints nothing, because cmd.exe has not changed.
 
-Console output is synchronous and may lag during bursts.
+## Stopping and restarting
+
+Press Ctrl+C or Ctrl+Break to stop. Stillwatch also tries to release its ETW
+session when Windows sends a console close signal. Windows limits the time
+available for cleanup. Output is synchronous, so a stalled pipe can delay
+process exit even after the session has stopped.
+
+If startup reports an existing session, Stillwatch leaves it alone. Another
+instance may be running, or a crash or forced termination may have left the
+session behind. In an administrator PowerShell window, check all users'
+processes and the session before taking action.
+
+    Get-Process -Name stillwatch -IncludeUserName
+    logman query Stillwatch -ets
+
+If a listener is running, stop it from its own terminal. Only if you have
+confirmed that the session is abandoned and belongs to Stillwatch, run
+`logman stop Stillwatch -ets` and restart Stillwatch. If in doubt, leave
+the session alone.
 
 ## Running processes at startup
 
