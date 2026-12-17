@@ -118,30 +118,48 @@ only, without following a final reparse point, and closed at once. It holds:
 - size, creation time and last write time,
 - the volume serial number and file ID, so a different file renamed or moved
   over the path is a change even with identical size and times,
-- the ID of the volume's NTFS or ReFS change journal and the file's update
-  sequence number (USN), so a rewrite that keeps size and times, or restores
-  them, is a change while the journal is active.
+- the file's update sequence number (USN), so a rewrite that keeps size and
+  times, or restores them, is a change while the volume's change journal is
+  active,
+- when available, the ID of the change journal that issued that USN.
 
 Any difference in any part is reported as `changed`, including a part that
 becomes readable or unreadable, such as a journal being created or deleted,
-or a passing failure of the ID or USN query on a file that can otherwise be
-read. A file's USN at or past the journal's next USN is ignored as left from
-an earlier journal. The USN is read per file with `FSCTL_READ_FILE_USN_DATA`
-and the journal is only queried for its ID and next USN: Stillwatch never
-creates or changes a change journal, never reads its records, and does not
-poll.
+or a passing failure of the ID, USN or journal query on a file that can
+otherwise be read.
 
-Limits: an equal stamp is evidence, not proof, of unchanged content; file
-contents are never hashed. The USN also moves for changes NTFS journals
-without touching the content, such as security, attribute, extended attribute,
-stream, hard link and rename changes, so these can be reported as `changed`
-with the same version. On volumes without an active change journal (FAT,
-exFAT, a deleted journal) the USN is absent, and a file rewritten in place
-with the same size, creation time and last write time is treated as
-unchanged. Deleting or recreating a journal changes every stamp on the
-volume, so each tracked file is reported as `changed` on its next launch.
-File IDs that the file system does not provide are likewise absent and add
-no evidence.
+The USN is read per file with `FSCTL_READ_FILE_USN_DATA` and is compared on
+its own. The journal ID is extra context, so that equal USNs from different
+journals are told apart. Microsoft documents `FSCTL_QUERY_USN_JOURNAL` for
+volume handles; Stillwatch asks it through the file's own handle instead of
+opening the volume on every launch, and leaves the ID out if the query fails.
+The ID is also left out when the file's USN lies outside the journal's range,
+below its lowest valid USN (older than the journal) or at or past its next
+USN (left from an earlier journal). Stillwatch never creates or changes a
+change journal, never reads its records, and does not poll.
+
+Limits:
+
+- An equal stamp is evidence, not proof, of unchanged content; file contents
+  are never hashed. A launch is compared only with the last stamp seen at its
+  path, so any number of changes in between are reported as one `changed`.
+- The USN moves when the journal records a change, not on every write; the
+  file system may combine several changes while the file is open into one
+  record. Stillwatch does not guarantee that every write is seen, nor that
+  every file system or volume, including every ReFS version, keeps USNs.
+- The USN also moves for changes that leave the content alone, such as
+  security, attribute, extended attribute, stream, hard link and rename
+  changes, so these can be reported as `changed` with the same version.
+- On volumes without an active change journal (FAT, exFAT, a deleted journal)
+  the USN is absent or does not move, and a file rewritten in place with the
+  same size, creation time and last write time is treated as unchanged.
+- Deleting or recreating a journal changes the stamp of each file whose USN
+  or journal context changes with it, so those files are reported as
+  `changed` on their next launch. If the journal ID cannot be read and a
+  recreated journal happens to give a rewritten file its earlier USN, the
+  rewrite is missed.
+- File IDs that the file system does not provide are likewise absent and add
+  no evidence.
 
 ## Initial Windows x64 release baseline
 
