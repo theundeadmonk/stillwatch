@@ -1,4 +1,5 @@
 mod inspect;
+mod processes;
 
 use inspect::{Change, Inspector, Launch, Metadata};
 use std::{
@@ -21,8 +22,8 @@ const INVALID: u64 = u64::MAX;
 static CONSUMER: AtomicU64 = AtomicU64::new(INVALID);
 
 thread_local! {
-    // ProcessTrace delivers every event on its own thread, so no locking is needed.
-    // The inspector is created on the first event.
+    // The startup snapshot and ProcessTrace both run on the thread that calls
+    // ProcessTrace, so no locking is needed. The inspector is created on first use.
     static INSPECTOR: RefCell<Inspector> = RefCell::new(Inspector::default());
 }
 
@@ -79,7 +80,15 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         return;
     }
     let end = image.iter().position(|&c| c == 0).unwrap_or(image.len());
-    let native = String::from_utf16_lossy(&image[..end]);
+    report(
+        u32::from_le_bytes(pid),
+        &String::from_utf16_lossy(&image[..end]),
+    );
+}
+
+/// Prints a process if its executable is new or changed. Returns false and
+/// stops listening if stdout is closed.
+fn report(pid: u32, native: &str) -> bool {
     // Only new and changed local executables are reported.
     let Some(Launch {
         path,
@@ -92,9 +101,9 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
                 file_version,
             },
         change,
-    }) = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(&native))
+    }) = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(native))
     else {
-        return;
+        return true;
     };
     let name = path.rsplit('\\').next().unwrap_or_default();
     let field = |value: &str| value.replace(|c: char| c.is_control(), " ");
@@ -112,7 +121,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         }
     };
     let line = [
-        u32::from_le_bytes(pid).to_string(),
+        pid.to_string(),
         field(name),
         field(&path),
         optional(arch),
@@ -126,7 +135,9 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     // Never panic across the native callback if stdout is closed.
     if writeln!(io::stdout(), "{line}").is_err() {
         close_consumer();
+        return false;
     }
+    true
 }
 
 fn listen(session: CONTROLTRACE_HANDLE, name: &mut [u16]) -> Result<()> {
@@ -159,8 +170,21 @@ fn listen(session: CONTROLTRACE_HANDLE, name: &mut [u16]) -> Result<()> {
             io::stderr(),
             "Listening for process starts. Press Ctrl+C to stop."
         );
+        // The session buffers new events until ProcessTrace delivers them on
+        // this thread, so running processes are reported first, and an
+        // executable seen by both is reported once by the shared inventory.
+        let listing = processes::for_each_running(|pid, native| {
+            CONSUMER.load(Ordering::SeqCst) != INVALID && report(pid, native)
+        });
+        if let Err(error) = listing {
+            let _ = writeln!(
+                io::stderr(),
+                "Stillwatch: could not list running processes: {error}"
+            );
+        }
         let status = ProcessTrace(&[trace], None, None);
-        if status == ERROR_CANCELLED {
+        // Ctrl+C or a closed stdout may close the consumer before ProcessTrace.
+        if status == ERROR_CANCELLED || CONSUMER.load(Ordering::SeqCst) == INVALID {
             Ok(())
         } else {
             status.ok()
