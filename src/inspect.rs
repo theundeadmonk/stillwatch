@@ -381,7 +381,6 @@ struct Seen {
 #[derive(Default)]
 struct Inventory {
     seen: HashMap<String, Seen>,
-    warned: bool,
 }
 
 impl Inventory {
@@ -420,11 +419,10 @@ impl Inventory {
         Some((metadata, change))
     }
 
-    /// Returns true only the first time the inventory is found full.
-    fn just_filled(&mut self) -> bool {
-        let first = !self.warned && self.seen.len() >= MAX_INVENTORY;
-        self.warned |= first;
-        first
+    /// Returns true if `change` added the path that filled the inventory.
+    /// Paths are never removed, so this happens at most once.
+    fn filled_by(&self, change: &Change) -> bool {
+        *change == Change::New && self.seen.len() == MAX_INVENTORY
     }
 }
 
@@ -465,15 +463,14 @@ impl Inspector {
         }
         // A missing or unreadable file is skipped like a failed inspection.
         let stamp = Stamp::of(&path)?;
-        let result = self.inventory.record(&path, stamp, || inspect(&path));
-        if self.inventory.just_filled() {
+        let (metadata, change) = self.inventory.record(&path, stamp, || inspect(&path))?;
+        if self.inventory.filled_by(&change) {
             // Never panic in the ETW callback if stderr is closed.
             let _ = writeln!(
                 io::stderr(),
                 "Stillwatch: inventory full at {MAX_INVENTORY} paths; other new paths are reported as uncached on every launch."
             );
         }
-        let (metadata, change) = result?;
         Some(Launch {
             path,
             metadata,
@@ -765,9 +762,9 @@ mod tests {
         let mut inventory = Inventory::default();
         let mut warnings = 0;
         let mut record = |inventory: &mut Inventory, path: &str, stamp, version: &str| {
-            let result = inventory.record(path, stamp, || Some(self::version(version)));
-            warnings += usize::from(inventory.just_filled());
-            result.map(|(_, change)| change)
+            let (_, change) = inventory.record(path, stamp, || Some(self::version(version)))?;
+            warnings += usize::from(inventory.filled_by(&change));
+            Some(change)
         };
         let paths: Vec<String> = (0..MAX_INVENTORY)
             .map(|i| format!("C:\\tools\\{i}.exe"))
