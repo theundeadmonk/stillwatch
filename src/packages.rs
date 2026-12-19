@@ -737,22 +737,23 @@ mod tests {
         );
         assert_eq!(calls.current, 0);
         // Failures before iteration name their step.
-        for (step, line) in [
-            ("setup", "listing stopped at setup (error 0x8001010E)"),
+        for (step, code, line) in [
+            (
+                "setup",
+                HRESULT(0x8001010E_u32 as i32),
+                "listing stopped at setup (error 0x8001010E)",
+            ),
             (
                 "activation",
+                HRESULT(0x80040154_u32 as i32),
                 "listing stopped at activation (error 0x80040154)",
             ),
             (
                 "query",
+                E_ACCESSDENIED,
                 "listing stopped at query (error 0x80070005, access denied)",
             ),
         ] {
-            let code = match step {
-                "setup" => HRESULT(0x8001010E_u32 as i32),
-                "activation" => HRESULT(0x80040154_u32 as i32),
-                _ => E_ACCESSDENIED,
-            };
             let mut out = Vec::new();
             let mut err = Vec::new();
             let exit = finish(
