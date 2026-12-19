@@ -354,9 +354,11 @@ fn list<R: Registry>(registry: &R, source: &Source, out: &mut impl Write) -> io:
             continue;
         };
         // The child is closed before its row is written.
-        let Some(row) = read(registry, &root, source, &name[..=len], &key, &mut report) else {
+        let Some((row, omitted)) = read(registry, &root, source, &name[..=len], &key) else {
+            report.skipped += 1;
             continue;
         };
+        report.omitted += omitted;
         if written + row.len() > MAX_OUTPUT {
             report.output_limit = true;
             break;
@@ -382,20 +384,17 @@ fn key_name(buffer: &[u16; NAME_UNITS], len: usize) -> Option<String> {
     String::from_utf16(units).ok()
 }
 
-/// Reads one registration into an output row with its line break. `None`
-/// if the key could not be opened or was deleted while being read.
+/// Reads one registration into an output row with its line break, and the
+/// number of values left blank because they were unusable. `None` if the
+/// key could not be opened or was deleted while being read.
 fn read<R: Registry>(
     registry: &R,
     root: &R::Key,
     source: &Source,
     name: &[u16],
     key: &str,
-    report: &mut Report,
-) -> Option<String> {
-    let Ok(child) = registry.open_child(root, source, name) else {
-        report.skipped += 1;
-        return None;
-    };
+) -> Option<(String, u32)> {
+    let child = registry.open_child(root, source, name).ok()?;
     let mut data = [0; DATA_BYTES];
     let mut omitted = 0;
     let mut cell = |value: Result<String, Problem>| match value {
@@ -408,32 +407,25 @@ fn read<R: Registry>(
     };
     let mut cells = Vec::with_capacity(TEXT_FIELDS.len() + 1);
     for field in &TEXT_FIELDS {
-        data.fill(0);
         let data = &mut data[..(field.limit + 1) * 2];
+        data.fill(0);
         let (status, kind, len) = registry.query(&child, field, data);
-        let Some(text) = cell(text_value(status, kind, len, data, field.limit)) else {
-            report.skipped += 1;
-            return None;
-        };
+        let text = cell(text_value(status, kind, len, data, field.limit))?;
         cells.push(escape(&text));
     }
-    data.fill(0);
     let data = &mut data[..4];
+    data.fill(0);
     let (status, kind, len) = registry.query(&child, &COMPONENT, data);
-    let Some(component) = cell(component_value(status, kind, len, data)) else {
-        report.skipped += 1;
-        return None;
-    };
-    drop(child);
-    report.omitted += omitted;
-    Some(format!(
+    let component = cell(component_value(status, kind, len, data))?;
+    let row = format!(
         "{}\t{}\t{}\t{}\t{}\n",
         source.scope,
         source.view,
         escape(key),
         cells.join("\t"),
         component
-    ))
+    );
+    Some((row, omitted))
 }
 
 /// The bytes a query returned. `None` for an absent value.
