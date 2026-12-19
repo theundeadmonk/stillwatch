@@ -4,6 +4,7 @@ mod lifecycle;
 mod native;
 mod pe;
 mod processes;
+mod registry;
 
 use failures::Failures;
 use inspect::{Change, Failure, Inspector, Launch, Metadata, Mode, Reason, Sighting};
@@ -30,8 +31,9 @@ const PROCESS: u64 = 0x10;
 static LIFECYCLE: Lifecycle<Etw> = Lifecycle::new(Etw);
 
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
-                     Usage: stillwatch.exe [--paths-only]\n  \
-                     --paths-only  Report executable paths without opening the files.\n";
+                     Usage: stillwatch.exe [--paths-only | --registered]\n  \
+                     --paths-only  Report executable paths without opening the files.\n  \
+                     --registered  List desktop app registrations once, then exit.\n";
 
 const PATHS_ONLY_NOTICE: &str = "Stillwatch: paths-only mode. Executable files are not opened, \
                                  so file inspection and change detection are off.\n";
@@ -371,16 +373,27 @@ fn watch() -> Result<()> {
     result.and(LIFECYCLE.result())
 }
 
-/// Reads the command line: no arguments for full mode, or exactly
-/// `--paths-only`. Anything else, including a repeat, is refused.
-fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
+/// What one run of Stillwatch does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    /// Monitor process starts in the given mode.
+    Watch(Mode),
+    /// List desktop app registrations once, then exit.
+    Registered,
+}
+
+/// Reads the command line: no arguments for full monitoring, or exactly one
+/// of `--paths-only` or `--registered`. Anything else, including a repeat or
+/// a combination, is refused.
+fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
-    let mode = match args.next() {
-        None => Mode::Full,
-        Some(arg) if arg == "--paths-only" => Mode::PathsOnly,
+    let command = match args.next() {
+        None => Command::Watch(Mode::Full),
+        Some(arg) if arg == "--paths-only" => Command::Watch(Mode::PathsOnly),
+        Some(arg) if arg == "--registered" => Command::Registered,
         Some(_) => return None,
     };
-    args.next().is_none().then_some(mode)
+    args.next().is_none().then_some(command)
 }
 
 /// Installs the session's only inspector on this thread. False if one is
@@ -397,9 +410,17 @@ fn install(inspector: Inspector) -> bool {
 
 fn main() -> std::process::ExitCode {
     // Arguments are checked before the handler is registered or ETW is used.
-    let Some(mode) = parse(std::env::args_os().skip(1)) else {
-        let _ = io::stderr().write_all(USAGE.as_bytes());
-        return std::process::ExitCode::FAILURE;
+    let mode = match parse(std::env::args_os().skip(1)) {
+        Some(Command::Watch(mode)) => mode,
+        // The registration list never starts monitoring.
+        Some(Command::Registered) => {
+            let code = registry::run(&mut io::stdout().lock(), &mut io::stderr());
+            return std::process::ExitCode::from(code);
+        }
+        None => {
+            let _ = io::stderr().write_all(USAGE.as_bytes());
+            return std::process::ExitCode::FAILURE;
+        }
     };
     if !install(Inspector::new(mode)) {
         let _ = writeln!(
@@ -503,14 +524,29 @@ mod tests {
     }
 
     #[test]
-    fn accepts_no_arguments_or_exactly_paths_only() {
+    fn accepts_no_arguments_or_exactly_one_option() {
         let args = |args: &[&str]| parse(args.iter().map(OsString::from));
-        assert_eq!(args(&[]), Some(Mode::Full));
-        assert_eq!(args(&["--paths-only"]), Some(Mode::PathsOnly));
+        assert_eq!(args(&[]), Some(Command::Watch(Mode::Full)));
+        assert_eq!(
+            args(&["--paths-only"]),
+            Some(Command::Watch(Mode::PathsOnly))
+        );
+        assert_eq!(args(&["--registered"]), Some(Command::Registered));
         for refused in [
             &["--paths-only", "--paths-only"][..],
             &["--paths-only", "x"],
             &["x", "--paths-only"],
+            &["--registered", "--registered"],
+            &["--registered", "--paths-only"],
+            &["--paths-only", "--registered"],
+            &["--registered", "x"],
+            &["x", "--registered"],
+            &["--Registered"],
+            &["--registered="],
+            &["--registered "],
+            &["-registered"],
+            &["registered"],
+            &["--register"],
             &["--path-only"],
             &["--PATHS-ONLY"],
             &["--paths-only="],
@@ -526,7 +562,11 @@ mod tests {
         units.push(0xd800);
         assert_eq!(parse([OsString::from_wide(&units)]), None);
         assert_eq!(parse([OsString::from_wide(&[0xd800])]), None);
+        let mut units: Vec<u16> = "--registered".encode_utf16().collect();
+        units.push(0xdc00);
+        assert_eq!(parse([OsString::from_wide(&units)]), None);
         assert!(USAGE.is_ascii() && !USAGE.contains("--path-only"));
+        assert!(USAGE.contains("[--paths-only | --registered]"));
     }
 
     #[test]

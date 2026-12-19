@@ -29,10 +29,16 @@ To report executable paths without opening the files, run:
 
     .\target\release\stillwatch.exe --paths-only
 
-See [Paths-only mode](#paths-only-mode). Stillwatch accepts either no
-arguments or exactly `--paths-only`. Earlier versions ignored arguments; any
-other argument, a repeat or a typo now prints a usage message and exits with
-an error before monitoring starts.
+See [Paths-only mode](#paths-only-mode). To list desktop app registrations
+once and exit, without monitoring, from an ordinary terminal, run:
+
+    .\target\release\stillwatch.exe --registered
+
+See [Registered software](#registered-software). Stillwatch accepts no
+arguments, exactly `--paths-only` or exactly `--registered`. Earlier
+versions ignored arguments; any other argument, a repeat, a combination or a
+typo now prints a usage message and exits with an error before any work
+starts.
 
 ## Stopping and restarting
 
@@ -368,6 +374,85 @@ set is full and the path is printed without being tracked.
   long or not valid text. That is the only failed check in this mode: no
   file is opened, so no file check can fail, and no version check runs,
   so no incomplete version check is reported.
+
+## Registered software
+
+`stillwatch.exe --registered` reads the desktop app registrations that
+installers leave under `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`,
+prints one line per registration, then exits. It needs no elevation, starts
+no ETW session, and opens no executable, folder or path named in the
+registry. It never writes to the registry, expands or resolves a value,
+runs a command it finds, or loads another user's registry. It is a separate
+one-shot command: monitoring, the inventory and failed-check counts are
+untouched.
+
+A registration says what an installer recorded. It does not prove that the
+program is still installed, does not match any executable Stillwatch sees,
+and its version is the version the installer registered, not a file
+version. Hidden components, entries without a name and repeated names are
+all listed: nothing is filtered, merged or sorted.
+
+Three sources are read in this order, each once, with a fixed label pair:
+
+- `machine` `64`: the machine key in the 64-bit registry view.
+- `machine` `32`: the machine key in the 32-bit registry view.
+- `user` `shared`: the key of the account running the command, shared by
+  both views. Running as another account lists that account's entries.
+
+The output is tab-separated text with LF line breaks and a header line:
+
+    scope  view  key  name  publisher  registered_version  install_location  system_component
+
+`key` is the registration's subkey name, which identifies it together with
+`scope` and `view`. `name`, `publisher`, `registered_version` and
+`install_location` are the `DisplayName`, `Publisher`, `DisplayVersion` and
+`InstallLocation` string values, taken literally: a `%...%` variable is
+shown as written, never expanded. `system_component` is the
+`SystemComponent` value in decimal, where `1` marks a component that
+Windows hides from its app list. Unlike the monitoring rows, a blank cell
+means the value is absent, empty or unusable, never `-`.
+
+- Every text cell is escaped to printable ASCII with Rust's
+  `char::escape_default`: backslashes, quotes, tabs, line breaks, other
+  control characters and every non-ASCII character are shown as escapes,
+  such as `\\`, `\t` or `\u{e9}`, so a path like `C:\Apps` prints as
+  `C:\\Apps` and localized names are less readable. A leading `=`, `+`, `-`
+  or `@`, after any spaces, is also shown as a Unicode escape. Treat every
+  cell as untrusted text and prefer a plain text viewer; the escaping is not
+  a promise that spreadsheet programs open the file safely.
+- The output names installed software and install folders, which can
+  include user names and other private details. Share it with care.
+- Values are limited to 512 UTF-16 units for the name and publisher, 128
+  for the version and 2,048 for the install location. A text value that is
+  not `REG_SZ` or `REG_EXPAND_SZ`, is longer, is not valid UTF-16 or contains
+  a NUL before its end, a `SystemComponent` that is not a 4-byte DWORD or
+  an empty string, or a value that cannot be read is left blank and counted.
+  The other cells of that registration are kept.
+- Each source lists at most 8,192 subkeys and 8 MiB of rows. A source that
+  reaches a limit stops at a complete row. Subkey names that are empty,
+  truncated, contain a backslash or are not valid UTF-16 are skipped
+  without being opened.
+- The registry is read live, not as a snapshot. A registration that is
+  added, removed or changed during the pass can be missed, listed twice or
+  show values from different moments. A key deleted while it is read is
+  dropped and counted. Registry links are opened as the link itself and
+  never followed, so a linked source or subkey can show as empty or blank.
+
+A missing source is normal and lists nothing. If a source cannot be opened,
+a subkey is skipped, a value is left blank, a limit is reached or listing
+stops on an error, stderr gets one line for that source with fixed labels,
+counts and any Windows error number, never a key name or value, such as:
+
+    Stillwatch: incomplete registrations from machine/64: keys skipped = 1, values omitted = 2.
+
+The exit code is 0 when every source was read in full, including empty
+sources, and 2 when the pass finished with gaps. Every row written on exit
+2 is complete and still usable, but the list is incomplete. A value that is
+always malformed, or a subkey removed during the pass, can return 2 every
+time. If stdout cannot be written, Stillwatch stops at once, prints
+`Stillwatch: could not write the registration list.` and exits with 1, as
+it does for a usage error. Output is synchronous, so a stalled pipe delays
+the exit.
 
 ## Failed checks
 
