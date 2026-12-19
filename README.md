@@ -25,6 +25,15 @@ PID in the listener within a few seconds; if a cmd.exe was already running at
 startup it was printed then and this start prints nothing. Run it again: the
 repeat prints nothing, because cmd.exe has not changed.
 
+To report executable paths without opening the files, run:
+
+    .\target\release\stillwatch.exe --paths-only
+
+See [Paths-only mode](#paths-only-mode). Stillwatch accepts either no
+arguments or exactly `--paths-only`. Earlier versions ignored arguments; any
+other argument, a repeat or a typo now prints a usage message and exits with
+an error before monitoring starts.
+
 ## Stopping and restarting
 
 Press Ctrl+C or Ctrl+Break to stop. Stillwatch also tries to release its ETW
@@ -308,6 +317,54 @@ Limits:
   rewrite is missed.
 - File IDs that the file system does not provide are likewise absent and add
   no evidence.
+
+## Paths-only mode
+
+With `--paths-only`, Stillwatch never opens an executable, any folder on its
+path or its volume to inspect it, even when the name looks local. It applies
+the same [path checks](#path-checks) to image names as text, using only the
+names Windows reports, the drive letter mappings and the Windows folder.
+There is no fallback: if a name cannot be resolved, no file is opened
+instead. At startup it prints a notice to stderr that file inspection and
+change detection are off. Running without arguments is unchanged, and still
+opens files with the limits described above, including redirection that a
+file system filter or bind link can apply to an open.
+
+Each running process at startup and each process start whose resolved path
+has not been printed before prints one line with the same nine columns.
+The architecture and the four version fields are always `-`, and the last
+column is `path only`:
+
+    4242  cmd.exe  C:\WINDOWS\System32\cmd.exe  -  -  -  -  -  path only
+
+A path is a sighting of a name, not a check of a file. Stillwatch makes no
+claim about where the file is stored, whether it exists or can be read,
+which file ran, what Windows itself does to start the process, where output
+is redirected, or what the started program does on the network. Nothing is
+ever reported as new, changed or uncached.
+
+- Paths are kept in memory as in the [inventory](#executable-inventory),
+  compared case-insensitively, at most 10,000 of them. A later start of a
+  tracked path prints nothing, even if the file was replaced, and names
+  that differ only in case share an entry, so one can hide another. After
+  the set is full, Stillwatch prints the same one-time warning, and each
+  start of an untracked path prints `path only uncached`.
+- The path is shown as resolved from the image name. It may be stale, a
+  virtual or linked location, or one of several names for the same file,
+  such as a hard link or short name.
+- Paths that the default mode would fail to read, such as missing,
+  inaccessible or linked locations, are printed, so output can include
+  sensitive folder and file names. In the name and path columns only, each
+  control character, U+2028, U+2029 and each Unicode bidirectional control
+  (U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069) is shown
+  as a space. Paths are compared as reported, before this replacement.
+- The same names are skipped or refused as in the default mode: UNC and
+  network paths, drive letters that are not present, and other namespaces
+  print nothing, while unsupported or unmapped volumes, substituted drives,
+  drive mappings that changed and unusual names are counted as "Path could
+  not be checked safely". Those are the only failed checks in this mode,
+  together with image names that could not be read; no version check runs,
+  so no incomplete version check is reported.
 
 ## Failed checks
 

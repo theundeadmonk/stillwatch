@@ -1,5 +1,8 @@
 //! Read-only, offline inspection of executable images named by ETW.
 //!
+//! In paths-only mode nothing on an image's path is opened: names are only
+//! resolved and checked as text against the drive letter mappings.
+//!
 //! Files are only opened for reading. The PE header and embedded version
 //! resource are parsed as bytes through one handle. Nothing is executed.
 //!
@@ -12,7 +15,7 @@ use crate::{
     pe,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, Read, Seek, Write},
     os::windows::{
@@ -773,6 +776,45 @@ impl Inventory {
     }
 }
 
+/// Resolved paths sighted in paths-only mode, up to `MAX_INVENTORY`, keyed
+/// by case-folded path as the inventory keys them. Holds no file details.
+#[derive(Default)]
+struct Paths {
+    seen: HashSet<String>,
+}
+
+impl Paths {
+    /// Returns a sighting for a path not seen before, or `None` for a tracked
+    /// repeat. Once full, other paths are reported as uncached on every
+    /// sighting and never stored.
+    fn sight(&mut self, path: String) -> Option<Sighting> {
+        let key = path.to_lowercase();
+        if self.seen.contains(&key) {
+            return None;
+        }
+        let cached = self.seen.len() < MAX_INVENTORY;
+        if cached {
+            self.seen.insert(key);
+        }
+        Some(Sighting::Path { path, cached })
+    }
+
+    /// Returns true if `sighting` added the path that filled the set.
+    /// Paths are never removed, so this happens at most once.
+    fn filled_by(&self, sighting: &Sighting) -> bool {
+        matches!(sighting, Sighting::Path { cached: true, .. }) && self.seen.len() == MAX_INVENTORY
+    }
+}
+
+/// Warns once that the inventory or path set is full.
+fn warn_full() {
+    // Never panic in the ETW callback if stderr is closed.
+    let _ = writeln!(
+        io::stderr(),
+        "Stillwatch: inventory full at {MAX_INVENTORY} paths; other new paths are reported as uncached on every launch."
+    );
+}
+
 /// A local file that could not be checked, with its resolved path, or the
 /// image name if it has none.
 #[derive(Debug, PartialEq, Eq)]
@@ -781,31 +823,60 @@ pub struct Failure {
     pub reason: Reason,
 }
 
-/// Resolves ETW image names and reports new and changed local executables.
+/// How a session handles local image names, chosen once at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Inspect each new or changed executable and keep its file stamp.
+    Full,
+    /// Report each resolved path once without opening anything on it.
+    PathsOnly,
+}
+
+/// What a session remembers of the paths it reported. Only the full
+/// variant holds a file inventory, so only it can reach `check`.
+enum Tracking {
+    Full(Inventory),
+    PathsOnly(Paths),
+}
+
+/// Something to report for an image name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sighting {
+    /// A new or changed local executable, inspected in full mode.
+    Launch(Launch),
+    /// A resolved path first seen in paths-only mode, or seen again after the
+    /// path set filled (`cached` false). Nothing on the path was opened.
+    Path { path: String, cached: bool },
+}
+
+/// Resolves ETW image names and reports new and changed local executables,
+/// or in paths-only mode their first resolved paths.
 pub struct Inspector {
     devices: Devices,
     refreshed: Instant,
     /// A drive letter was found mapped to another volume since the refresh.
     stale: bool,
-    inventory: Inventory,
+    tracking: Tracking,
 }
 
-impl Default for Inspector {
-    fn default() -> Self {
+impl Inspector {
+    pub fn new(mode: Mode) -> Self {
         Self {
             devices: Devices::query(),
             refreshed: Instant::now(),
             stale: false,
-            inventory: Inventory::default(),
+            tracking: match mode {
+                Mode::Full => Tracking::Full(Inventory::default()),
+                Mode::PathsOnly => Tracking::PathsOnly(Paths::default()),
+            },
         }
     }
-}
 
-impl Inspector {
-    /// Returns a launch to report, `Ok(None)` for unchanged repeats and for
-    /// images that are not on a local disk, or why a local image could not
-    /// be checked.
-    pub fn lookup(&mut self, native: &str) -> Result<Option<Launch>, Failure> {
+    /// Returns a sighting to report, `Ok(None)` for unchanged or tracked
+    /// repeats and for images that are not on a local disk, or why a local
+    /// image name could not be checked. Both modes apply the same name and
+    /// drive checks; only full mode then opens anything on the path.
+    pub fn lookup(&mut self, native: &str) -> Result<Option<Sighting>, Failure> {
         let mut resolved = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, and a moved one on a
         // lookup after its letter was found remapped, at most every few seconds.
@@ -836,7 +907,17 @@ impl Inspector {
                 reason: Reason::UnsafePath,
             });
         }
-        let checked = check(&target, &mut self.inventory);
+        let inventory = match &mut self.tracking {
+            Tracking::Full(inventory) => inventory,
+            Tracking::PathsOnly(paths) => {
+                let found = paths.sight(target.path);
+                if found.as_ref().is_some_and(|found| paths.filled_by(found)) {
+                    warn_full();
+                }
+                return Ok(found);
+            }
+        };
+        let checked = check(&target, inventory);
         let path = target.path;
         let (
             Observation {
@@ -850,20 +931,22 @@ impl Inspector {
             Ok(None) => return Ok(None),
             Err(reason) => return Err(Failure { path, reason }),
         };
-        if self.inventory.filled_by(&change) {
-            // Never panic in the ETW callback if stderr is closed.
-            let _ = writeln!(
-                io::stderr(),
-                "Stillwatch: inventory full at {MAX_INVENTORY} paths; other new paths are reported as uncached on every launch."
-            );
+        if inventory.filled_by(&change) {
+            warn_full();
         }
-        Ok(Some(Launch {
+        Ok(Some(Sighting::Launch(Launch {
             path,
             metadata,
             change,
             incomplete,
-        }))
+        })))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls to `check` on this thread, the only route to opening a path.
+    pub static CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Probes a local file and, if it is new or changed, inspects and records
@@ -874,6 +957,8 @@ fn check(
     target: &Target,
     inventory: &mut Inventory,
 ) -> Result<Option<(Observation, Change)>, Reason> {
+    #[cfg(test)]
+    CHECKS.set(CHECKS.get() + 1);
     let _exposed = Exposure::new().ok_or(Reason::UnsafePath)?;
     let parent = target.parent()?;
     let name = target.file_name();
@@ -902,6 +987,21 @@ mod tests {
             },
         },
     };
+
+    /// The launch of a successful full-mode lookup.
+    fn launched(found: Result<Option<Sighting>, Failure>) -> Launch {
+        match found {
+            Ok(Some(Sighting::Launch(launch))) => launch,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn inventory(inspector: &Inspector) -> &Inventory {
+        match &inspector.tracking {
+            Tracking::Full(inventory) => inventory,
+            Tracking::PathsOnly(_) => panic!("paths-only inspector"),
+        }
+    }
 
     /// C: and D: are disk volumes, E: a CD-ROM and Z: a network drive.
     fn devices() -> Devices {
@@ -1226,16 +1326,16 @@ mod tests {
             SetFileAttributesW(&HSTRING::from(dir.to_str().unwrap()), attributes)
         };
         set(FILE_ATTRIBUTE_OFFLINE).unwrap();
-        let mut inspector = Inspector::default();
+        let mut inspector = Inspector::new(Mode::Full);
         let refused = Err(Failure {
             path: name.into(),
             reason: Reason::UnsafePath,
         });
         assert_eq!(inspector.lookup(name), refused);
         assert_eq!(probe(name), Err(Reason::UnsafePath));
-        assert!(inspector.inventory.seen.is_empty());
+        assert!(inventory(&inspector).seen.is_empty());
         set(FILE_ATTRIBUTE_NORMAL).unwrap();
-        assert_eq!(inspector.lookup(name).unwrap().unwrap().change, Change::New);
+        assert_eq!(launched(inspector.lookup(name)).change, Change::New);
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }
@@ -1245,7 +1345,7 @@ mod tests {
         let real = scratch("link-real");
         std::fs::create_dir(&real).unwrap();
         std::fs::write(real.join("a.exe"), pe(0x8664, 0x80)).unwrap();
-        let mut inspector = Inspector::default();
+        let mut inspector = Inspector::new(Mode::Full);
         assert!(
             inspector
                 .lookup(real.join("a.exe").to_str().unwrap())
@@ -1276,7 +1376,7 @@ mod tests {
                 Err(e) => panic!("could not create the test link: {e}"),
             }
         }
-        assert_eq!(inspector.inventory.seen.len(), 1);
+        assert_eq!(inventory(&inspector).seen.len(), 1);
         std::fs::remove_file(real.join("a.exe")).unwrap();
         std::fs::remove_dir(&real).unwrap();
     }
@@ -1323,7 +1423,7 @@ mod tests {
         stale.drives[at] = Some(Drive::Volume("\\Device\\HarddiskVolume999999".into()));
         let mut inspector = Inspector {
             devices: stale,
-            ..Inspector::default()
+            ..Inspector::new(Mode::Full)
         };
         let refused = |path: &str| {
             Err(Failure {
@@ -1335,7 +1435,7 @@ mod tests {
         // The native name is unmapped and refused until a refresh is due.
         assert_eq!(inspector.lookup(&native), refused(&native));
         inspector.refreshed -= REFRESH_INTERVAL;
-        assert_eq!(inspector.lookup(&native).unwrap().unwrap().path, path);
+        assert_eq!(launched(inspector.lookup(&native)).path, path);
         assert_eq!(inspector.lookup(&path), Ok(None));
     }
 
@@ -1370,7 +1470,7 @@ mod tests {
         stale.drives[old] = volume;
         let mut inspector = Inspector {
             devices: stale,
-            ..Inspector::default()
+            ..Inspector::new(Mode::Full)
         };
         // Each lookup is refused, with no refresh until one is due.
         for _ in 0..3 {
@@ -1384,7 +1484,7 @@ mod tests {
             assert!(inspector.stale);
         }
         inspector.refreshed -= REFRESH_INTERVAL;
-        assert_eq!(inspector.lookup(&native).unwrap().unwrap().path, path);
+        assert_eq!(launched(inspector.lookup(&native)).path, path);
         assert!(!inspector.stale);
         assert_eq!(inspector.lookup(&native), Ok(None));
     }
@@ -1395,9 +1495,9 @@ mod tests {
         let link = scratch("hard-b.exe");
         std::fs::write(&path, pe(0x8664, 0x80)).unwrap();
         std::fs::hard_link(&path, &link).unwrap();
-        let mut inspector = Inspector::default();
+        let mut inspector = Inspector::new(Mode::Full);
         for name in [&path, &link] {
-            let launch = inspector.lookup(name.to_str().unwrap()).unwrap().unwrap();
+            let launch = launched(inspector.lookup(name.to_str().unwrap()));
             assert_eq!(launch.change, Change::New);
         }
         assert_eq!(inspector.lookup(link.to_str().unwrap()), Ok(None));
@@ -1409,7 +1509,7 @@ mod tests {
     fn lookups_restore_the_placeholder_mode() {
         let mode = || unsafe { RtlQueryThreadPlaceholderCompatibilityMode() };
         let before = mode();
-        let mut inspector = Inspector::default();
+        let mut inspector = Inspector::new(Mode::Full);
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap();
         assert!(inspector.lookup(exe).unwrap().is_some());
@@ -2269,7 +2369,7 @@ mod tests {
             dos_device(win32.chars().next().unwrap()).unwrap(),
             &win32[2..]
         );
-        let mut inspector = Inspector::default();
+        let mut inspector = Inspector::new(Mode::Full);
         let failure = |reason| {
             Err(Failure {
                 path: win32.into(),
@@ -2281,7 +2381,7 @@ mod tests {
         assert_eq!(inspector.lookup(&native), failure(Reason::Header));
         assert_eq!(inspector.lookup(&native), failure(Reason::Header));
         std::fs::copy(format!("{system}\\cmd.exe"), &path).unwrap();
-        let first = inspector.lookup(&native).unwrap().unwrap();
+        let first = launched(inspector.lookup(&native));
         assert_eq!(first.path, win32);
         assert_eq!(first.change, Change::New);
         assert_eq!(
@@ -2290,7 +2390,7 @@ mod tests {
         );
         assert_eq!(inspector.lookup(&native), Ok(None));
         std::fs::copy(format!("{system}\\whoami.exe"), &path).unwrap();
-        let second = inspector.lookup(&native).unwrap().unwrap();
+        let second = launched(inspector.lookup(&native));
         assert!(second.metadata.file_version.is_some());
         assert_eq!(
             second.change,
@@ -2307,5 +2407,129 @@ mod tests {
             inspector.lookup("\\Device\\Mup\\server\\share\\a.exe"),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn paths_only_reports_each_resolved_path_once_without_opening_it() {
+        let root = windows_folder().unwrap();
+        let letter = root.chars().next().unwrap();
+        let device = dos_device(letter).unwrap();
+        let file = scratch("paths-only.exe");
+        std::fs::write(&file, "one").unwrap();
+        let existing = file.to_str().unwrap();
+        let missing = format!("{root}\\stillwatch-missing-{}\\a.exe", std::process::id());
+        let denied = format!("{letter}:\\System Volume Information\\a.exe");
+        let checks = CHECKS.get();
+        let mut inspector = Inspector::new(Mode::PathsOnly);
+        let path = |path: &str| {
+            Ok(Some(Sighting::Path {
+                path: path.into(),
+                cached: true,
+            }))
+        };
+        // The NT name resolves to the drive path, whether or not it exists or
+        // could be read.
+        let native = format!("{device}{}", &missing[2..]);
+        assert_eq!(inspector.lookup(&native), path(&missing));
+        assert_eq!(inspector.lookup(&missing), Ok(None));
+        assert_eq!(inspector.lookup(&missing.to_uppercase()), Ok(None));
+        assert_eq!(inspector.lookup(&denied), path(&denied));
+        assert_eq!(inspector.lookup(existing), path(existing));
+        // A replaced file at a tracked path stays silent.
+        std::fs::write(&file, "replaced").unwrap();
+        assert_eq!(inspector.lookup(existing), Ok(None));
+        // Name and drive checks still apply.
+        let refused = format!("{root}\\a.exe:stream");
+        assert_eq!(
+            inspector.lookup(&refused),
+            Err(Failure {
+                path: refused.clone(),
+                reason: Reason::UnsafePath,
+            })
+        );
+        assert_eq!(
+            inspector.lookup("\\Device\\Mup\\server\\share\\a.exe"),
+            Ok(None)
+        );
+        assert_eq!(inspector.lookup("\\\\server\\share\\a.exe"), Ok(None));
+        assert_eq!(CHECKS.get(), checks);
+        // Full mode checks the same file, and reports its replacement.
+        let mut full = Inspector::new(Mode::Full);
+        std::fs::write(&file, pe(0x8664, 0x80)).unwrap();
+        assert_eq!(launched(full.lookup(existing)).change, Change::New);
+        std::fs::write(&file, pe(0x14c, 0x80)).unwrap();
+        assert!(matches!(
+            launched(full.lookup(existing)).change,
+            Change::Changed { .. }
+        ));
+        assert_eq!(CHECKS.get(), checks + 2);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn paths_only_refuses_stale_mappings_until_refreshed() {
+        let root = windows_folder().unwrap();
+        let path = format!("{root}\\stillwatch-stale.exe");
+        let at = usize::from(root.as_bytes()[0].to_ascii_uppercase() - b'A');
+        let Some(Drive::Volume(device)) = Devices::query().drives[at].clone() else {
+            panic!("{root}");
+        };
+        let native = format!("{device}{}", &path[2..]);
+        let mut stale = Devices::query();
+        stale.drives[at] = Some(Drive::Volume("\\Device\\HarddiskVolume999999".into()));
+        let mut inspector = Inspector {
+            devices: stale,
+            ..Inspector::new(Mode::PathsOnly)
+        };
+        let checks = CHECKS.get();
+        let refused = |path: &str| {
+            Err(Failure {
+                path: path.into(),
+                reason: Reason::UnsafePath,
+            })
+        };
+        assert_eq!(inspector.lookup(&path), refused(&path));
+        assert!(inspector.stale);
+        assert_eq!(inspector.lookup(&native), refused(&native));
+        inspector.refreshed -= REFRESH_INTERVAL;
+        assert_eq!(
+            inspector.lookup(&native),
+            Ok(Some(Sighting::Path {
+                path: path.clone(),
+                cached: true,
+            }))
+        );
+        assert_eq!(inspector.lookup(&path), Ok(None));
+        assert_eq!(CHECKS.get(), checks);
+    }
+
+    #[test]
+    fn full_path_set_keeps_tracked_paths_and_reports_others_uncached() {
+        let mut paths = Paths::default();
+        let mut warnings = 0;
+        let mut sight = |paths: &mut Paths, path: &str| {
+            let found = paths.sight(path.into())?;
+            warnings += usize::from(paths.filled_by(&found));
+            match found {
+                Sighting::Path { cached, .. } => Some(cached),
+                Sighting::Launch(_) => unreachable!(),
+            }
+        };
+        for i in 0..MAX_INVENTORY {
+            assert_eq!(
+                sight(&mut paths, &format!("C:\\tools\\{i}.exe")),
+                Some(true)
+            );
+        }
+        for i in (0..MAX_INVENTORY).rev() {
+            assert_eq!(sight(&mut paths, &format!("C:\\TOOLS\\{i}.EXE")), None);
+        }
+        // Another path is reported on each sighting but never stored.
+        for _ in 0..3 {
+            assert_eq!(sight(&mut paths, "C:\\extra.exe"), Some(false));
+        }
+        assert_eq!(paths.seen.len(), MAX_INVENTORY);
+        assert!(!paths.seen.contains("c:\\extra.exe"));
+        assert_eq!(warnings, 1);
     }
 }
