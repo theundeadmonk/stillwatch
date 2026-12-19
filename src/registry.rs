@@ -481,13 +481,11 @@ fn component_value(
 /// removing at most one final NUL. `None` for an odd length, a remaining
 /// NUL or invalid UTF-16; nothing is repaired.
 fn text(bytes: &[u8], limit: usize) -> Option<String> {
-    if !bytes.len().is_multiple_of(2) {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    let mut units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
+    let mut units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
     if units.last() == Some(&0) {
         units.pop();
     }
