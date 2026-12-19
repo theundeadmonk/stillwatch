@@ -1,0 +1,1215 @@
+//! The standalone `--registered` command: one read-only pass over the
+//! desktop app registrations under the Uninstall key of the machine, in both
+//! registry views, and of the calling user. Registry data is untrusted text:
+//! it is never expanded, resolved, followed, executed or written back.
+
+use std::io::{self, Write};
+use windows::{
+    Win32::{
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+            ERROR_SUCCESS, WIN32_ERROR,
+        },
+        System::Registry::*,
+    },
+    core::{Owned, PCWSTR, PWSTR, w},
+};
+
+const UNINSTALL: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+
+const HEADER: &str = "scope\tview\tkey\tname\tpublisher\tregistered_version\t\
+                      install_location\tsystem_component\n";
+
+/// Names returned per source before one more call checks for the end.
+const MAX_KEYS: u32 = 8192;
+/// Bytes of complete data rows written per source.
+const MAX_OUTPUT: usize = 8 << 20;
+/// A key name of at most 255 UTF-16 units and its terminator.
+const NAME_UNITS: usize = 256;
+/// The largest text limit, plus one unit for an optional final NUL.
+const DATA_BYTES: usize = (2048 + 1) * 2;
+
+const WRITE_FAILED: &str = "Stillwatch: could not write the registration list.\n";
+
+/// One place registrations are read from, with fixed output labels.
+struct Source {
+    scope: &'static str,
+    view: &'static str,
+    root: HKEY,
+    /// The registry view, repeated on every open of the source.
+    flag: REG_SAM_FLAGS,
+}
+
+const SOURCES: [Source; 3] = [
+    Source {
+        scope: "machine",
+        view: "64",
+        root: HKEY_LOCAL_MACHINE,
+        flag: KEY_WOW64_64KEY,
+    },
+    Source {
+        scope: "machine",
+        view: "32",
+        root: HKEY_LOCAL_MACHINE,
+        flag: KEY_WOW64_32KEY,
+    },
+    // The user's Uninstall key is shared by both views.
+    Source {
+        scope: "user",
+        view: "shared",
+        root: HKEY_CURRENT_USER,
+        flag: REG_SAM_FLAGS(0),
+    },
+];
+
+/// A registry value read from each registration.
+struct Field {
+    name: PCWSTR,
+    /// Accepted UTF-16 units, excluding an optional final NUL.
+    limit: usize,
+    #[cfg(test)]
+    label: &'static str,
+}
+
+macro_rules! field {
+    ($name:literal, $limit:expr) => {
+        Field {
+            name: w!($name),
+            limit: $limit,
+            #[cfg(test)]
+            label: $name,
+        }
+    };
+}
+
+const TEXT_FIELDS: [Field; 4] = [
+    field!("DisplayName", 512),
+    field!("Publisher", 512),
+    field!("DisplayVersion", 128),
+    field!("InstallLocation", 2048),
+];
+
+const COMPONENT: Field = field!("SystemComponent", 0);
+
+/// The registry calls one scan makes, replaced by an in-memory registry in
+/// tests. A key closes when dropped.
+trait Registry {
+    type Key;
+    fn open_root(&self, source: &Source) -> Result<Self::Key, WIN32_ERROR>;
+    /// Opens a direct child by its nul-terminated name.
+    fn open_child(
+        &self,
+        root: &Self::Key,
+        source: &Source,
+        name: &[u16],
+    ) -> Result<Self::Key, WIN32_ERROR>;
+    /// The length of the child name at `index`, written to `name`.
+    fn enumerate(
+        &self,
+        root: &Self::Key,
+        index: u32,
+        name: &mut [u16; NAME_UNITS],
+    ) -> Result<usize, WIN32_ERROR>;
+    /// The status, type and returned byte count of one value read into `data`.
+    fn query(
+        &self,
+        key: &Self::Key,
+        field: &Field,
+        data: &mut [u8],
+    ) -> (WIN32_ERROR, REG_VALUE_TYPE, usize);
+}
+
+/// The Windows registry of the calling identity.
+struct System;
+
+/// Opens `path` under `parent` with `REG_OPTION_OPEN_LINK` and takes
+/// ownership of the new handle. A registry link at the final key is opened
+/// as the link itself. Windows still resolves earlier parts of `path`.
+fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
+    let mut key = HKEY::default();
+    // `parent` is a predefined or open key, `path` is nul-terminated and
+    // `key` is written only on success.
+    let status =
+        unsafe { RegOpenKeyExW(parent, path, Some(REG_OPTION_OPEN_LINK.0), access, &mut key) };
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    // A successful open returns a new handle that only this caller closes.
+    Ok(unsafe { Owned::new(key) })
+}
+
+impl Registry for System {
+    type Key = Owned<HKEY>;
+
+    fn open_root(&self, source: &Source) -> Result<Self::Key, WIN32_ERROR> {
+        open(source.root, UNINSTALL, KEY_ENUMERATE_SUB_KEYS | source.flag)
+    }
+
+    fn open_child(
+        &self,
+        root: &Self::Key,
+        source: &Source,
+        name: &[u16],
+    ) -> Result<Self::Key, WIN32_ERROR> {
+        assert_eq!(name.last(), Some(&0));
+        open(**root, PCWSTR(name.as_ptr()), KEY_QUERY_VALUE | source.flag)
+    }
+
+    fn enumerate(
+        &self,
+        root: &Self::Key,
+        index: u32,
+        name: &mut [u16; NAME_UNITS],
+    ) -> Result<usize, WIN32_ERROR> {
+        let mut len = NAME_UNITS as u32;
+        // `len` is the capacity of `name` in units, including the terminator.
+        let status = unsafe {
+            RegEnumKeyExW(
+                **root,
+                index,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(status);
+        }
+        Ok(len as usize)
+    }
+
+    fn query(
+        &self,
+        key: &Self::Key,
+        field: &Field,
+        data: &mut [u8],
+    ) -> (WIN32_ERROR, REG_VALUE_TYPE, usize) {
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut len = u32::try_from(data.len()).unwrap();
+        // `data` is initialized storage of `len` bytes and the name is
+        // nul-terminated. Windows writes at most `len` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                **key,
+                field.name,
+                None,
+                Some(&raw mut kind),
+                Some(data.as_mut_ptr()),
+                Some(&raw mut len),
+            )
+        };
+        (status, kind, len as usize)
+    }
+}
+
+/// Where a source's root key stands after the open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Root {
+    Opened,
+    /// Not present, which is a normal, empty source.
+    Missing,
+    Failed(WIN32_ERROR),
+}
+
+/// What one source contributed, and any gaps in it.
+#[derive(Debug, PartialEq, Eq)]
+struct Report {
+    root: Root,
+    rows: usize,
+    /// Child names that were invalid, or keys that could not be opened or
+    /// were deleted while being read.
+    skipped: u32,
+    /// Values left blank because they were unusable.
+    omitted: u32,
+    key_limit: bool,
+    output_limit: bool,
+    /// The error that ended the listing early.
+    stopped: Option<WIN32_ERROR>,
+}
+
+/// Why a value has no cell.
+#[derive(Debug, PartialEq, Eq)]
+enum Problem {
+    /// Unusable: wrong type, size or encoding, or a failed read.
+    Bad,
+    /// The key was deleted, so the whole registration is dropped.
+    Deleted,
+}
+
+/// Lists all registrations to `out` and summarizes gaps on `err`. Returns
+/// the exit code: 0 complete, 2 complete pass with gaps, 1 output failure.
+pub fn run(out: &mut impl Write, err: &mut impl Write) -> u8 {
+    run_with(&System, out, err)
+}
+
+fn run_with<R: Registry>(registry: &R, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match scan(registry, out) {
+        Ok(reports) => summarize(&reports, err),
+        Err(_) => {
+            let _ = err.write_all(WRITE_FAILED.as_bytes());
+            1
+        }
+    }
+}
+
+/// Writes the header and each source's rows, stopping at the first output
+/// error.
+fn scan<R: Registry>(registry: &R, out: &mut impl Write) -> io::Result<Vec<Report>> {
+    out.write_all(HEADER.as_bytes())?;
+    let reports = SOURCES
+        .iter()
+        .map(|source| list(registry, source, out))
+        .collect::<io::Result<_>>()?;
+    out.flush()?;
+    Ok(reports)
+}
+
+/// Prints a line for each incomplete source. Returns 2 if there was one.
+fn summarize(reports: &[Report], err: &mut impl Write) -> u8 {
+    let mut code = 0;
+    for (source, report) in SOURCES.iter().zip(reports) {
+        if let Some(line) = diagnostic(source, report) {
+            let _ = err.write_all(line.as_bytes());
+            code = 2;
+        }
+    }
+    code
+}
+
+/// A line of fixed labels and counts for an incomplete source.
+fn diagnostic(source: &Source, report: &Report) -> Option<String> {
+    let mut gaps = Vec::new();
+    if let Root::Failed(status) = report.root {
+        gaps.push(format!("source not opened (error {})", status.0));
+    }
+    if report.skipped > 0 {
+        gaps.push(format!("keys skipped = {}", report.skipped));
+    }
+    if report.omitted > 0 {
+        gaps.push(format!("values omitted = {}", report.omitted));
+    }
+    if report.key_limit {
+        gaps.push("key limit reached".to_owned());
+    }
+    if report.output_limit {
+        gaps.push("output limit reached".to_owned());
+    }
+    if let Some(status) = report.stopped {
+        gaps.push(format!("listing stopped (error {})", status.0));
+    }
+    (!gaps.is_empty()).then(|| {
+        format!(
+            "Stillwatch: incomplete registrations from {}/{}: {}.\n",
+            source.scope,
+            source.view,
+            gaps.join(", ")
+        )
+    })
+}
+
+/// Streams the direct children of one source to `out`, in enumeration order.
+fn list<R: Registry>(registry: &R, source: &Source, out: &mut impl Write) -> io::Result<Report> {
+    let mut report = Report {
+        root: Root::Opened,
+        rows: 0,
+        skipped: 0,
+        omitted: 0,
+        key_limit: false,
+        output_limit: false,
+        stopped: None,
+    };
+    let root = match registry.open_root(source) {
+        Ok(root) => root,
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => {
+            report.root = Root::Missing;
+            return Ok(report);
+        }
+        Err(status) => {
+            report.root = Root::Failed(status);
+            return Ok(report);
+        }
+    };
+    let mut name = [0; NAME_UNITS];
+    let mut written = 0;
+    // The call at MAX_KEYS only checks for the end and opens nothing.
+    for index in 0..=MAX_KEYS {
+        name.fill(0);
+        let len = match registry.enumerate(&root, index, &mut name) {
+            Ok(len) => len,
+            Err(ERROR_NO_MORE_ITEMS) => break,
+            Err(status) => {
+                report.stopped = Some(status);
+                break;
+            }
+        };
+        if index == MAX_KEYS {
+            report.key_limit = true;
+            break;
+        }
+        let Some(key) = key_name(&name, len) else {
+            report.skipped += 1;
+            continue;
+        };
+        // The child is closed before its row is written.
+        let Some((row, omitted)) = read(registry, &root, source, &name[..=len], &key) else {
+            report.skipped += 1;
+            continue;
+        };
+        report.omitted += omitted;
+        if written + row.len() > MAX_OUTPUT {
+            report.output_limit = true;
+            break;
+        }
+        out.write_all(row.as_bytes())?;
+        written += row.len();
+        report.rows += 1;
+    }
+    Ok(report)
+}
+
+/// Decodes a child name of `len` units returned by enumeration. `None`
+/// unless it is nonempty, terminated, free of NUL and backslash, and valid
+/// UTF-16, so a lossy or truncated name is never opened.
+fn key_name(buffer: &[u16; NAME_UNITS], len: usize) -> Option<String> {
+    if len == 0 || len >= NAME_UNITS || buffer[len] != 0 {
+        return None;
+    }
+    let units = &buffer[..len];
+    if units.iter().any(|&c| c == 0 || c == u16::from(b'\\')) {
+        return None;
+    }
+    String::from_utf16(units).ok()
+}
+
+/// Reads one registration into an output row with its line break, and the
+/// number of values left blank because they were unusable. `None` if the
+/// key could not be opened or was deleted while being read.
+fn read<R: Registry>(
+    registry: &R,
+    root: &R::Key,
+    source: &Source,
+    name: &[u16],
+    key: &str,
+) -> Option<(String, u32)> {
+    let child = registry.open_child(root, source, name).ok()?;
+    let mut data = [0; DATA_BYTES];
+    let mut omitted = 0;
+    let mut cell = |value: Result<String, Problem>| match value {
+        Ok(text) => Some(text),
+        Err(Problem::Bad) => {
+            omitted += 1;
+            Some(String::new())
+        }
+        Err(Problem::Deleted) => None,
+    };
+    let mut cells = Vec::with_capacity(TEXT_FIELDS.len() + 1);
+    for field in &TEXT_FIELDS {
+        let data = &mut data[..(field.limit + 1) * 2];
+        data.fill(0);
+        let (status, kind, len) = registry.query(&child, field, data);
+        let text = cell(text_value(status, kind, len, data, field.limit))?;
+        cells.push(escape(&text));
+    }
+    let data = &mut data[..4];
+    data.fill(0);
+    let (status, kind, len) = registry.query(&child, &COMPONENT, data);
+    let component = cell(component_value(status, kind, len, data))?;
+    let row = format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        source.scope,
+        source.view,
+        escape(key),
+        cells.join("\t"),
+        component
+    );
+    Some((row, omitted))
+}
+
+/// The bytes a query returned. `None` for an absent value.
+fn returned(status: WIN32_ERROR, len: usize, data: &[u8]) -> Result<Option<&[u8]>, Problem> {
+    match status {
+        ERROR_SUCCESS => data.get(..len).map(Some).ok_or(Problem::Bad),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        ERROR_KEY_DELETED => Err(Problem::Deleted),
+        _ => Err(Problem::Bad),
+    }
+}
+
+/// A string value taken literally, or empty when absent.
+fn text_value(
+    status: WIN32_ERROR,
+    kind: REG_VALUE_TYPE,
+    len: usize,
+    data: &[u8],
+    limit: usize,
+) -> Result<String, Problem> {
+    let Some(bytes) = returned(status, len, data)? else {
+        return Ok(String::new());
+    };
+    if kind != REG_SZ && kind != REG_EXPAND_SZ {
+        return Err(Problem::Bad);
+    }
+    text(bytes, limit).ok_or(Problem::Bad)
+}
+
+/// A `SystemComponent` DWORD in decimal, or empty when absent or an empty
+/// string.
+fn component_value(
+    status: WIN32_ERROR,
+    kind: REG_VALUE_TYPE,
+    len: usize,
+    data: &[u8],
+) -> Result<String, Problem> {
+    let Some(bytes) = returned(status, len, data)? else {
+        return Ok(String::new());
+    };
+    if kind == REG_DWORD
+        && let Ok(bytes) = <[u8; 4]>::try_from(bytes)
+    {
+        return Ok(u32::from_le_bytes(bytes).to_string());
+    }
+    if (kind == REG_SZ || kind == REG_EXPAND_SZ) && text(bytes, 0).is_some() {
+        return Ok(String::new());
+    }
+    Err(Problem::Bad)
+}
+
+/// Decodes UTF-16LE registry string data of at most `limit` units after
+/// removing at most one final NUL. `None` for an odd length, a remaining
+/// NUL or invalid UTF-16; nothing is repaired.
+fn text(bytes: &[u8], limit: usize) -> Option<String> {
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+    if units.last() == Some(&0) {
+        units.pop();
+    }
+    if units.len() > limit || units.contains(&0) {
+        return None;
+    }
+    String::from_utf16(&units).ok()
+}
+
+/// An untrusted cell as printable ASCII: Rust `char::escape_default`, plus a
+/// leading formula operator, after any ASCII spaces, as a Unicode escape.
+fn escape(text: &str) -> String {
+    let start = text.len() - text.trim_start_matches(' ').len();
+    let mut cell = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        if at == start && matches!(c, '=' | '+' | '-' | '@') {
+            cell.extend(c.escape_unicode());
+        } else {
+            cell.extend(c.escape_default());
+        }
+    }
+    cell
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, ERROR_MORE_DATA};
+
+    #[derive(Clone)]
+    enum Value {
+        Data(REG_VALUE_TYPE, Vec<u8>),
+        /// A status, type and byte count returned as they are.
+        Raw(WIN32_ERROR, REG_VALUE_TYPE, usize),
+    }
+
+    fn bytes(units: &[u16]) -> Vec<u8> {
+        units.iter().flat_map(|unit| unit.to_le_bytes()).collect()
+    }
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// A terminated `REG_SZ` value.
+    fn sz(text: &str) -> Value {
+        Value::Data(REG_SZ, bytes(&units(&format!("{text}\0"))))
+    }
+
+    fn dword(value: u32) -> Value {
+        Value::Data(REG_DWORD, value.to_le_bytes().to_vec())
+    }
+
+    #[derive(Clone)]
+    struct Child {
+        name: Vec<u16>,
+        open: WIN32_ERROR,
+        values: Vec<(&'static str, Value)>,
+    }
+
+    fn child(name: &str, values: &[(&'static str, Value)]) -> Child {
+        Child {
+            name: units(name),
+            open: ERROR_SUCCESS,
+            values: values.to_vec(),
+        }
+    }
+
+    struct Hive {
+        root: WIN32_ERROR,
+        children: Vec<Child>,
+        /// Returned after the last child.
+        end: WIN32_ERROR,
+    }
+
+    fn hive(children: Vec<Child>) -> Hive {
+        Hive {
+            root: ERROR_SUCCESS,
+            children,
+            end: ERROR_NO_MORE_ITEMS,
+        }
+    }
+
+    fn empty() -> Hive {
+        hive(Vec::new())
+    }
+
+    /// An in-memory registry of three sources that counts open keys.
+    struct Fake {
+        hives: [Hive; 3],
+        live: Rc<Cell<usize>>,
+        peak: Cell<usize>,
+        enumerations: Cell<usize>,
+        opened: RefCell<Vec<Vec<u16>>>,
+    }
+
+    fn fake(hives: [Hive; 3]) -> Fake {
+        Fake {
+            hives,
+            live: Rc::default(),
+            peak: Cell::new(0),
+            enumerations: Cell::new(0),
+            opened: RefCell::default(),
+        }
+    }
+
+    struct Key {
+        hive: usize,
+        child: Option<usize>,
+        live: Rc<Cell<usize>>,
+    }
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            self.live.set(self.live.get() - 1);
+        }
+    }
+
+    impl Fake {
+        fn key(&self, hive: usize, child: Option<usize>) -> Key {
+            self.live.set(self.live.get() + 1);
+            self.peak.set(self.peak.get().max(self.live.get()));
+            Key {
+                hive,
+                child,
+                live: self.live.clone(),
+            }
+        }
+    }
+
+    fn position(source: &Source) -> usize {
+        SOURCES
+            .iter()
+            .position(|s| s.scope == source.scope && s.view == source.view)
+            .unwrap()
+    }
+
+    impl Registry for Fake {
+        type Key = Key;
+
+        fn open_root(&self, source: &Source) -> Result<Key, WIN32_ERROR> {
+            let at = position(source);
+            match self.hives[at].root {
+                ERROR_SUCCESS => Ok(self.key(at, None)),
+                status => Err(status),
+            }
+        }
+
+        fn open_child(
+            &self,
+            root: &Key,
+            source: &Source,
+            name: &[u16],
+        ) -> Result<Key, WIN32_ERROR> {
+            assert_eq!(root.hive, position(source));
+            assert!(root.child.is_none());
+            let (last, name) = name.split_last().unwrap();
+            assert_eq!(*last, 0);
+            self.opened.borrow_mut().push(name.to_vec());
+            let hive = &self.hives[root.hive];
+            let at = hive.children.iter().position(|c| c.name == name).unwrap();
+            match hive.children[at].open {
+                ERROR_SUCCESS => Ok(self.key(root.hive, Some(at))),
+                status => Err(status),
+            }
+        }
+
+        fn enumerate(
+            &self,
+            root: &Key,
+            index: u32,
+            name: &mut [u16; NAME_UNITS],
+        ) -> Result<usize, WIN32_ERROR> {
+            self.enumerations.set(self.enumerations.get() + 1);
+            assert!(name.iter().all(|&c| c == 0));
+            let hive = &self.hives[root.hive];
+            let Some(child) = hive.children.get(index as usize) else {
+                return Err(hive.end);
+            };
+            let len = child.name.len().min(NAME_UNITS);
+            name[..len].copy_from_slice(&child.name[..len]);
+            Ok(len)
+        }
+
+        fn query(
+            &self,
+            key: &Key,
+            field: &Field,
+            data: &mut [u8],
+        ) -> (WIN32_ERROR, REG_VALUE_TYPE, usize) {
+            assert!(data.iter().all(|&b| b == 0));
+            let child = &self.hives[key.hive].children[key.child.unwrap()];
+            let value = child.values.iter().find(|(name, _)| *name == field.label);
+            match value.map(|(_, value)| value) {
+                None => (ERROR_FILE_NOT_FOUND, REG_NONE, 0),
+                Some(Value::Raw(status, kind, len)) => (*status, *kind, *len),
+                Some(Value::Data(kind, bytes)) if bytes.len() > data.len() => {
+                    (ERROR_MORE_DATA, *kind, bytes.len())
+                }
+                Some(Value::Data(kind, bytes)) => {
+                    data[..bytes.len()].copy_from_slice(bytes);
+                    (ERROR_SUCCESS, *kind, bytes.len())
+                }
+            }
+        }
+    }
+
+    /// Runs a fake scan. Returns the exit code, stdout and stderr.
+    fn run_fake(fake: &Fake) -> (u8, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(fake, &mut out, &mut err);
+        assert_eq!(fake.live.get(), 0);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn rows_follow_the_eight_column_contract() {
+        let full = child(
+            "{A}",
+            &[
+                ("DisplayName", sz("App")),
+                ("Publisher", sz("Pub")),
+                ("DisplayVersion", sz("1.2")),
+                (
+                    "InstallLocation",
+                    Value::Data(REG_EXPAND_SZ, bytes(&units("%ProgramFiles%\\App"))),
+                ),
+                ("SystemComponent", dword(1)),
+            ],
+        );
+        let fake = fake([
+            hive(vec![
+                full.clone(),
+                child("Unnamed", &[]),
+                child("Dup", &[("DisplayName", sz("App"))]),
+            ]),
+            hive(vec![child(
+                "{A}",
+                &[("DisplayName", sz("App32")), ("SystemComponent", dword(0))],
+            )]),
+            hive(vec![full]),
+        ]);
+        let (code, out, err) = run_fake(&fake);
+        assert_eq!(
+            out,
+            "scope\tview\tkey\tname\tpublisher\tregistered_version\tinstall_location\t\
+             system_component\n\
+             machine\t64\t{A}\tApp\tPub\t1.2\t%ProgramFiles%\\\\App\t1\n\
+             machine\t64\tUnnamed\t\t\t\t\t\n\
+             machine\t64\tDup\tApp\t\t\t\t\n\
+             machine\t32\t{A}\tApp32\t\t\t\t0\n\
+             user\tshared\t{A}\tApp\tPub\t1.2\t%ProgramFiles%\\\\App\t1\n"
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        // At most the root and one child are open at a time.
+        assert_eq!(fake.peak.get(), 2);
+    }
+
+    #[test]
+    fn missing_roots_are_empty_and_denied_roots_are_gaps() {
+        let mut fake = fake([empty(), empty(), empty()]);
+        fake.hives[0].root = ERROR_FILE_NOT_FOUND;
+        fake.hives[1].root = ERROR_PATH_NOT_FOUND;
+        assert_eq!(run_fake(&fake), (0, HEADER.to_owned(), String::new()));
+        fake.hives[2].root = ERROR_ACCESS_DENIED;
+        let (code, out, err) = run_fake(&fake);
+        assert_eq!((code, out.as_str()), (2, HEADER));
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete registrations from user/shared: source not opened \
+             (error 5).\n"
+        );
+    }
+
+    #[test]
+    fn disappearing_keys_are_skipped_and_later_siblings_still_listed() {
+        let mut gone = child("Gone", &[("DisplayName", sz("x"))]);
+        gone.open = ERROR_FILE_NOT_FOUND;
+        let mut denied = child("Denied", &[]);
+        denied.open = ERROR_ACCESS_DENIED;
+        let deleted = child(
+            "Deleted",
+            &[
+                ("DisplayName", sz("x")),
+                ("Publisher", Value::Raw(ERROR_KEY_DELETED, REG_NONE, 0)),
+            ],
+        );
+        let fake = fake([
+            hive(vec![
+                gone,
+                child("A", &[]),
+                deleted,
+                denied,
+                child("B", &[]),
+            ]),
+            empty(),
+            hive(vec![child("C", &[])]),
+        ]);
+        let (code, out, err) = run_fake(&fake);
+        assert_eq!(
+            out,
+            format!(
+                "{HEADER}machine\t64\tA\t\t\t\t\t\nmachine\t64\tB\t\t\t\t\t\n\
+                 user\tshared\tC\t\t\t\t\t\n"
+            )
+        );
+        assert_eq!(code, 2);
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete registrations from machine/64: keys skipped = 3.\n"
+        );
+    }
+
+    #[test]
+    fn invalid_names_are_never_opened() {
+        let mut long = units(&"k".repeat(255));
+        long.push(u16::from(b'x'));
+        let fake = fake([
+            hive(vec![
+                child("a\\b", &[]),
+                Child {
+                    name: vec![0x41, 0xd800],
+                    ..child("", &[])
+                },
+                child("", &[]),
+                child("a\0b", &[]),
+                Child {
+                    name: long,
+                    ..child("", &[])
+                },
+                child(&"k".repeat(255), &[]),
+            ]),
+            empty(),
+            empty(),
+        ]);
+        let (code, out, err) = run_fake(&fake);
+        assert_eq!(code, 2);
+        assert_eq!(out.lines().count(), 2);
+        assert_eq!(*fake.opened.borrow(), [units(&"k".repeat(255))]);
+        assert!(err.ends_with("machine/64: keys skipped = 5.\n"));
+    }
+
+    #[test]
+    fn child_names_are_checked_strictly() {
+        let buffer = |text: &[u16]| {
+            let mut buffer = [0; NAME_UNITS];
+            buffer[..text.len()].copy_from_slice(text);
+            buffer
+        };
+        let name = buffer(&units("{A}"));
+        assert_eq!(key_name(&name, 3).as_deref(), Some("{A}"));
+        assert_eq!(key_name(&name, 0), None);
+        // The count must end at the terminator, with no NUL inside.
+        assert_eq!(key_name(&name, 2), None);
+        assert_eq!(key_name(&name, 4), None);
+        assert_eq!(key_name(&buffer(&[0x41, 0, 0x42]), 3), None);
+        assert_eq!(key_name(&buffer(&units("a\\b")), 3), None);
+        assert_eq!(key_name(&buffer(&[0x41, 0xdc00]), 2), None);
+        let full = buffer(&units(&"k".repeat(255)));
+        assert_eq!(key_name(&full, 255).map(|k| k.len()), Some(255));
+        let over = [0x6b; NAME_UNITS];
+        assert_eq!(key_name(&over, NAME_UNITS), None);
+        assert_eq!(key_name(&over, NAME_UNITS + 1), None);
+    }
+
+    #[test]
+    fn unusable_values_are_blank_and_counted() {
+        let fake = fake([
+            hive(vec![
+                child(
+                    "A",
+                    &[
+                        ("DisplayName", sz("Kept")),
+                        ("Publisher", Value::Data(REG_BINARY, bytes(&units("P")))),
+                        ("DisplayVersion", sz(&"9".repeat(129))),
+                        (
+                            "InstallLocation",
+                            Value::Raw(ERROR_ACCESS_DENIED, REG_SZ, 0),
+                        ),
+                        ("SystemComponent", sz("1")),
+                    ],
+                ),
+                child("B", &[("DisplayVersion", sz("2"))]),
+            ]),
+            empty(),
+            empty(),
+        ]);
+        let (code, out, err) = run_fake(&fake);
+        assert_eq!(
+            out,
+            format!("{HEADER}machine\t64\tA\tKept\t\t\t\t\nmachine\t64\tB\t\t\t2\t\t\n")
+        );
+        assert_eq!(code, 2);
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete registrations from machine/64: values omitted = 4.\n"
+        );
+    }
+
+    #[test]
+    fn a_listing_error_stops_only_that_source_without_retry() {
+        let mut fake = fake([
+            hive(vec![child("A", &[])]),
+            hive(vec![child("B", &[])]),
+            empty(),
+        ]);
+        fake.hives[0].end = ERROR_MORE_DATA;
+        let (code, out, err) = run_fake(&fake);
+        assert_eq!(
+            out,
+            format!("{HEADER}machine\t64\tA\t\t\t\t\t\nmachine\t32\tB\t\t\t\t\t\n")
+        );
+        assert_eq!(code, 2);
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete registrations from machine/64: listing stopped \
+             (error 234).\n"
+        );
+        // Two calls on each listed source, one on the empty one.
+        assert_eq!(fake.enumerations.get(), 5);
+    }
+
+    #[test]
+    fn the_key_limit_probes_once_for_the_end() {
+        let names = |count: u32| {
+            (0..count)
+                .map(|i| child(&format!("k{i}"), &[]))
+                .collect::<Vec<_>>()
+        };
+        let exact = fake([hive(names(MAX_KEYS)), empty(), empty()]);
+        let (code, out, err) = run_fake(&exact);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out.lines().count(), MAX_KEYS as usize + 1);
+        let over = fake([hive(names(MAX_KEYS + 2)), empty(), empty()]);
+        let (code, out, err) = run_fake(&over);
+        assert_eq!(code, 2);
+        assert_eq!(out.lines().count(), MAX_KEYS as usize + 1);
+        assert_eq!(over.opened.borrow().len(), MAX_KEYS as usize);
+        assert_eq!(over.enumerations.get(), MAX_KEYS as usize + 1 + 2);
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete registrations from machine/64: key limit reached.\n"
+        );
+    }
+
+    #[test]
+    fn output_stops_before_a_row_would_pass_the_budget() {
+        // Each non-ASCII unit escapes to 6 bytes.
+        let location = sz(&"\u{e9}".repeat(2048));
+        let rows = (0..800)
+            .map(|i| child(&format!("{i:03}"), &[("InstallLocation", location.clone())]))
+            .collect();
+        let fake = fake([hive(rows), hive(vec![child("B", &[])]), empty()]);
+        let (code, out, err) = run_fake(&fake);
+        let first: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("machine\t64"))
+            .collect();
+        let row_len = first[0].len() + 1;
+        assert_eq!(row_len, 20 + 6 * 2048);
+        assert_eq!(first.len(), MAX_OUTPUT / row_len);
+        assert!(out.ends_with("machine\t32\tB\t\t\t\t\t\n"));
+        assert_eq!(code, 2);
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete registrations from machine/64: output limit reached.\n"
+        );
+    }
+
+    /// Output that fails once `room` bytes are used, and on every flush.
+    struct Broken {
+        room: usize,
+    }
+
+    impl Write for Broken {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > self.room {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.room -= buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn an_output_failure_stops_the_scan_and_exits_1() {
+        for (room, enumerations) in [(0, 0), (HEADER.len(), 1), (usize::MAX, 4)] {
+            let mut denied = hive(vec![child("C", &[])]);
+            denied.root = ERROR_ACCESS_DENIED;
+            let fake = fake([
+                hive(vec![child("A", &[])]),
+                hive(vec![child("B", &[])]),
+                denied,
+            ]);
+            let mut err = Vec::new();
+            assert_eq!(run_with(&fake, &mut Broken { room }, &mut err), 1);
+            // The output failure takes precedence over the source gap.
+            assert_eq!(err, WRITE_FAILED.as_bytes());
+            assert_eq!(fake.live.get(), 0);
+            // The first failed write ends the scan.
+            assert_eq!(fake.enumerations.get(), enumerations, "{room}");
+        }
+    }
+
+    /// Output that checks no child key is open while a row is written.
+    struct Checked<'a>(&'a Fake, Vec<u8>);
+
+    impl Write for Checked<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            assert!(self.0.live.get() <= 1);
+            self.1.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn child_keys_are_closed_before_rows_are_written() {
+        let fake = fake([
+            hive(vec![child("A", &[]), child("B", &[])]),
+            empty(),
+            hive(vec![child("C", &[])]),
+        ]);
+        let mut out = Checked(&fake, Vec::new());
+        assert_eq!(run_with(&fake, &mut out, &mut io::sink()), 0);
+        assert_eq!(out.1.split(|&b| b == b'\n').count(), 5);
+    }
+
+    #[test]
+    fn text_values_are_bounded_and_never_repaired() {
+        let value = |kind, data: &[u8], limit| {
+            let mut buffer = vec![0; (limit + 1) * 2];
+            buffer[..data.len()].copy_from_slice(data);
+            text_value(ERROR_SUCCESS, kind, data.len(), &buffer, limit)
+        };
+        let ok = |text: &str| Ok(text.to_owned());
+        let abc = bytes(&units("abc"));
+        assert_eq!(value(REG_SZ, &abc, 3), ok("abc"));
+        assert_eq!(value(REG_SZ, &bytes(&units("abc\0")), 3), ok("abc"));
+        assert_eq!(value(REG_EXPAND_SZ, &bytes(&units("%X%\0")), 3), ok("%X%"));
+        // Zero bytes and a lone NUL are empty, if the type is a string.
+        assert_eq!(value(REG_SZ, &[], 3), ok(""));
+        assert_eq!(value(REG_SZ, &[0, 0], 3), ok(""));
+        assert_eq!(value(REG_BINARY, &[], 3), Err(Problem::Bad));
+        assert_eq!(value(REG_MULTI_SZ, &abc, 3), Err(Problem::Bad));
+        assert_eq!(value(REG_DWORD, &[1, 0, 0, 0], 3), Err(Problem::Bad));
+        // One unit over the limit without a terminator.
+        assert_eq!(value(REG_SZ, &bytes(&units("abcd")), 3), Err(Problem::Bad));
+        let bad: [&[u8]; 5] = [
+            &abc[..5],
+            &bytes(&units("a\0b")),
+            &bytes(&units("ab\0\0")),
+            &bytes(&[0x61, 0xd800]),
+            &bytes(&[0xdc00]),
+        ];
+        for bad in bad {
+            assert_eq!(value(REG_SZ, bad, 3), Err(Problem::Bad), "{bad:?}");
+        }
+        // A byte count beyond the buffer is never read.
+        let buffer = [0x61; 8];
+        assert_eq!(
+            text_value(ERROR_SUCCESS, REG_SZ, 10, &buffer, 3),
+            Err(Problem::Bad)
+        );
+        for (status, expected) in [
+            (ERROR_FILE_NOT_FOUND, ok("")),
+            (ERROR_KEY_DELETED, Err(Problem::Deleted)),
+            (ERROR_MORE_DATA, Err(Problem::Bad)),
+            (ERROR_ACCESS_DENIED, Err(Problem::Bad)),
+            (ERROR_INVALID_DATA, Err(Problem::Bad)),
+        ] {
+            assert_eq!(text_value(status, REG_SZ, 2, &buffer, 3), expected);
+        }
+    }
+
+    #[test]
+    fn text_limits_match_the_plan_at_the_boundary() {
+        let limits: Vec<usize> = TEXT_FIELDS.iter().map(|f| f.limit).collect();
+        assert_eq!(limits, [512, 512, 128, 2048]);
+        assert_eq!(DATA_BYTES, (2048 + 1) * 2);
+        for limit in limits {
+            let mut buffer = vec![0; (limit + 1) * 2];
+            let full = bytes(&vec![0x7a; limit]);
+            buffer[..full.len()].copy_from_slice(&full);
+            assert_eq!(
+                text_value(ERROR_SUCCESS, REG_SZ, full.len(), &buffer, limit).map(|t| t.len()),
+                Ok(limit)
+            );
+            // The terminated form fills the extra unit exactly.
+            assert_eq!(
+                text_value(ERROR_SUCCESS, REG_SZ, buffer.len(), &buffer, limit).map(|t| t.len()),
+                Ok(limit)
+            );
+            buffer.fill(0x7a);
+            assert_eq!(
+                text_value(ERROR_SUCCESS, REG_SZ, buffer.len(), &buffer, limit),
+                Err(Problem::Bad)
+            );
+        }
+    }
+
+    #[test]
+    fn system_component_is_a_four_byte_dword() {
+        let value = |kind, data: &[u8]| {
+            let mut buffer = [0; 4];
+            buffer[..data.len()].copy_from_slice(data);
+            component_value(ERROR_SUCCESS, kind, data.len(), &buffer)
+        };
+        assert_eq!(value(REG_DWORD, &[1, 0, 0, 0]), Ok("1".into()));
+        assert_eq!(value(REG_DWORD, &[0; 4]), Ok("0".into()));
+        assert_eq!(value(REG_DWORD, &[0xff; 4]), Ok("4294967295".into()));
+        assert_eq!(value(REG_SZ, &[]), Ok(String::new()));
+        assert_eq!(value(REG_SZ, &[0, 0]), Ok(String::new()));
+        for (kind, data) in [
+            (REG_DWORD, &[1, 0, 0][..]),
+            (REG_DWORD, &[]),
+            (REG_DWORD_BIG_ENDIAN, &[0, 0, 0, 1]),
+            (REG_QWORD, &[1, 0, 0, 0]),
+            (REG_SZ, &[0x31, 0]),
+            (REG_SZ, &[0x31, 0, 0, 0]),
+            (REG_SZ, &[0]),
+            (REG_BINARY, &[]),
+        ] {
+            assert_eq!(value(kind, data), Err(Problem::Bad), "{kind:?} {data:?}");
+        }
+        assert_eq!(
+            component_value(ERROR_FILE_NOT_FOUND, REG_NONE, 0, &[0; 4]),
+            Ok(String::new())
+        );
+        assert_eq!(
+            component_value(ERROR_MORE_DATA, REG_QWORD, 8, &[0; 4]),
+            Err(Problem::Bad)
+        );
+        assert_eq!(
+            component_value(ERROR_KEY_DELETED, REG_NONE, 0, &[0; 4]),
+            Err(Problem::Deleted)
+        );
+    }
+
+    #[test]
+    fn cells_are_escaped_to_printable_ascii() {
+        for (text, cell) in [
+            ("Plain App 1.0", "Plain App 1.0"),
+            ("%ProgramFiles%\\A", "%ProgramFiles%\\\\A"),
+            ("C:/a \"b\" 'c'", "C:/a \\\"b\\\" \\'c\\'"),
+            ("a\tb\nc\rd", "a\\tb\\nc\\rd"),
+            ("caf\u{e9}", "caf\\u{e9}"),
+            ("a\u{202e}b\u{2066}", "a\\u{202e}b\\u{2066}"),
+            ("\u{1f600}\u{7f}\u{1b}", "\\u{1f600}\\u{7f}\\u{1b}"),
+            ("", ""),
+            // A leading formula operator, after any spaces, is escaped.
+            ("=1+2", "\\u{3d}1+2"),
+            ("+1", "\\u{2b}1"),
+            ("-1", "\\u{2d}1"),
+            ("@SUM(A1)", "\\u{40}SUM(A1)"),
+            ("  =x", "  \\u{3d}x"),
+            ("   ", "   "),
+            ("a=b-c", "a=b-c"),
+            ("\t=x", "\\t=x"),
+        ] {
+            let escaped = escape(text);
+            assert_eq!(escaped, cell, "{text:?}");
+            assert!(escaped.bytes().all(|b| (0x20..0x7f).contains(&b)));
+        }
+        // The spaces are kept: undoing the operator escape restores the text.
+        assert_eq!(escape("  =x").replacen("\\u{3d}", "=", 1), "  =x");
+    }
+
+    /// Reads the real registry without writing to it. Never prints or
+    /// compares registry contents, which are private to the machine.
+    #[test]
+    fn the_real_scan_is_well_formed() {
+        let mut out = Vec::new();
+        let reports = scan(&System, &mut out).unwrap();
+        // Each fixed root was opened or attempted.
+        assert_eq!(reports.len(), SOURCES.len());
+        // Fails without printing the bytes, which may hold registry contents.
+        let Ok(text) = String::from_utf8(out) else {
+            panic!("the output is not UTF-8");
+        };
+        let mut lines = text.split_terminator('\n');
+        assert!(lines.next() == Some(HEADER.trim_end()));
+        let mut rows = [0; 3];
+        for line in lines {
+            let cells: Vec<&str> = line.split('\t').collect();
+            assert!(cells.len() == 8);
+            let source = SOURCES
+                .iter()
+                .position(|s| s.scope == cells[0] && s.view == cells[1]);
+            assert!(source.is_some());
+            rows[source.unwrap()] += 1;
+            assert!(!cells[2].is_empty());
+            assert!(
+                line.bytes()
+                    .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+            );
+            assert!(cells[7].is_empty() || cells[7].parse::<u32>().is_ok());
+        }
+        for (report, rows) in reports.iter().zip(rows) {
+            assert!(report.rows == rows);
+            assert!(report.root != Root::Missing || rows == 0);
+        }
+        let mut err = Vec::new();
+        let code = summarize(&reports, &mut err);
+        let gaps = SOURCES
+            .iter()
+            .zip(&reports)
+            .filter(|(source, report)| diagnostic(source, report).is_some())
+            .count();
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.lines().count() == gaps);
+        assert!(err.is_ascii());
+        assert!(code == if gaps == 0 { 0 } else { 2 });
+    }
+}
