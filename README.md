@@ -408,8 +408,8 @@ The output is tab-separated text with LF line breaks and a header line:
 `install_location` are the `DisplayName`, `Publisher`, `DisplayVersion` and
 `InstallLocation` string values, taken literally: a `%...%` variable is
 shown as written, never expanded. `system_component` is the
-`SystemComponent` value in decimal, where `1` marks a component that
-Windows hides from its app list. Unlike the monitoring rows, a blank cell
+`SystemComponent` value in decimal. A `1` is a flag the installer set to
+report the registration as a system component. Unlike the monitoring rows, a blank cell
 means the value is absent, empty or unusable, never `-`.
 
 - Every text cell is escaped to printable ASCII with Rust's
@@ -428,25 +428,35 @@ means the value is absent, empty or unusable, never `-`.
   a NUL before its end, a `SystemComponent` that is not a 4-byte DWORD or
   an empty string, or a value that cannot be read is left blank and counted.
   The other cells of that registration are kept.
-- Each source lists at most 8,192 subkeys and 8 MiB of rows. A source that
-  reaches a limit stops at a complete row. Subkey names that are empty,
+- Each source lists at most 8,192 subkeys and 8 MiB of rows. A source with
+  exactly 8,192 subkeys, or with rows that fill exactly 8 MiB, is still
+  complete. Any subkeys or rows past a limit are omitted and counted as a
+  gap, and the list for that source ends at a complete row. Subkey names that are empty,
   truncated, contain a backslash or are not valid UTF-16 are skipped
   without being opened.
 - The registry is read live, not as a snapshot. A registration that is
   added, removed or changed during the pass can be missed, listed twice or
   show values from different moments. A key deleted while it is read is
-  dropped and counted. Registry links are opened as the link itself and
-  never followed, so a linked source or subkey can show as empty or blank.
+  dropped and counted. Each source key and subkey is opened with
+  `REG_OPTION_OPEN_LINK`, so a registry link at that final key is opened as
+  the link itself and its target is never read. A linked source or subkey
+  can then show as empty or blank. Windows still resolves the fixed path
+  that leads to each source key, and Stillwatch cannot rule out a registry
+  link along that path.
 
-A missing source is normal and lists nothing. If a source cannot be opened,
-a subkey is skipped, a value is left blank, a limit is reached or listing
-stops on an error, stderr gets one line for that source with fixed labels,
-counts and any Windows error number, never a key name or value, such as:
+A missing source is normal and lists nothing. A missing or empty value is
+also normal and leaves its cell blank. A source has a gap when it cannot be
+opened, a subkey is skipped, a value is rejected or cannot be read, subkeys
+or rows past a limit are omitted, or listing stops on an error. Each source
+with a gap gets one stderr line with fixed labels, counts and any Windows
+error number. The line never includes a key name or value. Here is an
+example.
 
     Stillwatch: incomplete registrations from machine/64: keys skipped = 1, values omitted = 2.
 
 The exit code is 0 when every source was read in full, including empty
-sources, and 2 when the pass finished with gaps. Every row written on exit
+sources and sources that reach a limit exactly. It is 2 when the pass
+finished with any gap. Every row written on exit
 2 is complete and still usable, but the list is incomplete. A value that is
 always malformed, or a subkey removed during the pass, can return 2 every
 time. If stdout cannot be written, Stillwatch stops at once, prints

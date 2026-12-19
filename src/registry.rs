@@ -122,8 +122,9 @@ trait Registry {
 /// The Windows registry of the calling identity.
 struct System;
 
-/// Opens `path` under `parent` as the final key itself, never following a
-/// registry link, and takes ownership of the new handle.
+/// Opens `path` under `parent` with `REG_OPTION_OPEN_LINK` and takes
+/// ownership of the new handle. A registry link at the final key is opened
+/// as the link itself. Windows still resolves earlier parts of `path`.
 fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
     let mut key = HKEY::default();
     // `parent` is a predefined or open key, `path` is nul-terminated and
@@ -1183,7 +1184,10 @@ mod tests {
         let reports = scan(&System, &mut out).unwrap();
         // Each fixed root was opened or attempted.
         assert_eq!(reports.len(), SOURCES.len());
-        let text = String::from_utf8(out).unwrap();
+        // Fails without printing the bytes, which may hold registry contents.
+        let Ok(text) = String::from_utf8(out) else {
+            panic!("the output is not UTF-8");
+        };
         let mut lines = text.split_terminator('\n');
         assert!(lines.next() == Some(HEADER.trim_end()));
         let mut rows = [0; 3];
