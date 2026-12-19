@@ -1,12 +1,15 @@
+mod failures;
 mod inspect;
 mod lifecycle;
 mod processes;
 
-use inspect::{Change, Inspector, Launch, Metadata};
+use failures::Failures;
+use inspect::{Change, Failure, Inspector, Launch, Metadata};
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
 use std::{
     cell::RefCell,
     io::{self, Write},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -27,6 +30,8 @@ thread_local! {
     // The startup snapshot and ProcessTrace both run on the thread that calls
     // ProcessTrace, so no locking is needed. The inspector is created on first use.
     static INSPECTOR: RefCell<Inspector> = RefCell::new(Inspector::default());
+    // Failed checks reported on the same thread, summarized when watch returns.
+    static FAILURES: RefCell<Failures> = RefCell::default();
 }
 
 // ETW writes the session name into the space following its properties.
@@ -125,11 +130,17 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     );
 }
 
-/// Prints a process if its executable is new or changed. Stops listening if
-/// stdout is closed.
+/// Prints a process if its executable is new or changed, or a sampled
+/// warning to stderr if it could not be checked. Stops listening if stdout
+/// is closed.
 fn report(pid: u32, native: &str) {
+    let found = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(native));
+    // Inspection can be slow, so check again before printing.
+    if LIFECYCLE.cancelled() {
+        return;
+    }
     // Only new and changed local executables are reported.
-    let Some(Launch {
+    let Launch {
         path,
         metadata:
             Metadata {
@@ -140,14 +151,14 @@ fn report(pid: u32, native: &str) {
                 file_version,
             },
         change,
-    }) = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(native))
-    else {
-        return;
+    } = match found {
+        Ok(Some(launch)) => launch,
+        Ok(None) => return,
+        Err(failure) => {
+            warn(pid, &failure);
+            return;
+        }
     };
-    // Inspection can be slow, so check again before printing.
-    if LIFECYCLE.cancelled() {
-        return;
-    }
     let name = path.rsplit('\\').next().unwrap_or_default();
     let field = |value: &str| value.replace(|c: char| c.is_control(), " ");
     // Metadata text is already cleaned and never empty.
@@ -178,6 +189,16 @@ fn report(pid: u32, native: &str) {
     // Never panic across the native callback if stdout is closed.
     if writeln!(io::stdout(), "{line}").is_err() {
         LIFECYCLE.cancel();
+    }
+}
+
+/// Counts a failed check and prints it if it is due as an example. A closed
+/// stderr is ignored and never stops monitoring.
+fn warn(pid: u32, Failure { path, reason }: &Failure) {
+    let (count, show) = FAILURES.with_borrow_mut(|failures| failures.note(*reason, Instant::now()));
+    if show {
+        let line = failures::example(pid, path, *reason, count);
+        let _ = io::stderr().write_all(line.as_bytes());
     }
 }
 
@@ -270,7 +291,11 @@ fn watch() -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
-    let Err(error) = watch() else {
+    let result = watch();
+    if let Some(summary) = FAILURES.with_borrow(Failures::summary) {
+        let _ = io::stderr().write_all(summary.as_bytes());
+    }
+    let Err(error) = result else {
         return std::process::ExitCode::SUCCESS;
     };
     let code = error.code();

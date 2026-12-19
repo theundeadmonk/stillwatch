@@ -66,9 +66,10 @@ changes is reported only when it is started again.
 ## Output
 
 Each running process at startup and each process start from a new or changed
-local executable prints one tab-separated line (see
+local executable prints one tab-separated line to stdout (see
 [Executable inventory](#executable-inventory)); other process starts print
-nothing:
+nothing there. Warnings, including sampled
+[failed checks](#failed-checks), go to stderr only:
 
     PID  name  path  architecture  product  company  product-version  file-version  inventory
 
@@ -112,8 +113,11 @@ file is not read again beyond the stamp check.
 
 Paths are compared case-insensitively and tracked separately, so a copy of a
 program in another folder is reported as new. A launch whose file is missing,
-unreadable or not a PE image prints nothing and leaves any earlier entry
-unchanged, so a passing read failure is never reported as new or changed.
+unreadable or not a PE image prints no inventory line and leaves any earlier
+entry unchanged, so a passing read failure is never reported as new or
+changed; it counts as a [failed check](#failed-checks) instead. A failure
+stores nothing and uses no inventory space, and the next launch of the path
+tries again.
 
 The inventory holds at most 10,000 distinct paths, one small entry each. It is
 never trimmed during a run, so a tracked path stays silent when unchanged and
@@ -176,6 +180,73 @@ Limits:
   rewrite is missed.
 - File IDs that the file system does not provide are likewise absent and add
   no evidence.
+
+## Failed checks
+
+When Windows will not let Stillwatch check a local executable, a warning on
+stderr says why, for example:
+
+    Stillwatch couldn't check 'tool.exe' (PID 2048). Windows reported 'access denied'. Failed checks for this reason so far = 1. Examples are limited.
+
+Required steps are opening the file for its attributes, reading its file
+metadata, opening it for reading, and seeking to and reading its PE header.
+The reason comes from the Windows error code of the step that failed:
+
+| Reason | Cause |
+|---|---|
+| File or path not found | codes 2 and 3 |
+| Windows reported 'access denied' | code 5 |
+| File in use or locked | codes 32 and 33 |
+| Unreadable | codes 23 and 30; any other error while seeking or reading the header |
+| Unrecognized or incomplete header | the file ends early (including code 38) or its MZ or PE signature or header offset is not accepted |
+| Unsupported file type | the attribute check found a non-regular file, such as a final symbolic link |
+| Unknown reason | any other error while opening the file or reading its metadata |
+
+These messages describe a failed check, not a judgement of the file. Code 5
+does not establish a permissions problem: Windows also returns it while a
+file is being deleted, and for a directory opened the way Stillwatch opens
+files. A file with an unrecognized header may simply be in another format.
+A recognized header, in turn, does not prove that a file is valid, safe or
+the same one that ran. Missing version details alone are not a failure.
+
+Output is sampled per reason so that bursts cannot flood the terminal. The
+first failure of each reason is shown at once; after that, a failure is
+shown only if at least 60 seconds have passed since that reason's last
+example. Every failed check is counted, and each example carries the total
+for its reason so far. When Stillwatch stops normally it prints one line of
+totals per reason to stderr if any check failed.
+
+Limits:
+
+- The attribute check opens the final link itself. A parent folder can still
+  redirect the path, and later reads can reach a different file if the path
+  changes during inspection.
+- Counts are attempts, not files. A program started repeatedly counts each
+  time, because a failed check is retried on every launch.
+- Sampling can hide a particular file name, even deliberately: a failure
+  arranged to take a reason's example slot keeps a later file of that reason
+  out of view for up to a minute. The totals show that more checks failed but
+  cannot recover the names, and none are stored. Treat the output as sampled
+  warnings, never a complete audit history.
+- Only the file name is shown, never the folder, so different files can show
+  the same name. Characters outside printable ASCII, quotes and backslashes
+  are escaped, and names are cut to 160 characters, marked with `...`.
+- Counts cover local files that reached inspection, at startup and while
+  monitoring. They say nothing about launches Windows did not deliver,
+  processes whose image names could not be read, or files that are not
+  inspected, such as network paths.
+- A launch whose stamp equals the last successful check is skipped without
+  reading the file, so it cannot fail and says nothing about whether the file
+  is still readable. If the version resource cannot be loaded during a check
+  that otherwise succeeds, the version stays blank until the file changes.
+- Warnings are written synchronously on the thread that reports launches. A
+  program that captures stdout but does not read stderr can fill the stderr
+  pipe and stall monitoring, which can then lose launches; read both streams.
+  Ctrl+C still releases the ETW session, but the process may not exit until
+  stderr is read again. A closed stderr is ignored and monitoring continues.
+- The totals line is lost if the process is ended without returning
+  normally, such as by a console close or forced termination, or if stderr
+  is unavailable.
 
 ## Initial Windows x64 release baseline
 
