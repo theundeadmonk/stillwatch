@@ -72,10 +72,7 @@ fn quoted(name: &str) -> String {
     // Length of `out` at the last character boundary where the mark still fits.
     let mut fits = out.len();
     for c in name.chars() {
-        match c {
-            '"' => out.push(c),
-            _ => out.extend(c.escape_default()),
-        }
+        out.extend(c.escape_default());
         // The closing quote is counted in the limit too.
         if out.len() + TRUNCATED.len() < MAX_NAME {
             fits = out.len();
@@ -160,6 +157,7 @@ mod tests {
     #[test]
     fn escapes_untrusted_names_into_printable_ascii() {
         assert_eq!(quoted("it's a\\b"), "'it\\'s a\\\\b'");
+        assert_eq!(quoted("a\"b"), "'a\\\"b'");
         assert_eq!(quoted("a\nb\rc\td"), "'a\\nb\\rc\\td'");
         assert_eq!(quoted("\u{1b}[31m\u{7f}"), "'\\u{1b}[31m\\u{7f}'");
         // Bidirectional overrides and other non-ASCII text are escaped.

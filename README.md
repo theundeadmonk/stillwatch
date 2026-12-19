@@ -199,7 +199,7 @@ The reason comes from the Windows error code of the step that failed:
 | File in use or locked | codes 32 and 33 |
 | Unreadable | codes 23 and 30; any other error while seeking or reading the header |
 | Unrecognized or incomplete header | the file ends early (including code 38) or its MZ or PE signature or header offset is not accepted |
-| Unsupported file type | not a regular file, such as a symbolic link, which is never followed |
+| Unsupported file type | the attribute check found a non-regular file, such as a final symbolic link |
 | Unknown reason | any other error while opening the file or reading its metadata |
 
 These messages describe a failed check, not a judgement of the file. Code 5
@@ -218,6 +218,9 @@ totals per reason to stderr if any check failed.
 
 Limits:
 
+- The attribute check opens the final link itself. A parent folder can still
+  redirect the path, and later reads can reach a different file if the path
+  changes during inspection.
 - Counts are attempts, not files. A program started repeatedly counts each
   time, because a failed check is retried on every launch.
 - Sampling can hide a particular file name, even deliberately: a failure

@@ -962,9 +962,14 @@ mod tests {
         let link = scratch("link.exe");
         std::fs::write(&target, pe(0x14c, 0x80)).unwrap();
         let _ = std::fs::remove_file(&link);
-        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
-            assert_eq!(Stamp::of(link.to_str().unwrap()), Err(Reason::Unsupported));
-            std::fs::remove_file(&link).unwrap();
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                assert_eq!(Stamp::of(link.to_str().unwrap()), Err(Reason::Unsupported));
+                std::fs::remove_file(&link).unwrap();
+            }
+            // Missing privilege or a filesystem without symlink support.
+            Err(e) if matches!(e.raw_os_error(), Some(1314 | 1 | 50)) => {}
+            Err(e) => panic!("could not create the test symlink: {e}"),
         }
         std::fs::remove_file(&target).unwrap();
     }
