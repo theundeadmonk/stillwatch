@@ -541,7 +541,8 @@ fn parse(block: &[u8]) -> Step<Version> {
         return incomplete();
     }
     let fixed = match need(block.get(root.value))? {
-        [] => None,
+        // Only a declared empty value is absent, not a length the node lacks.
+        [] if root.declared == 0 => None,
         fixed
             if root.binary
                 && fixed.len() == FIXED_SIZE
@@ -592,7 +593,7 @@ fn parse(block: &[u8]) -> Step<Version> {
                     let value = need(block.get(variable.value))?;
                     if translations.is_some()
                         || !value.len().is_multiple_of(4)
-                        || (!value.is_empty() && !variable.binary)
+                        || (variable.declared != 0 && !variable.binary)
                     {
                         return incomplete();
                     }
@@ -1243,11 +1244,15 @@ mod tests {
         put16(&mut text_fixed, 2, (FIXED_SIZE / 2) as u16);
         put16(&mut text_fixed, 4, 1);
         assert_eq!(version_of(text_fixed), None);
-        let text_list = group(
-            "VarFileInfo",
-            &[node("Translation", 1, &[9, 4, 176, 4], 2, &[])],
-        );
-        assert_eq!(version_of(info(&fixed(), &[text_list])), None);
+        let text_list =
+            |value: &[u8]| group("VarFileInfo", &[node("Translation", 1, value, 2, &[])]);
+        // A text length with no text in the node is malformed too, so neither
+        // the English fallback nor the fixed block stands in for it.
+        for list in [text_list(&[9, 4, 176, 4]), text_list(&[])] {
+            let children = [strings(&[english()]), list];
+            assert_eq!(version_of(info(&fixed(), &children)), None);
+        }
+        assert_eq!(version_of(node("VS_VERSION_INFO", 1, &[], 26, &[])), None);
         // Unselected tables, empty values and binary typed containers with no
         // value stay tolerated.
         let block = info(
