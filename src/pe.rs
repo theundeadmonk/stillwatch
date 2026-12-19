@@ -132,9 +132,18 @@ impl<R: Read + Seek> Source<R> {
     /// budgets are incomplete; failed seeks and reads, and an end of file
     /// before the recorded length, are faults.
     fn fetch(&mut self, offset: u64, buf: &mut [u8]) -> Step<()> {
+        if self.fill(offset, buf)? < buf.len() {
+            return incomplete();
+        }
+        Ok(())
+    }
+
+    /// Like `fetch`, but returns how many bytes were filled when the read
+    /// call budget runs out part way.
+    fn fill(&mut self, offset: u64, buf: &mut [u8]) -> Step<usize> {
         let count = need(u64::try_from(buf.len()).ok())?;
         if count == 0 {
-            return Ok(());
+            return Ok(0);
         }
         if offset.checked_add(count).is_none_or(|end| end > self.len) {
             return incomplete();
@@ -151,7 +160,7 @@ impl<R: Read + Seek> Source<R> {
         let mut filled = 0;
         while let Some(rest) = buf.get_mut(filled..).filter(|rest| !rest.is_empty()) {
             if self.calls >= MAX_CALLS {
-                return incomplete();
+                break;
             }
             self.calls += 1;
             match self.reader.read(rest) {
@@ -161,8 +170,13 @@ impl<R: Read + Seek> Source<R> {
                 Err(error) => return Err(Fault::Read(error).into()),
             }
         }
-        Ok(())
+        Ok(filled)
     }
+}
+
+/// The read call budget ran out before the machine field.
+fn exhausted() -> Fault {
+    Fault::Read(io::Error::other("too many short or interrupted reads"))
 }
 
 /// Reads the machine field and, when possible, the embedded version of the
@@ -182,7 +196,7 @@ pub fn read(reader: impl Read + Seek, len: u64) -> Result<Image, Fault> {
     };
     // Ranges are checked first, so only the read budget is left to stop here.
     let required = |stop: Stop| match stop {
-        Stop::Incomplete => Fault::Read(io::Error::other("too many short or interrupted reads")),
+        Stop::Incomplete => exhausted(),
         Stop::Fault(fault) => fault,
     };
     let mut dos = [0u8; 64];
@@ -208,12 +222,16 @@ pub fn read(reader: impl Read + Seek, len: u64) -> Result<Image, Fault> {
     let head = coff
         .get_mut(..usize::try_from(available).map_err(|_| Fault::Header)?)
         .ok_or(Fault::Header)?;
-    source.fetch(offset, head).map_err(required)?;
+    // Running out of read calls after the machine field still leaves it observed.
+    let filled = source.fill(offset, head).map_err(required)?;
+    if filled < 6 {
+        return Err(exhausted());
+    }
     if !coff.starts_with(b"PE\0\0") {
         return Err(Fault::Header);
     }
     let machine = le16(&coff, 4).ok_or(Fault::Header)?;
-    let version = if available < 24 {
+    let version = if filled < 24 {
         None
     } else {
         match version(&mut source, offset, &coff) {
@@ -278,25 +296,27 @@ fn version<R: Read + Seek>(source: &mut Source<R>, pe: u64, coff: &[u8; 24]) -> 
     }
 }
 
-/// Returns where `count` bytes at `rva` lie in the file, if exactly one
-/// section holds all of them in its file data. Bytes past a section's file
-/// data would be zero-filled in memory and are never read.
+/// Returns where `count` bytes at `rva` lie in the file, if one section holds
+/// all of them in its file data and no other section's virtual range covers
+/// any of them. Bytes past a section's file data would be zero-filled in
+/// memory and are never read.
 fn file_offset(sections: &[u8], rva: u64, count: u64) -> Option<u64> {
     let end = rva.checked_add(count)?;
     let mut found = None;
-    for section in sections.chunks_exact(SECTION_SIZE) {
+    for section in sections.as_chunks::<SECTION_SIZE>().0 {
         let field = |at| le32(section, at).map(u64::from);
         let (virtual_size, start, raw_size, pointer) =
             (field(8)?, field(12)?, field(16)?, field(20)?);
-        let size = match virtual_size {
+        let extent = match virtual_size {
             0 => raw_size,
-            _ => virtual_size.min(raw_size),
+            _ => virtual_size,
         };
-        if start <= rva && end <= start + size {
-            if found.is_some() {
+        if start <= rva && end <= start + extent.min(raw_size) {
+            if found.replace(pointer + (rva - start)).is_some() {
                 return None;
             }
-            found = Some(pointer + (rva - start));
+        } else if start < end && rva < start + extent {
+            return None;
         }
     }
     found
@@ -336,7 +356,7 @@ impl<R: Read + Seek> Resources<'_, R> {
         let mut raw = vec![0u8; total * 8];
         self.fetch(at + 16, &mut raw)?;
         let mut ids = Vec::new();
-        for (i, entry) in raw.chunks_exact(8).enumerate() {
+        for (i, entry) in raw.as_chunks::<8>().0.iter().enumerate() {
             let (id, target) = (need(le32(entry, 0))?, need(le32(entry, 4))?);
             if (id & HIGH_BIT != 0) != (i < named) {
                 return incomplete();
@@ -373,8 +393,9 @@ impl<R: Read + Seek> Resources<'_, R> {
         self.fetch(u64::from(leaf), &mut entry)?;
         let data = u64::from(need(le32(&entry, 0))?);
         let size = u64::from(need(le32(&entry, 4))?);
-        // The version data must lie inside the resource directory's range.
-        if size == 0 || data < self.start || data + size > self.start + self.size {
+        // The version data must lie inside the resource directory's range
+        // and hold at least a root node header before its length is read.
+        if size < 8 || data < self.start || data + size > self.start + self.size {
             return incomplete();
         }
         // Only the root node's declared length is read, never trailing padding.
@@ -422,6 +443,9 @@ fn subdirectory(target: u32, visited: &[u64]) -> Step<u64> {
 struct Node {
     key: Range<usize>,
     value: Range<usize>,
+    /// The value length the node declares, before clamping.
+    declared: usize,
+    /// Ends where the node ends.
     children: Range<usize>,
 }
 
@@ -475,6 +499,7 @@ impl Tree<'_> {
         Ok(Some(Node {
             key: key..key_end,
             value: value..value_end,
+            declared: value_length,
             children: align(value_end).min(stop)..stop,
         }))
     }
@@ -498,7 +523,7 @@ impl Tree<'_> {
 /// Where a string table holds a field.
 enum Field {
     Absent,
-    Text(Range<usize>),
+    Text(Node),
     /// The field appears more than once in its table.
     Duplicate,
 }
@@ -542,7 +567,7 @@ fn parse(block: &[u8]) -> Step<Version> {
                 while let Some(entry) = tree.next(&mut at, table.children.end)? {
                     if let Some(i) = FIELDS.iter().position(|name| tree.key_is(&entry.key, name)) {
                         fields[i] = match &fields[i] {
-                            Field::Absent => Field::Text(entry.value),
+                            Field::Absent => Field::Text(entry),
                             _ => Field::Duplicate,
                         };
                     }
@@ -618,22 +643,32 @@ fn parse(block: &[u8]) -> Step<Version> {
 /// nonblank value. A duplicate or unterminated value it reaches is incomplete.
 fn lookup(block: &[u8], tables: &[&Table], field: usize) -> Step<Option<String>> {
     for table in tables {
-        let range = match &table.fields[field] {
+        let node = match &table.fields[field] {
             Field::Absent => continue,
             Field::Duplicate => return incomplete(),
-            Field::Text(range) => range.clone(),
+            Field::Text(node) => node,
         };
-        let units: Vec<u16> = need(block.get(range))?
+        // A declared empty value is blank. A positive length with no text
+        // in the node is unterminated, below.
+        if node.declared == 0 {
+            continue;
+        }
+        let units: Vec<u16> = need(block.get(node.value.clone()))?
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&unit| u16::from_le_bytes(unit))
             .collect();
-        if units.is_empty() {
-            continue;
-        }
-        let Some(end) = units.iter().position(|&unit| unit == 0) else {
-            return incomplete();
+        let end = match units.iter().position(|&unit| unit == 0) {
+            Some(end) => end,
+            // A length that leaves out the terminator is accepted when the
+            // one unit right after the value, still inside the node, is NUL.
+            None if node.value.end + 2 <= node.children.end
+                && le16(block, node.value.end) == Some(0) =>
+            {
+                units.len()
+            }
+            None => return incomplete(),
         };
         if let Some(text) = clean(&String::from_utf16_lossy(&units[..end])) {
             return Ok(Some(text));
@@ -1040,12 +1075,31 @@ mod tests {
             product(string("ProductName", "One\0Two")),
             Some(Some("One".into()))
         );
-        // An empty value is blank; an unterminated one is incomplete.
+        // An empty value is blank; an unterminated one is incomplete, as is
+        // a positive length with no text in the node.
         assert_eq!(product(node("ProductName", 1, &[], 0, &[])), Some(None));
         assert_eq!(
             product(node("ProductName", 1, &utf16("Tool"), 4, &[])),
             None
         );
+        assert_eq!(product(node("ProductName", 1, &[], 4, &[])), None);
+        // A length that leaves out a terminator still in the node is
+        // accepted, but only the one unit right after the value is checked.
+        let value = utf16z("Tool");
+        assert_eq!(
+            product(node("ProductName", 1, &value, 4, &[])),
+            Some(Some("Tool".into()))
+        );
+        assert_eq!(product(node("ProductName", 1, &value, 2, &[])), None);
+        // Alignment padding after the node, before a sibling, is not its terminator.
+        let unterminated = |entry: Vec<u8>| {
+            let siblings = [entry, string("CompanyName", "Contoso")];
+            let block = info(&[], &[strings(&[group("040904b0", &siblings)])]);
+            version_of(block)
+        };
+        let padded = node("ProductName", 1, &utf16("Tol"), 3, &[]);
+        assert_eq!(padded.len() % 4, 2);
+        assert_eq!(unterminated(padded), None);
         // Unpaired surrogates are replaced rather than rejected.
         let mut odd = vec![0x00, 0xd8];
         odd.extend(utf16z("x"));
@@ -1194,6 +1248,16 @@ mod tests {
     }
 
     #[test]
+    fn version_payload_smaller_than_a_root_is_never_read() {
+        // A one-byte payload; the resource directory ends one byte after it.
+        let mut bytes = x64(&versions(&[(1033, vec![1])]));
+        put32(&mut bytes, PE_AT + 24 + 112 + 20, 89);
+        let mut probe = Probe::new(Cursor::new(&bytes));
+        assert_eq!(read(&mut probe, bytes.len() as u64).unwrap().version, None);
+        assert!(probe.inner.position() <= (RAW + 88) as u64);
+    }
+
+    #[test]
     fn malformed_headers_and_sections_are_incomplete() {
         let good = x64(&versions(&[(1033, typical())]));
         let optional = PE_AT + 24;
@@ -1234,6 +1298,22 @@ mod tests {
         let mut separate = overlap;
         put32(&mut separate, section + 40 + 12, 0x10_0000);
         assert!(!incomplete(&separate));
+        // So is one overlapping the first section away from the bytes read.
+        let mut beside = separate.clone();
+        let version_end = SECTION_RVA + 88 + typical().len() as u32;
+        put32(&mut beside, section + 40 + 8, 4);
+        put32(&mut beside, section + 40 + 12, version_end);
+        put32(&mut beside, section + 40 + 16, 4);
+        assert!(!incomplete(&beside));
+        // A section whose virtual range covers part of the version data,
+        // even one of its bytes or only past its own file data, is ambiguous.
+        for (virtual_size, raw_size) in [(4, 4), (4, 0), (0, 4)] {
+            let mut part = beside.clone();
+            put32(&mut part, section + 40 + 8, virtual_size);
+            put32(&mut part, section + 40 + 12, version_end - 1);
+            put32(&mut part, section + 40 + 16, raw_size);
+            assert!(incomplete(&part), "{virtual_size} {raw_size}");
+        }
     }
 
     #[test]
@@ -1261,6 +1341,8 @@ mod tests {
         seeks: u32,
         chunk: usize,
         interrupt: bool,
+        /// How many first calls are interrupted.
+        interrupt_first: u32,
         fail_after: Option<u32>,
     }
 
@@ -1273,6 +1355,7 @@ mod tests {
                 seeks: 0,
                 chunk: usize::MAX,
                 interrupt: false,
+                interrupt_first: 0,
                 fail_after: None,
             }
         }
@@ -1288,7 +1371,7 @@ mod tests {
             if self.fail_after.is_some_and(|n| self.reads > n) {
                 return Err(io::Error::from_raw_os_error(23));
             }
-            if self.interrupt && self.reads % 2 == 1 {
+            if self.reads <= self.interrupt_first || self.interrupt && self.reads % 2 == 1 {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let n = buf.len().min(self.chunk);
@@ -1329,6 +1412,16 @@ mod tests {
         let found = read(&mut probe, len).unwrap();
         assert_eq!((found.machine, found.version), (0x8664, None));
         assert!(probe.within_budgets());
+        // Running out after the machine field but within the rest of the
+        // COFF header still keeps the machine.
+        // Interrupted calls leave eleven to read the DOS header six bytes
+        // at a time and one for the signature and machine.
+        let mut probe = Probe::new(Cursor::new(&good));
+        probe.chunk = 6;
+        probe.interrupt_first = MAX_CALLS - 12;
+        let found = read(&mut probe, len).unwrap();
+        assert_eq!((found.machine, found.version), (0x8664, None));
+        assert_eq!(probe.reads, MAX_CALLS);
         // A real read error after the header overrides an incomplete result.
         for after in 2..8 {
             let mut probe = Probe::new(Cursor::new(&good));
