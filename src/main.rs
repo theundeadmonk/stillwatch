@@ -1,6 +1,7 @@
 mod failures;
 mod inspect;
 mod lifecycle;
+mod native;
 mod pe;
 mod processes;
 
@@ -124,11 +125,19 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     if !property(event, w!("ImageName"), bytes) {
         return;
     }
-    let end = image.iter().position(|&c| c == 0).unwrap_or(image.len());
-    report(
-        u32::from_le_bytes(pid),
-        &String::from_utf16_lossy(&image[..end]),
-    );
+    let pid = u32::from_le_bytes(pid);
+    match image_name(&image) {
+        Some(native) => report(pid, &native),
+        None => warn(pid, "", Reason::UnsafePath),
+    }
+}
+
+/// Decodes an image name up to its first terminator. `None` if the buffer
+/// holds no terminator or the name is not valid UTF-16, as a repaired name
+/// could name a different file.
+fn image_name(buffer: &[u16]) -> Option<String> {
+    let end = buffer.iter().position(|&c| c == 0)?;
+    String::from_utf16(&buffer[..end]).ok()
 }
 
 /// Prints a process if its executable is new or changed, or a sampled
@@ -322,4 +331,26 @@ fn main() -> std::process::ExitCode {
         );
     }
     std::process::ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_names_are_decoded_strictly() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let mut buffer = units("\\Device\\HarddiskVolume3\\a.exe\0ignored");
+        assert_eq!(
+            image_name(&buffer).as_deref(),
+            Some("\\Device\\HarddiskVolume3\\a.exe")
+        );
+        assert_eq!(image_name(&[0, 0x41]).as_deref(), Some(""));
+        // A full buffer without a terminator may have been cut short.
+        assert_eq!(image_name(&[0x41; 1024]), None);
+        // A lone surrogate is refused rather than replaced.
+        buffer[3] = 0xd800;
+        assert_eq!(image_name(&buffer), None);
+        assert_eq!(image_name(&[0x41, 0xdc00, 0]), None);
+    }
 }

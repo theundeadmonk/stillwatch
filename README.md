@@ -5,7 +5,10 @@ processes at startup, then of processes started from new or changed
 executables. It uses a real-time ETW session and stores no event history.
 
 Build in an ordinary PowerShell terminal with stable Rust (MSVC target),
-Visual Studio C++ Build Tools and the Windows SDK.
+Visual Studio C++ Build Tools and the Windows SDK. The proposed minimum is
+Windows 10 version 1709 x64, pending checks on older builds: Stillwatch
+imports a thread function from ntdll that earlier versions lack, so it may
+not start on them at all.
 
     cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
@@ -101,11 +104,11 @@ version details are never carried over to such a line. A file without any
 version resource is a complete check with `-` fields and no warning.
 
 ETW reports NT device paths such as `\Device\HarddiskVolume3\...`. These are
-mapped to drive letters of local volumes (fixed, removable, CD-ROM and RAM
-disk). The map is refreshed on an unmatched device path at most every
-5 seconds. Files on network drives, UNC or redirector paths, volumes without
-a drive letter and oversized image names are never opened, so their launches
-are not reported.
+shown as drive paths, and only files on disk volumes reached through a drive
+letter are checked, as described in [Path checks](#path-checks). Files on
+network drives, UNC or redirector paths and drive letters that are not
+present are never opened and their launches are not reported. Other local
+paths that cannot be checked safely are reported as failed checks.
 
 Inspection is read-only. The PE header and version resource are read as
 bytes by Stillwatch itself; inspected files are never loaded or executed.
@@ -121,11 +124,12 @@ The stamp recorded and the details printed therefore come from the same
 file, even if its name changes to point elsewhere during the check. If the
 two stamps differ, or the file ends before its recorded size, the check
 fails as "File changed during check" and nothing is recorded. Both opens
+are made in the checked parent folder (see [Path checks](#path-checks)),
 leave a final symbolic link or other reparse point unfollowed and ask
 Windows not to recall remote content; a directory, a final reparse point,
 or a file marked offline or recalled on data access is never read. These
-flags do not guarantee that opening a file stays offline: a parent folder
-can still be redirected and a file system filter can still act on the open.
+flags do not guarantee that opening a file stays offline: a file system
+filter can still act on the open.
 
 While the reading handle is open, other programs can read, rename and
 delete the file, but cannot open it for writing; a program that already has
@@ -134,6 +138,84 @@ before anything is printed. Each check reads at most 256 KiB in at most 32
 regions and 64 read calls, at most 4,096 resource directory entries, 96
 sections and 512 version resource nodes, and a version resource of at most
 65,535 bytes. The PE header must start within the first 1 MiB.
+
+## Path checks
+
+Stillwatch never opens an image name as given. It first resolves it to a
+drive path and a list of names below a disk volume, and refuses anything it
+cannot check safely before opening a file.
+
+- Drive letters are mapped by reading the first NT device each one maps to.
+  Only a mapping to exactly `\Device\HarddiskVolume` followed by digits is a
+  disk volume. Drive types are not queried. The map is refreshed on an
+  unmapped `\Device\HarddiskVolume` name at most every 5 seconds.
+- Accepted names are NT device paths on a mapped disk volume, drive paths
+  such as `C:\dir\a.exe`, optionally prefixed by `\??\` or `\\?\`, and
+  `\SystemRoot\` paths, which use the Windows folder Windows reports and
+  never an environment variable.
+- UNC paths in any form, names under `\Device\Mup` and
+  `\Device\LanmanRedirector`, drive letters mapped to them, drive letters
+  that are not present, and other namespaces such as `\\.\` or volume GUID
+  names are skipped silently.
+- Other `\Device\` names, unmapped disk volumes, drive letters mapped to
+  anything else (such as a CD-ROM, RAM disk, substituted folder or another
+  redirector), and drive letters whose mapping cannot be read are refused
+  as failed checks.
+- The image name and the drive path it expands to may each be at most
+  1,024 UTF-16 units, with at most 64 names below the volume root, each of
+  1 to 255 units. A name must not be empty, `.` or `..`, end in a space or
+  dot, or contain `/`, `:` (so no alternate data streams), `*`, `?`, `"`,
+  `<`, `>`, `|` or control characters. Names are never trimmed or
+  normalized. A name such as `CON` is an ordinary name in its folder.
+
+Before opening anything, Stillwatch checks again that the drive letter
+still maps to the same volume. It then opens the volume root and each
+folder on the path in turn, relative to the folder before it, without
+following any reparse point and asking Windows not to recall content.
+Each folder is opened for its attributes only and must be a plain
+directory: a folder that is a link, junction, mount point or other reparse
+point, or is marked offline or recalled on data access, stops the walk
+before anything inside it is looked up. While a check runs, its thread
+asks Windows to show cloud placeholders as reparse points, so files and
+folders of cloud sync roots are seen as such; the thread's previous setting
+is restored before anything is printed. The file is then probed and, if
+needed, read through opens of its single name in the last folder, which is
+closed as soon as the reading handle is open. At most two handles are held
+at a time.
+
+A refused path counts as "Path could not be checked safely", as does an
+ETW image name that has no terminator in Stillwatch's 1,024-unit buffer or
+is not valid UTF-16; such a name is shown as a file without a name. An
+image name too long for that buffer cannot be read and is skipped without
+a warning, as before. Errors Windows reports while opening a folder, such
+as access denied or not found, keep their usual reasons.
+
+This deliberately gives up some rows:
+
+- Programs in linked or mounted folders, and anywhere under a cloud sync
+  root, are refused even when their files are fully local. This includes
+  programs on a Desktop or Documents folder redirected to a sync root.
+- A folder whose attributes the account cannot read stops the walk with
+  "access denied", even if the file itself is readable. Some packaged or
+  protected apps can be missed this way.
+- Deep or unusual names, and volumes that are not disk volumes, are refused.
+- Each check opens every folder on the path, including for unchanged
+  repeats, so deep paths cost more.
+
+Limits:
+
+- The mapping is checked at one point in time. A drive letter can still be
+  reassigned after the check, and a disk volume can itself be stored
+  remotely, such as on iSCSI or a virtual disk on a share.
+- Each folder is checked when it is opened. A folder renamed after its
+  check is still read, so its file can be shown under the old path, and an
+  ordinary file replaced between the probe and the read is read as found.
+  A folder or file retagged in place after its check, mounted volume
+  changes, file system filters, projected file systems and other callbacks
+  on open are not guarded against.
+- Showing placeholders relies on Windows and the cloud filter. Stillwatch
+  does not claim that every network request, recall or redirection is
+  avoided, nor that the bytes read are the ones that ran.
 
 ## Executable inventory
 
@@ -232,7 +314,8 @@ stderr says why, for example:
 
     Stillwatch couldn't check 'tool.exe' (PID 2048). Windows reported 'access denied'. Failed checks for this reason so far = 1. Examples are limited.
 
-Required steps are opening the file for its attributes, reading its file
+Required steps are opening each folder on the path and reading its
+attributes, opening the file for its attributes, reading its file
 metadata, opening it for reading, seeking and reading through that handle,
 and reading the DOS header, a PE header offset from 64 bytes to 1 MiB, the
 PE signature and the two-byte machine field. A file that ends just after the
@@ -246,9 +329,10 @@ check. The reason comes from the Windows error code of the step that failed:
 | File in use or locked | codes 32 and 33 |
 | Unreadable | codes 23 and 30; any other error while seeking or reading, or too many short reads before the machine field |
 | Unrecognized or incomplete header | the file is too short for the required header (including code 38) or its MZ or PE signature or header offset is not accepted |
-| Unsupported file type | a non-regular file, such as a final symbolic link or other reparse point, or a file marked offline or recalled on data access |
+| Unsupported file type | a non-regular file, such as a directory, a final symbolic link or other reparse point, or a file marked offline or recalled on data access |
 | File changed during check | the stamps read before and after the file's contents differ, or the file ended before its recorded size |
-| Unknown reason | any other error while opening the file or reading its metadata |
+| Unknown reason | any other error while opening the file or a folder on its path, or reading their metadata |
+| Path could not be checked safely | a path refused by the [path checks](#path-checks), such as a linked, cloud or offline folder on the path, an unusual or unsupported name, or a drive mapping that changed |
 
 An incomplete version check is not a failed check: the launch's line was
 printed. It has its own sampled warning and total, for example:
@@ -259,8 +343,8 @@ The warning follows the printed line and is skipped if output stopped first.
 
 These messages describe a failed check, not a judgement of the file. Code 5
 does not establish a permissions problem: Windows also returns it while a
-file is being deleted, and for a directory opened the way Stillwatch opens
-files. A file with an unrecognized header may simply be in another format.
+file is being deleted, and for a folder on the path whose attributes the
+account cannot read. A file with an unrecognized header may simply be in another format.
 A recognized header, in turn, does not prove that a file is valid, safe or
 the same one that ran, nor that the file named still holds what was read.
 Missing version details alone are not a failure.
@@ -275,10 +359,10 @@ incomplete version checks if there were any.
 
 Limits:
 
-- Both opens leave the final link itself unfollowed, but a parent folder can
-  still redirect the path. The details describe the file the reading handle
-  opened, which may no longer be the one launched, nor the one the name
-  points to afterwards. A program writing the file through a shared writable
+- Both opens leave the final link itself unfollowed, and a linked parent
+  folder is refused, but see the limits of the [path checks](#path-checks).
+  The details describe the file the reading handle opened, which may no
+  longer be the one launched, nor the one the name points to afterwards. A program writing the file through a shared writable
   mapping, or a file system with weak stamps, can still change its content
   unnoticed during a check.
 - A file's own writers, and a rename of the folder that contains it, can be
@@ -295,15 +379,16 @@ Limits:
   the same name. Characters outside printable ASCII, quotes and backslashes
   are escaped, and names are cut to 160 characters, marked with `...`.
 - Counts cover local files that reached inspection, at startup and while
-  monitoring. They say nothing about launches Windows did not deliver,
-  processes whose image names could not be read, or files that are not
-  inspected, such as network paths.
+  monitoring, and refused paths. They say nothing about launches Windows did
+  not deliver, processes whose image names could not be read, or files that
+  are skipped, such as network paths.
 - A launch whose stamp equals the last successful check is skipped without
   reading the file, so it cannot fail and says nothing about whether the file
   is still readable. If the version resource cannot be read completely during
   a check that otherwise succeeds, the version stays blank until the file
   changes. Local files with a visible reparse point, such as some hydrated
-  cloud files or deduplicated files, are refused as unsupported.
+  cloud files or deduplicated files, are refused as unsupported, and files
+  below a folder with one are refused as unsafe paths.
 - Warnings are written synchronously on the thread that reports launches. A
   program that captures stdout but does not read stderr can fill the stderr
   pipe and stall monitoring, which can then lose launches; read both streams.
