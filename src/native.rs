@@ -52,7 +52,11 @@ impl Exposure {
     pub fn new() -> Option<Self> {
         // Only changes a per-thread flag; a negative result means it failed.
         let previous = unsafe { RtlSetThreadPlaceholderCompatibilityMode(EXPOSE_PLACEHOLDERS) };
-        (previous >= 0).then_some(Self {
+        // No guard is built on failure, so nothing restores an invalid mode.
+        if previous < 0 {
+            return None;
+        }
+        Some(Self {
             previous,
             _thread: PhantomData,
         })
@@ -134,13 +138,16 @@ pub fn open(
             0,
         )
     };
-    // Any handle returned is owned here and closed if the open is refused.
-    let owned = (!handle.is_invalid()).then(|| unsafe { OwnedHandle::from_raw_handle(handle.0) });
-    match (status, owned) {
-        (STATUS_SUCCESS, Some(owned)) => Ok(owned),
-        (STATUS_SUCCESS, None) => Err(STATUS_INVALID_HANDLE),
-        (status, _) => Err(status),
+    // Only a successful open returns a handle; on any other status the
+    // output is not owned here.
+    if status != STATUS_SUCCESS {
+        return Err(status);
     }
+    if handle.is_invalid() {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    // The successful open returned this new handle, adopted exactly once.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
 
 /// Returns the attributes of an open file or folder.

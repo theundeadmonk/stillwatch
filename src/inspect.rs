@@ -189,14 +189,16 @@ impl Target {
         self.names.last().map_or("", String::as_str)
     }
 
+    /// True if the letter still maps to the volume it mapped to when the
+    /// path was resolved. It may have moved since the map was read.
+    fn is_current(&self) -> bool {
+        dos_device(self.letter).as_deref() == Some(self.device.as_str())
+    }
+
     /// Opens the folder holding the file, from the volume root down, one
     /// checked name at a time. Each folder's handle is closed as soon as the
-    /// next one is open.
+    /// next one is open. Callers first confirm the target `is_current`.
     fn parent(&self) -> Result<Folder, Reason> {
-        // The letter may have moved to another volume since the map was read.
-        if dos_device(self.letter).as_deref() != Some(self.device.as_str()) {
-            return Err(Reason::UnsafePath);
-        }
         let mut folder = Folder::open(None, &format!("{}\\", self.device))?;
         for name in &self.names[..self.names.len() - 1] {
             folder = Folder::open(Some(&folder), name)?;
@@ -782,6 +784,8 @@ pub struct Failure {
 pub struct Inspector {
     devices: Devices,
     refreshed: Instant,
+    /// A drive letter was found mapped to another volume since the refresh.
+    stale: bool,
     inventory: Inventory,
 }
 
@@ -790,6 +794,7 @@ impl Default for Inspector {
         Self {
             devices: Devices::query(),
             refreshed: Instant::now(),
+            stale: false,
             inventory: Inventory::default(),
         }
     }
@@ -801,11 +806,14 @@ impl Inspector {
     /// be checked.
     pub fn lookup(&mut self, native: &str) -> Result<Option<Launch>, Failure> {
         let mut resolved = self.devices.resolve(native);
-        // A newly mounted volume is picked up on a miss, at most every few seconds.
-        if matches!(resolved, Resolved::Unmapped(_)) && self.refreshed.elapsed() >= REFRESH_INTERVAL
+        // A newly mounted volume is picked up on a miss, and a moved one on a
+        // lookup after its letter was found remapped, at most every few seconds.
+        if (self.stale || matches!(resolved, Resolved::Unmapped(_)))
+            && self.refreshed.elapsed() >= REFRESH_INTERVAL
         {
             self.devices = Devices::query();
             self.refreshed = Instant::now();
+            self.stale = false;
             resolved = self.devices.resolve(native);
         }
         let target = match resolved {
@@ -818,6 +826,15 @@ impl Inspector {
             }
             Resolved::Local(target) => target,
         };
+        // Nothing is opened on a letter that has moved to another volume.
+        // This lookup is refused; a later one refreshes the map when due.
+        if !target.is_current() {
+            self.stale = true;
+            return Err(Failure {
+                path: target.path,
+                reason: Reason::UnsafePath,
+            });
+        }
         let checked = check(&target, &mut self.inventory);
         let path = target.path;
         let (
@@ -1316,6 +1333,43 @@ mod tests {
         inspector.refreshed -= REFRESH_INTERVAL;
         assert_eq!(inspector.lookup(&native).unwrap().unwrap().path, path);
         assert_eq!(inspector.lookup(&path), Ok(None));
+    }
+
+    #[test]
+    fn volumes_moved_to_another_letter_are_found_after_a_refresh() {
+        let root = windows_folder().unwrap();
+        let path = format!("{root}\\System32\\cmd.exe");
+        let live = Devices::query();
+        let at = usize::from(root.as_bytes()[0].to_ascii_uppercase() - b'A');
+        let Some(Drive::Volume(device)) = live.drives[at].clone() else {
+            panic!("{root}");
+        };
+        let native = format!("{device}{}", &path[2..]);
+        // The volume was on a letter that is absent now when the map was read.
+        let old = live.drives.iter().position(Option::is_none).unwrap();
+        let moved = format!("{}:{}", letter(old), &path[2..]);
+        let mut stale = Devices::query();
+        stale.drives[at] = None;
+        stale.drives[old] = Some(Drive::Volume(device));
+        let mut inspector = Inspector {
+            devices: stale,
+            ..Inspector::default()
+        };
+        // Each lookup is refused, with no refresh until one is due.
+        for _ in 0..3 {
+            assert_eq!(
+                inspector.lookup(&native),
+                Err(Failure {
+                    path: moved.clone(),
+                    reason: Reason::UnsafePath,
+                })
+            );
+            assert!(inspector.stale);
+        }
+        inspector.refreshed -= REFRESH_INTERVAL;
+        assert_eq!(inspector.lookup(&native).unwrap().unwrap().path, path);
+        assert!(!inspector.stale);
+        assert_eq!(inspector.lookup(&native), Ok(None));
     }
 
     #[test]

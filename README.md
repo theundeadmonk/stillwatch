@@ -147,8 +147,9 @@ cannot check safely before opening a file.
 
 - Drive letters are mapped by reading the first NT device each one maps to.
   Only a mapping to exactly `\Device\HarddiskVolume` followed by digits is a
-  disk volume. Drive types are not queried. The map is refreshed on an
-  unmapped `\Device\HarddiskVolume` name at most every 5 seconds.
+  disk volume. Drive types are not queried. The map is refreshed at most
+  every 5 seconds, on an unmapped `\Device\HarddiskVolume` name or on any
+  lookup after a drive letter was found mapped to another volume.
 - Accepted names are NT device paths on a mapped disk volume, drive paths
   such as `C:\dir\a.exe`, optionally prefixed by `\??\` or `\\?\`, and
   `\SystemRoot\` paths, which use the Windows folder Windows reports and
@@ -169,7 +170,8 @@ cannot check safely before opening a file.
   normalized. A name such as `CON` is an ordinary name in its folder.
 
 Before opening anything, Stillwatch checks again that the drive letter
-still maps to the same volume. It then opens the volume root and each
+still maps to the same volume. If it does not, the path is refused and
+the map is refreshed on a later lookup. It then opens the volume root and each
 folder on the path in turn, relative to the folder before it, without
 following any reparse point and asking Windows not to recall content.
 Each folder is opened for its attributes only and must be a plain
