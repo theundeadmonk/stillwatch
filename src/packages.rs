@@ -72,12 +72,12 @@ struct Item {
 /// Windows error objects or package text.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Report {
-    rows: usize,
     /// Packages without a usable identity or full name.
     skipped: u32,
-    /// Cells left blank because their value was unusable.
+    /// Cells left blank because their value was unusable, in listed rows.
     omitted: u32,
-    /// The first Windows error behind a skipped package or omitted cell.
+    /// The first Windows error, in the order the values are read, behind a
+    /// skipped package or an omitted cell of a listed row.
     first_error: Option<HRESULT>,
     item_limit: bool,
     output_limit: bool,
@@ -123,16 +123,26 @@ impl Report {
         let full_name = text(full_name, FULL_NAME, false)
             .map_err(|error| self.failed(error))
             .ok()?;
+        // Checked in the order `item` reads the values, so the first error
+        // noted is the first Windows returned.
+        let family_name = self.cell(text(family_name, FAMILY_NAME, false));
+        let name = self.cell(text(name, NAME, false));
+        let publisher = self.cell(text(publisher, PUBLISHER, false));
+        let publisher_id = self.cell(text(publisher_id, PUBLISHER_ID, false));
+        let resource_id = self.cell(text(resource_id, RESOURCE_ID, true));
+        let architecture = self.cell(item.architecture.map(architecture).map_err(code));
+        let version = self.cell(item.version.map(version).map_err(code));
+        let package_type = self.cell(package_type(item.flags));
         let cells = [
-            self.cell(package_type(item.flags)),
+            package_type,
             full_name,
-            self.cell(text(family_name, FAMILY_NAME, false)),
-            self.cell(text(name, NAME, false)),
-            self.cell(text(publisher, PUBLISHER, false)),
-            self.cell(text(publisher_id, PUBLISHER_ID, false)),
-            self.cell(item.architecture.map(architecture).map_err(code)),
-            self.cell(text(resource_id, RESOURCE_ID, true)),
-            self.cell(item.version.map(version).map_err(code)),
+            family_name,
+            name,
+            publisher,
+            publisher_id,
+            architecture,
+            resource_id,
+            version,
         ];
         Some(cells.join("\t") + "\n")
     }
@@ -354,17 +364,19 @@ fn list(
                 break;
             }
         };
+        let listed = (report.omitted, report.first_error);
         let Some(row) = report.row(item) else {
             report.skipped += 1;
             continue;
         };
         if written + row.len() > limits.bytes {
+            // The row is not listed, so neither are its gaps.
+            (report.omitted, report.first_error) = listed;
             report.output_limit = true;
             break;
         }
         out.write_all(row.as_bytes())?;
         written += row.len();
-        report.rows += 1;
     }
     Ok(report)
 }
@@ -646,6 +658,30 @@ mod tests {
     }
 
     #[test]
+    fn the_first_error_follows_the_order_values_are_read() {
+        // The type column comes first, but the flags are read after the
+        // family name.
+        let mut item = package("A", "1", [1, 0, 0, 0]);
+        item.names[1] = Err(fail(E_ACCESSDENIED));
+        item.flags[0] = Err(fail(E_NOINTERFACE));
+        // The architecture column comes before resource_id, but is read after.
+        let mut later = package("B", "1", [1, 0, 0, 0]);
+        later.names[5] = Err(fail(E_UNEXPECTED));
+        later.architecture = Err(fail(E_FAIL));
+        for (item, first) in [(item, "0x80070005, access denied"), (later, "0x8000FFFF")] {
+            let (code, _, err, _) = run_steps(vec![Step::Package(Ok(item))], unlimited());
+            assert_eq!(code, 2);
+            assert_eq!(
+                err,
+                format!(
+                    "Stillwatch: incomplete package list: values omitted = 2, \
+                     first package error {first}.\n"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn identity_strings_are_bounded_and_never_repaired() {
         let limits = [
             FULL_NAME,
@@ -832,6 +868,33 @@ mod tests {
                 advance: 3,
                 current: 3
             }
+        );
+    }
+
+    #[test]
+    fn gaps_of_a_row_that_does_not_fit_are_not_counted() {
+        let row = "main\tA_1.0.0.0_x64__1\tA_1\tA\tCN=Example\t1\tx64\t\t1.0.0.0\n";
+        let mut gaps = package("A", "1", [1, 0, 0, 0]);
+        gaps.version = Err(fail(E_ACCESSDENIED));
+        // Skipped without a Windows error, so only the unlisted row has one.
+        let mut skipped = package("A", "1", [1, 0, 0, 0]);
+        skipped.names[0] = Ok(HSTRING::new());
+        let steps = vec![
+            Step::Package(Ok(skipped)),
+            Step::Package(Ok(package("A", "1", [1, 0, 0, 0]))),
+            Step::Package(Ok(gaps)),
+        ];
+        // Room for one full row plus all but the version of the next.
+        let limits = Limits {
+            items: 100,
+            bytes: row.len() * 2 - "1.0.0.0".len() - 1,
+        };
+        let (code, out, err, _) = run_steps(steps, limits);
+        assert_eq!(code, 2);
+        assert_eq!(out, format!("{HEADER}{row}"));
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete package list: packages skipped = 1, output limit reached.\n"
         );
     }
 

@@ -525,17 +525,22 @@ with care.
   value that cannot be read, or an empty identity string other than the
   resource ID is left blank and counted. The other cells of that package
   are kept. A package whose identity or full name is unusable is skipped
-  and counted. A blank `resource_id` is normal, but can also be such an
-  omission; omissions are only counted in total.
+  and counted. A `resource_id` that Windows reports as empty is normal and
+  not a gap. A blank `resource_id` can also be an omission, but omissions
+  are only counted in total.
 - If any type flag cannot be read, `package_type` is left blank and counted,
   never assumed to be `main`. On an older Windows build that lacks a flag,
   every type is then blank and the pass reports gaps.
 - One pass reads at most 8,192 packages, including skipped ones, and writes
-  at most 8 MiB of rows after the header. A list of exactly 8,192 packages,
-  or rows that fill exactly 8 MiB, is still complete. Past a limit nothing
-  more is read or written, the list ends at a complete row, and the gap is
-  reported. These limits bound Stillwatch's own work, not the memory or time
-  Windows needs to answer the query.
+  at most 8 MiB of rows after the header. Reaching a limit exactly is not a
+  gap: a list of exactly 8,192 packages, or rows that fill exactly 8 MiB, is
+  still complete. After the 8,192nd package, Stillwatch only asks Windows
+  whether another follows, without reading it, and reports the limit if one
+  does. The package whose row would pass 8 MiB is read but not printed, and
+  the pass stops there and reports the limit. Only complete rows within the
+  limit are printed, and only their blank values and the skipped packages
+  are counted. These limits bound Stillwatch's own work, not the memory or
+  time Windows needs to answer the query.
 - The list is read live, not as a snapshot. A package that is added,
   removed or updated during the pass can be missed, listed twice or show
   values from different moments.
