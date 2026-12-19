@@ -1,10 +1,11 @@
 mod failures;
 mod inspect;
 mod lifecycle;
+mod pe;
 mod processes;
 
 use failures::Failures;
-use inspect::{Change, Failure, Inspector, Launch, Metadata};
+use inspect::{Change, Failure, Inspector, Launch, Metadata, Reason};
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
 use std::{
     cell::RefCell,
@@ -131,8 +132,9 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
 }
 
 /// Prints a process if its executable is new or changed, or a sampled
-/// warning to stderr if it could not be checked. Stops listening if stdout
-/// is closed.
+/// warning to stderr if it could not be checked. A printed process whose
+/// version details are incomplete is followed by a sampled diagnostic.
+/// Stops listening if stdout is closed.
 fn report(pid: u32, native: &str) {
     let found = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(native));
     // Inspection can be slow, so check again before printing.
@@ -151,11 +153,12 @@ fn report(pid: u32, native: &str) {
                 file_version,
             },
         change,
+        incomplete,
     } = match found {
         Ok(Some(launch)) => launch,
         Ok(None) => return,
-        Err(failure) => {
-            warn(pid, &failure);
+        Err(Failure { path, reason }) => {
+            warn(pid, &path, reason);
             return;
         }
     };
@@ -189,15 +192,19 @@ fn report(pid: u32, native: &str) {
     // Never panic across the native callback if stdout is closed.
     if writeln!(io::stdout(), "{line}").is_err() {
         LIFECYCLE.cancel();
+        return;
+    }
+    if incomplete && !LIFECYCLE.cancelled() {
+        warn(pid, &path, Reason::Incomplete);
     }
 }
 
-/// Counts a failed check and prints it if it is due as an example. A closed
-/// stderr is ignored and never stops monitoring.
-fn warn(pid: u32, Failure { path, reason }: &Failure) {
-    let (count, show) = FAILURES.with_borrow_mut(|failures| failures.note(*reason, Instant::now()));
+/// Counts a failed or incomplete check and prints it if it is due as an
+/// example. A closed stderr is ignored and never stops monitoring.
+fn warn(pid: u32, path: &str, reason: Reason) {
+    let (count, show) = FAILURES.with_borrow_mut(|failures| failures.note(reason, Instant::now()));
     if show {
-        let line = failures::example(pid, path, *reason, count);
+        let line = failures::example(pid, path, reason, count);
         let _ = io::stderr().write_all(line.as_bytes());
     }
 }

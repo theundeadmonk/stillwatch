@@ -80,9 +80,25 @@ For example (tabs shown as spaces):
 A `-` marks a value that is missing or unreadable.
 Architecture comes from the PE header machine field (x86, x64, ARM64,
 ARM64EC, ARM, IA64, or the raw hex value). The other fields come from the
-file's version resource; if a version string is absent, the numeric fixed
-version is used instead. Control characters in resource text are replaced
-and each value is limited to 256 characters.
+version resource embedded in the file; if a version string is absent, the
+numeric fixed version is used instead. Control characters in resource text
+are replaced and each value is limited to 256 characters.
+
+The version resource is resource type 16, ID 1, in the language-neutral
+version if there is one, else US English, else the lowest language ID.
+Strings come from the first of up to eight declared translations that has
+them, then from the common tables 040904b0, 040904e4, 04090000 and
+000004b0. Key names are compared ignoring ASCII case. Separate language
+resource (MUI) files are never consulted, so a file that keeps its version
+strings only there shows them as `-`. Embedded values are self-declared by
+the file and prove nothing about its origin.
+
+If the version data is malformed, ambiguous, unsupported or exceeds the
+reading limits below, the line is still printed with the architecture and
+`-` for all four version fields, followed by a sampled
+[incomplete version check](#failed-checks) warning on stderr. Earlier
+version details are never carried over to such a line. A file without any
+version resource is a complete check with `-` fields and no warning.
 
 ETW reports NT device paths such as `\Device\HarddiskVolume3\...`. These are
 mapped to drive letters of local volumes (fixed, removable, CD-ROM and RAM
@@ -91,10 +107,33 @@ disk). The map is refreshed on an unmatched device path at most every
 a drive letter and oversized image names are never opened, so their launches
 are not reported.
 
-Inspection is read-only and offline. The PE header is read as bytes and
-version resources are loaded as data through version.dll; inspected files are
-never executed. Details are read from the file on disk, so they are still
-available after a short-lived process exits, but not if its file was deleted.
+Inspection is read-only. The PE header and version resource are read as
+bytes by Stillwatch itself; inspected files are never loaded or executed.
+Details are read from the file on disk, so they are still available after a
+short-lived process exits, but not if its file was deleted.
+
+A file is checked in two steps. A probe opens it for its attributes only,
+reads its [file stamp](#file-stamp) and closes it at once; a launch whose
+stamp equals the recorded one ends there without reading the file. Otherwise
+the file is opened once for reading, and its stamp, its PE header and
+version resource, and its stamp again are all read through that one handle.
+The stamp recorded and the details printed therefore come from the same
+file, even if its name changes to point elsewhere during the check. If the
+two stamps differ, or the file ends before its recorded size, the check
+fails as "File changed during check" and nothing is recorded. Both opens
+leave a final symbolic link or other reparse point unfollowed and ask
+Windows not to recall remote content; a directory, a final reparse point,
+or a file marked offline or recalled on data access is never read. These
+flags do not guarantee that opening a file stays offline: a parent folder
+can still be redirected and a file system filter can still act on the open.
+
+While the reading handle is open, other programs can read, rename and
+delete the file, but cannot open it for writing; a program that already has
+it open for writing makes the check fail as in use. The handle is closed
+before anything is printed. Each check reads at most 256 KiB in at most 32
+regions and 64 read calls, at most 4,096 resource directory entries, 96
+sections and 512 version resource nodes, and a version resource of at most
+65,535 bytes. The PE header must start within the first 1 MiB.
 
 ## Executable inventory
 
@@ -107,6 +146,11 @@ version. The inventory column reports:
   changed, with the old and new file versions (`-` where a version is
   missing; plain `changed` when neither is known),
 - `uncached` for a path launched after the inventory is full (see below).
+
+A line with an incomplete version check is recorded like any other, with
+`-` as its file version, so `changed 1.0 -> -` can follow a version that was
+known before. Its unchanged repeats stay silent, and the next change of the
+file is checked again.
 
 A launch whose file is unchanged since its last report prints nothing, and its
 file is not read again beyond the stamp check.
@@ -132,8 +176,8 @@ processes running at startup and launches seen since.
 
 ### File stamp
 
-The stamp is read through one handle that is opened for attribute access
-only, without following a final reparse point, and closed at once. It holds:
+The probe and the reading handle each read the stamp as described in
+[Output](#output); only the reading handle's stamp is recorded. It holds:
 
 - size, creation time and last write time,
 - the volume serial number and file ID, so a different file renamed or moved
@@ -189,38 +233,57 @@ stderr says why, for example:
     Stillwatch couldn't check 'tool.exe' (PID 2048). Windows reported 'access denied'. Failed checks for this reason so far = 1. Examples are limited.
 
 Required steps are opening the file for its attributes, reading its file
-metadata, opening it for reading, and seeking to and reading its PE header.
-The reason comes from the Windows error code of the step that failed:
+metadata, opening it for reading, seeking and reading through that handle,
+and reading the DOS header, a PE header offset from 64 bytes to 1 MiB, the
+PE signature and the two-byte machine field. A file that ends just after the
+machine field still gives its architecture, with an incomplete version
+check. The reason comes from the Windows error code of the step that failed:
 
 | Reason | Cause |
 |---|---|
 | File or path not found | codes 2 and 3 |
 | Windows reported 'access denied' | code 5 |
 | File in use or locked | codes 32 and 33 |
-| Unreadable | codes 23 and 30; any other error while seeking or reading the header |
-| Unrecognized or incomplete header | the file ends early (including code 38) or its MZ or PE signature or header offset is not accepted |
-| Unsupported file type | the attribute check found a non-regular file, such as a final symbolic link |
+| Unreadable | codes 23 and 30; any other error while seeking or reading, or too many short reads before the machine field |
+| Unrecognized or incomplete header | the file is too short for the required header (including code 38) or its MZ or PE signature or header offset is not accepted |
+| Unsupported file type | a non-regular file, such as a final symbolic link or other reparse point, or a file marked offline or recalled on data access |
+| File changed during check | the stamps read before and after the file's contents differ, or the file ended before its recorded size |
 | Unknown reason | any other error while opening the file or reading its metadata |
+
+An incomplete version check is not a failed check: the launch's line was
+printed. It has its own sampled warning and total, for example:
+
+    Stillwatch couldn't fully check 'tool.exe' (PID 2048). Version check incomplete (inventory row emitted). Incomplete version checks so far = 1. Examples are limited.
+
+The warning follows the printed line and is skipped if output stopped first.
 
 These messages describe a failed check, not a judgement of the file. Code 5
 does not establish a permissions problem: Windows also returns it while a
 file is being deleted, and for a directory opened the way Stillwatch opens
 files. A file with an unrecognized header may simply be in another format.
 A recognized header, in turn, does not prove that a file is valid, safe or
-the same one that ran. Missing version details alone are not a failure.
+the same one that ran, nor that the file named still holds what was read.
+Missing version details alone are not a failure.
 
 Output is sampled per reason so that bursts cannot flood the terminal. The
 first failure of each reason is shown at once; after that, a failure is
 shown only if at least 60 seconds have passed since that reason's last
 example. Every failed check is counted, and each example carries the total
 for its reason so far. When Stillwatch stops normally it prints one line of
-totals per reason to stderr if any check failed.
+totals per reason to stderr if any check failed, and a separate total of
+incomplete version checks if there were any.
 
 Limits:
 
-- The attribute check opens the final link itself. A parent folder can still
-  redirect the path, and later reads can reach a different file if the path
-  changes during inspection.
+- Both opens leave the final link itself unfollowed, but a parent folder can
+  still redirect the path. The details describe the file the reading handle
+  opened, which may no longer be the one launched, nor the one the name
+  points to afterwards. A program writing the file through a shared writable
+  mapping, or a file system with weak stamps, can still change its content
+  unnoticed during a check.
+- A file's own writers, and a rename of the folder that contains it, can be
+  refused while it is being read. Paths are compared case-insensitively, so
+  names differing only in case in a case-sensitive folder share an entry.
 - Counts are attempts, not files. A program started repeatedly counts each
   time, because a failed check is retried on every launch.
 - Sampling can hide a particular file name, even deliberately: a failure
@@ -237,8 +300,10 @@ Limits:
   inspected, such as network paths.
 - A launch whose stamp equals the last successful check is skipped without
   reading the file, so it cannot fail and says nothing about whether the file
-  is still readable. If the version resource cannot be loaded during a check
-  that otherwise succeeds, the version stays blank until the file changes.
+  is still readable. If the version resource cannot be read completely during
+  a check that otherwise succeeds, the version stays blank until the file
+  changes. Local files with a visible reparse point, such as some hydrated
+  cloud files or deduplicated files, are refused as unsupported.
 - Warnings are written synchronously on the thread that reports launches. A
   program that captures stdout but does not read stderr can fill the stderr
   pipe and stall monitoring, which can then lose launches; read both streams.
@@ -263,4 +328,5 @@ not been repeated with it.
 In a single release-mode run without ETW, reading cmd.exe, notepad.exe and
 explorer.exe took 0.2 to 0.5 ms each on the first lookup, and 18.8 ms for a
 SysWOW64 file that was likely not in the file cache. This was an informal
-measurement and not an end-to-end listener benchmark.
+measurement and not an end-to-end listener benchmark. It predates reading
+the version resource directly and has not been repeated since.
