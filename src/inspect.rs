@@ -195,7 +195,7 @@ impl Reason {
 }
 
 /// A required file operation whose error decides the reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 enum Op {
     /// Opening the file for its attributes.
     AttributeOpen,

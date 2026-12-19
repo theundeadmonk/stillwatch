@@ -73,15 +73,8 @@ fn quoted(name: &str) -> String {
     let mut fits = out.len();
     for c in name.chars() {
         match c {
-            '\'' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            ' '..='~' => out.push(c),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            '"' => out.push(c),
+            _ => out.extend(c.escape_default()),
         }
         // The closing quote is counted in the limit too.
         if out.len() + TRUNCATED.len() < MAX_NAME {
