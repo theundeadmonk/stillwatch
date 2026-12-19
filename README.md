@@ -549,10 +549,11 @@ with care.
   Stillwatch cannot vouch for what Windows does internally.
 
 The header is always printed, even when Windows cannot be asked at all. A
-pass has a gap when a package is skipped, a value is left blank, a limit is
-reached, or setup, activation, the query or reading the list fails. A
-failure stops the pass at once without retry, and the rows already printed
-are kept. A pass with gaps gets one stderr line with fixed labels, counts,
+pass has a gap when a package or value is omitted because it could not be
+read or was invalid, when a package or row beyond a limit stops the pass,
+or when setup, activation, the query or reading the list fails. Only these
+last failures stop the pass at once, without retry, and the rows already
+printed are kept. A pass with gaps gets one stderr line with fixed labels, counts,
 where it stopped and Windows error codes in hexadecimal, never package text
 or Windows error messages. Access denied is named. Here is an example.
 
