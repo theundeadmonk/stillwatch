@@ -2,26 +2,34 @@
 //!
 //! Files are only opened for reading. The PE header and embedded version
 //! resource are parsed as bytes through one handle. Nothing is executed.
+//!
+//! A file is reached from its disk volume's root one checked name at a time,
+//! and the walk stops at a linked folder or a folder marked as cloud or
+//! offline content before looking inside it.
 
-use crate::pe;
+use crate::{
+    native::{self, Exposure, Open},
+    pe,
+};
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read, Seek, Write},
     os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
+        fs::MetadataExt,
+        io::{AsHandle, AsRawHandle, OwnedHandle},
     },
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{
+            HANDLE, NTSTATUS, RtlNtStatusToDosError, STATUS_FILE_IS_A_DIRECTORY,
+            STATUS_REPARSE_POINT_ENCOUNTERED,
+        },
         Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
             GetLogicalDrives, QueryDosDeviceW,
         },
         System::{
@@ -30,6 +38,7 @@ use windows::{
                 FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_FILE_USN_DATA, READ_FILE_USN_DATA,
                 USN_JOURNAL_DATA_V0, USN_RECORD_V2, USN_RECORD_V3,
             },
+            SystemInformation::GetSystemWindowsDirectoryW,
         },
     },
     core::HSTRING,
@@ -38,32 +47,20 @@ use windows::{
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// Most distinct paths remembered in one session, bounding inventory memory.
 const MAX_INVENTORY: usize = 10_000;
-/// Opens a final reparse point itself and asks not to recall remote content.
-/// Neither flag proves that opening a file stays offline.
-const NO_FOLLOW: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0;
-/// Attributes of files whose content is never read: directories, final
-/// reparse points such as symbolic links, and files marked offline or
-/// recalled on access.
-const SKIPPED: u32 = FILE_ATTRIBUTE_DIRECTORY.0
-    | FILE_ATTRIBUTE_REPARSE_POINT.0
+/// Longest image name, and longest drive path it expands to, in UTF-16 units.
+const MAX_PATH_UNITS: usize = 1024;
+/// Most names below the volume root, the file's own included.
+const MAX_NAMES: usize = 64;
+/// Longest single name, in UTF-16 units.
+const MAX_NAME_UNITS: usize = 255;
+/// Attributes of a linked or mounted folder or file, or one whose content is
+/// marked offline or recalled on access. A walk never looks inside such a
+/// folder, and such a file is never read.
+const MARKERS: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0
     | FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
-
-/// Where an ETW image name points and whether it may be inspected.
-#[derive(Debug, PartialEq, Eq)]
-struct Location {
-    path: String,
-    /// Set only for drive-letter paths on local (non-network) volumes.
-    local: bool,
-}
-
-/// Maps NT device names such as `\Device\HarddiskVolume3` to local drive letters.
-#[derive(Debug)]
-struct Devices {
-    /// `(device, drive)` pairs, e.g. `("\Device\HarddiskVolume3", 'C')`.
-    map: Vec<(String, char)>,
-    system_root: String,
-}
+/// Attributes of files whose content is never read: directories and marked files.
+const SKIPPED: u32 = FILE_ATTRIBUTE_DIRECTORY.0 | MARKERS;
 
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let head = text.get(..prefix.len())?;
@@ -71,77 +68,319 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &text[prefix.len()..])
 }
 
-/// Returns the NT device name a drive letter currently maps to.
+/// Returns what follows `prefix` in `name`, if `name` is `prefix` itself or
+/// continues it with a backslash. Compared ignoring ASCII case.
+fn under<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    strip_prefix_ci(name, prefix).filter(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
+/// Returns the first NT device name a drive letter currently maps to.
 fn dos_device(letter: char) -> Option<String> {
-    let mut target = [0u16; 512];
+    let mut target = [0u16; MAX_PATH_UNITS];
     let len = unsafe { QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut target)) };
-    let first = target[..len as usize].split(|&c| c == 0).next()?;
+    let first = target
+        .get(..len as usize)?
+        .split(|&c| c == 0)
+        .next()
+        .filter(|first| !first.is_empty())?;
     String::from_utf16(first).ok()
 }
 
+/// Returns the Windows folder, such as `C:\Windows`, without consulting the
+/// environment.
+fn windows_folder() -> Option<String> {
+    let mut buffer = [0u16; MAX_PATH_UNITS];
+    // The length without the terminator, the size needed if the buffer is
+    // too small, or zero on failure.
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) } as usize;
+    let folder = buffer
+        .get(..len)
+        .filter(|_| len > 0 && len < buffer.len())?;
+    String::from_utf16(folder).ok()
+}
+
+/// True for a disk volume device name: `\Device\HarddiskVolume` and decimal digits.
+fn is_disk_volume(device: &str) -> bool {
+    strip_prefix_ci(device, "\\Device\\HarddiskVolume")
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// True for a name on, or mapping to, a network redirector.
+fn is_network(name: &str) -> bool {
+    under(name, "\\Device\\Mup").is_some() || under(name, "\\Device\\LanmanRedirector").is_some()
+}
+
+/// What a present drive letter maps to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Drive {
+    /// A disk volume, such as `\Device\HarddiskVolume3`.
+    Volume(String),
+    /// A network redirector. Never opened or reported.
+    Network,
+    /// Any other mapping, such as a CD-ROM, RAM disk or substituted folder,
+    /// or one that could not be read. Never opened, but reported.
+    Unsupported,
+}
+
+impl Drive {
+    fn of(device: Option<&str>) -> Self {
+        match device {
+            Some(device) if is_disk_volume(device) => Self::Volume(device.into()),
+            Some(device) if is_network(device) => Self::Network,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+/// A local file to check, named by validated names below a disk volume.
+#[derive(Debug, PartialEq, Eq)]
+struct Target {
+    /// The drive path shown and inventoried, such as `C:\dir\a.exe`.
+    path: String,
+    letter: char,
+    /// The volume `letter` mapped to when the path was resolved.
+    device: String,
+    /// The names below the volume root; the last one is the file's.
+    names: Vec<String>,
+}
+
+/// How an image name is handled.
+#[derive(Debug, PartialEq, Eq)]
+enum Resolved {
+    /// Not a path on a local disk volume: never opened and not reported.
+    Skip,
+    /// A disk volume missing from the drive map, which may be out of date.
+    Unmapped(String),
+    /// A local or unsupported path that cannot be checked safely. Holds the
+    /// path whose file name a warning may show.
+    Refuse(String),
+    Local(Target),
+}
+
+/// True for a name that is opened only as itself in one folder: no
+/// separators, stream or device syntax, wildcards, quotes, controls, or
+/// trailing space or dot (which also rules out `.` and `..`).
+fn valid_name(name: &str) -> bool {
+    (1..=MAX_NAME_UNITS).contains(&name.encode_utf16().count())
+        && !name.ends_with([' ', '.'])
+        && !name.contains(|c: char| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+}
+
+impl Target {
+    /// Checks `rest`, the part of `path` after the drive's root backslash.
+    fn resolve(letter: char, device: &str, path: String, rest: &str) -> Resolved {
+        let names: Vec<&str> = rest.split('\\').collect();
+        if path.encode_utf16().count() > MAX_PATH_UNITS
+            || names.len() > MAX_NAMES
+            || !names.iter().all(|name| valid_name(name))
+        {
+            return Resolved::Refuse(path);
+        }
+        Resolved::Local(Self {
+            letter,
+            device: device.into(),
+            names: names.into_iter().map(Into::into).collect(),
+            path,
+        })
+    }
+
+    fn file_name(&self) -> &str {
+        // Splitting always yields at least one name.
+        self.names.last().map_or("", String::as_str)
+    }
+
+    /// True if the letter still maps to the volume it mapped to when the
+    /// path was resolved. It may have moved since the map was read.
+    fn is_current(&self) -> bool {
+        dos_device(self.letter).as_deref() == Some(self.device.as_str())
+    }
+
+    /// Opens the folder holding the file, from the volume root down, one
+    /// checked name at a time. Each folder's handle is closed as soon as the
+    /// next one is open. Callers first confirm the target `is_current`.
+    fn parent(&self) -> Result<Folder, Reason> {
+        let mut folder = Folder::open(None, &format!("{}\\", self.device))?;
+        for name in &self.names[..self.names.len() - 1] {
+            folder = Folder::open(Some(&folder), name)?;
+        }
+        Ok(folder)
+    }
+}
+
+/// Maps NT device names such as `\Device\HarddiskVolume3` to drive letters.
+#[derive(Debug)]
+struct Devices {
+    /// The first mapping of each present drive letter, A to Z.
+    drives: [Option<Drive>; 26],
+    /// The Windows folder as a drive path, if it could be read.
+    system_root: Option<String>,
+}
+
 impl Devices {
-    /// Reads the current drive letters of local volumes. Network, unknown and
-    /// unmounted drive types are left out so their files are never opened.
+    /// Reads the current mappings of the present drive letters. Nothing is
+    /// opened, and no drive is queried beyond its letter's mapping.
     fn query() -> Self {
-        let mut map = Vec::new();
-        let drives = unsafe { GetLogicalDrives() };
-        for (bit, letter) in ('A'..='Z').enumerate() {
-            if drives & (1 << bit) == 0 {
-                continue;
-            }
-            let root = HSTRING::from(format!("{letter}:\\"));
-            // Removable, fixed, CD-ROM and RAM disk.
-            if !matches!(unsafe { GetDriveTypeW(&root) }, 2 | 3 | 5 | 6) {
-                continue;
-            }
-            if let Some(device) = dos_device(letter)
-                && strip_prefix_ci(&device, "\\Device\\").is_some()
-            {
-                map.push((device, letter));
-            }
+        let present = unsafe { GetLogicalDrives() };
+        Self {
+            drives: std::array::from_fn(|at| {
+                (present & (1 << at) != 0).then(|| Drive::of(dos_device(letter(at)).as_deref()))
+            }),
+            system_root: windows_folder(),
         }
-        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        Self { map, system_root }
     }
 
-    fn is_local_drive(&self, path: &str) -> bool {
+    /// Resolves an ETW image name. Only paths on mapped disk volumes whose
+    /// names all pass the checks may be opened.
+    fn resolve(&self, native: &str) -> Resolved {
+        match self.classify(native) {
+            Resolved::Local(target) if native.encode_utf16().count() > MAX_PATH_UNITS => {
+                Resolved::Refuse(target.path)
+            }
+            resolved => resolved,
+        }
+    }
+
+    fn classify(&self, native: &str) -> Resolved {
+        if is_network(native) {
+            return Resolved::Skip;
+        }
+        if let Some(path) =
+            strip_prefix_ci(native, "\\??\\").or_else(|| strip_prefix_ci(native, "\\\\?\\"))
+        {
+            return self.drive_path(path);
+        }
+        // UNC, `\\.\` and other non-disk names.
+        if native.starts_with("\\\\") {
+            return Resolved::Skip;
+        }
+        if let Some(rest) = strip_prefix_ci(native, "\\SystemRoot\\") {
+            return match &self.system_root {
+                Some(root) => self.drive_path(&format!("{root}\\{rest}")),
+                None => Resolved::Refuse(native.into()),
+            };
+        }
+        if strip_prefix_ci(native, "\\Device\\").is_some() {
+            return self.device_path(native);
+        }
+        self.drive_path(native)
+    }
+
+    /// Resolves a drive path such as `C:\dir\a.exe`. Other names, such as UNC
+    /// or volume GUID names, are skipped.
+    fn drive_path(&self, path: &str) -> Resolved {
         let bytes = path.as_bytes();
-        bytes.len() >= 3
-            && bytes[1] == b':'
-            && bytes[2] == b'\\'
-            && self
-                .map
-                .iter()
-                .any(|&(_, d)| d.eq_ignore_ascii_case(&char::from(bytes[0])))
+        let Some(drive) = bytes
+            .first()
+            .filter(|b| b.is_ascii_alphabetic() && bytes.get(1) == Some(&b':'))
+            .and_then(|b| self.drives[usize::from(b.to_ascii_uppercase() - b'A')].as_ref())
+        else {
+            return Resolved::Skip;
+        };
+        match drive {
+            Drive::Network => Resolved::Skip,
+            Drive::Unsupported => Resolved::Refuse(path.into()),
+            Drive::Volume(device) => match path[2..].strip_prefix('\\') {
+                Some(rest) => Target::resolve(char::from(bytes[0]), device, path.into(), rest),
+                None => Resolved::Refuse(path.into()),
+            },
+        }
     }
 
-    /// Converts an NT namespace image name into a Win32 path, if it has one.
-    fn win32_path(&self, native: &str) -> Option<String> {
-        let path = strip_prefix_ci(native, "\\??\\")
-            .or_else(|| strip_prefix_ci(native, "\\\\?\\"))
-            .unwrap_or(native);
-        if let Some(rest) = strip_prefix_ci(path, "UNC\\") {
-            return Some(format!("\\\\{rest}"));
-        }
-        if let Some(rest) = strip_prefix_ci(path, "\\SystemRoot\\") {
-            return Some(format!("{}\\{rest}", self.system_root));
-        }
-        for (device, letter) in &self.map {
-            if let Some(rest) = strip_prefix_ci(path, device)
-                && rest.starts_with('\\')
+    /// Resolves an NT device path to a drive path on the mapped volume.
+    fn device_path(&self, native: &str) -> Resolved {
+        for (at, drive) in self.drives.iter().enumerate() {
+            if let Some(Drive::Volume(device)) = drive
+                && let Some(rest) = under(native, device)
             {
-                return Some(format!("{letter}:{rest}"));
+                let letter = letter(at);
+                return match rest.strip_prefix('\\') {
+                    Some(rest) => {
+                        Target::resolve(letter, device, format!("{letter}:\\{rest}"), rest)
+                    }
+                    None => Resolved::Refuse(native.into()),
+                };
             }
         }
-        let drive = path.len() >= 3 && path.as_bytes()[1] == b':';
-        (drive || path.starts_with("\\\\")).then(|| path.into())
+        let device_end = native
+            .match_indices('\\')
+            .nth(2)
+            .map_or(native.len(), |(at, _)| at);
+        if is_disk_volume(&native[..device_end]) {
+            Resolved::Unmapped(native.into())
+        } else {
+            Resolved::Refuse(native.into())
+        }
+    }
+}
+
+fn letter(at: usize) -> char {
+    char::from(b'A' + at as u8)
+}
+
+/// An open folder on the walk to a file, checked to be a plain directory.
+/// Only its attributes can be read through it.
+struct Folder(OwnedHandle);
+
+impl Folder {
+    /// Opens `name` in `parent`, or a volume root by its absolute name.
+    fn open(parent: Option<&Self>, name: &str) -> Result<Self, Reason> {
+        let handle = native::open(parent.map(|p| p.0.as_handle()), name, Open::Folder)
+            .map_err(|status| status_reason(status, Op::AttributeOpen))?;
+        let attributes =
+            native::attributes(handle.as_handle()).map_err(|e| classify(Op::Metadata, &e))?;
+        Self::adopt(handle, attributes)
     }
 
-    /// Resolves an ETW image name; only local drive paths may be inspected.
-    fn resolve(&self, native: &str) -> Location {
-        let path = self.win32_path(native).unwrap_or_else(|| native.into());
-        let local = self.is_local_drive(&path);
-        Location { path, local }
+    /// Accepts an open handle with `attributes` as a folder to look inside,
+    /// or closes it. A linked or marked folder, or a file, is refused.
+    fn adopt(handle: OwnedHandle, attributes: u32) -> Result<Self, Reason> {
+        if attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 || attributes & MARKERS != 0 {
+            return Err(Reason::UnsafePath);
+        }
+        Ok(Self(handle))
+    }
+
+    /// Opens the file `name` in this folder.
+    fn file(&self, name: &str, kind: Open) -> Result<File, Reason> {
+        let op = match kind {
+            Open::Data => Op::DataOpen,
+            Open::Probe | Open::Folder => Op::AttributeOpen,
+        };
+        native::open(Some(self.0.as_handle()), name, kind)
+            .map(File::from)
+            .map_err(|status| status_reason(status, op))
+    }
+
+    /// Reads the stamp of the file `name` through a handle without read
+    /// access to its data, closed at once. Only decides whether the file
+    /// needs a check.
+    fn probe(&self, name: &str) -> Result<Stamp, Reason> {
+        Stamp::read(&self.file(name, Open::Probe)?)
+    }
+
+    /// Checks the file `name` through one data handle, so the stamp,
+    /// architecture and version details all come from the same file. The
+    /// folder is closed once the file is open.
+    fn inspect(self, name: &str) -> Result<Observation, Reason> {
+        let file = self.file(name, Open::Data)?;
+        drop(self);
+        observe(&file, |file| Stamp::read(file))
+    }
+}
+
+/// Classifies a failed native open.
+fn status_reason(status: NTSTATUS, op: Op) -> Reason {
+    match status {
+        STATUS_REPARSE_POINT_ENCOUNTERED => Reason::UnsafePath,
+        // Only file opens refuse directories.
+        STATUS_FILE_IS_A_DIRECTORY => Reason::Unsupported,
+        status => {
+            // Only translates a status code.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            classify(op, &io::Error::from_raw_os_error(code as i32))
+        }
     }
 }
 
@@ -179,13 +418,16 @@ pub enum Reason {
     /// The file ended early or its stamp changed while it was read.
     Changed,
     Unknown,
+    /// The image name or a folder on its path could not be checked safely,
+    /// such as a linked or cloud folder, or an unusual or unsupported name.
+    UnsafePath,
     /// Not a failure: the launch was reported, but its version details could
     /// not be read completely.
     Incomplete,
 }
 
 impl Reason {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::NotFound,
         Self::AccessDenied,
         Self::InUse,
@@ -194,6 +436,7 @@ impl Reason {
         Self::Unsupported,
         Self::Changed,
         Self::Unknown,
+        Self::UnsafePath,
         Self::Incomplete,
     ];
 
@@ -208,6 +451,7 @@ impl Reason {
             Self::Unsupported => "Unsupported file type",
             Self::Changed => "File changed during check",
             Self::Unknown => "Unknown reason",
+            Self::UnsafePath => "Path could not be checked safely",
             Self::Incomplete => "Version check incomplete (inventory row emitted)",
         }
     }
@@ -216,9 +460,9 @@ impl Reason {
 /// A required file operation whose error decides the reason.
 #[derive(Clone, Copy, Debug)]
 enum Op {
-    /// Opening the file for its attributes.
+    /// Opening the file, or a folder on its path, for its attributes.
     AttributeOpen,
-    /// Reading the file's required metadata through that handle.
+    /// Reading the required metadata of the file or folder through that handle.
     Metadata,
     /// Opening the file to read its image.
     DataOpen,
@@ -262,23 +506,6 @@ struct Observation {
     /// Set when the version details could not be read completely; they are
     /// then all `None`.
     incomplete: bool,
-}
-
-/// Opens a file for reading its data. Others may read, rename and delete it
-/// meanwhile, but not write to it.
-fn open_data(path: &str) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
-        .custom_flags(NO_FOLLOW)
-        .open(path)
-}
-
-/// Checks a local file through one data handle, so the stamp, architecture
-/// and version details all come from the same file.
-fn inspect(path: &str) -> Result<Observation, Reason> {
-    let file = open_data(path).map_err(|e| classify(Op::DataOpen, &e))?;
-    observe(&file, |file| Stamp::read(file))
 }
 
 /// Reads the stamp of `file`, its image, then its stamp again, failing if
@@ -358,24 +585,11 @@ struct Stamp {
 }
 
 impl Stamp {
-    /// Probes a path through a handle opened without following a final
-    /// reparse point and without read access to its data, and closed at once.
-    /// The probe only decides whether the file needs a check; a directory is
-    /// refused by this open.
-    fn of(path: &str) -> Result<Self, Reason> {
-        let file = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES.0)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-            .custom_flags(NO_FOLLOW)
-            .open(path)
-            .map_err(|e| classify(Op::AttributeOpen, &e))?;
-        Self::read(&file)
-    }
-
     /// Reads the attributes, ID and USN of an open file. Nothing is written
     /// and the change journal is only queried. Fails for anything other than
     /// a regular file whose content may be read, including a symbolic link,
-    /// which this module's opens do not follow.
+    /// which this module's opens do not follow, and a file marked offline or
+    /// recalled on access.
     fn read(file: &File) -> Result<Self, Reason> {
         let info = file.metadata().map_err(|e| classify(Op::Metadata, &e))?;
         if !info.is_file() || info.file_attributes() & SKIPPED != 0 {
@@ -559,7 +773,8 @@ impl Inventory {
     }
 }
 
-/// A local file that could not be checked, with its resolved path.
+/// A local file that could not be checked, with its resolved path, or the
+/// image name if it has none.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Failure {
     pub path: String,
@@ -570,6 +785,8 @@ pub struct Failure {
 pub struct Inspector {
     devices: Devices,
     refreshed: Instant,
+    /// A drive letter was found mapped to another volume since the refresh.
+    stale: bool,
     inventory: Inventory,
 }
 
@@ -578,6 +795,7 @@ impl Default for Inspector {
         Self {
             devices: Devices::query(),
             refreshed: Instant::now(),
+            stale: false,
             inventory: Inventory::default(),
         }
     }
@@ -585,24 +803,41 @@ impl Default for Inspector {
 
 impl Inspector {
     /// Returns a launch to report, `Ok(None)` for unchanged repeats and for
-    /// images that are not local, or why a local image could not be checked.
+    /// images that are not on a local disk, or why a local image could not
+    /// be checked.
     pub fn lookup(&mut self, native: &str) -> Result<Option<Launch>, Failure> {
-        let mut location = self.devices.resolve(native);
-        // A newly mounted volume is picked up on a miss, at most every few seconds.
-        if !location.local
+        let mut resolved = self.devices.resolve(native);
+        // A newly mounted volume is picked up on a miss, and a moved one on a
+        // lookup after its letter was found remapped, at most every few seconds.
+        if (self.stale || matches!(resolved, Resolved::Unmapped(_)))
             && self.refreshed.elapsed() >= REFRESH_INTERVAL
-            && strip_prefix_ci(native, "\\Device\\").is_some()
         {
             self.devices = Devices::query();
             self.refreshed = Instant::now();
-            location = self.devices.resolve(native);
+            self.stale = false;
+            resolved = self.devices.resolve(native);
         }
-        let Location { path, local } = location;
-        if !local {
-            return Ok(None);
+        let target = match resolved {
+            Resolved::Skip => return Ok(None),
+            Resolved::Unmapped(path) | Resolved::Refuse(path) => {
+                return Err(Failure {
+                    path,
+                    reason: Reason::UnsafePath,
+                });
+            }
+            Resolved::Local(target) => target,
+        };
+        // Nothing is opened on a letter that has moved to another volume.
+        // This lookup is refused; a later one refreshes the map when due.
+        if !target.is_current() {
+            self.stale = true;
+            return Err(Failure {
+                path: target.path,
+                reason: Reason::UnsafePath,
+            });
         }
-        let checked = Stamp::of(&path)
-            .and_then(|probe| self.inventory.record(&path, probe, || inspect(&path)));
+        let checked = check(&target, &mut self.inventory);
+        let path = target.path;
         let (
             Observation {
                 metadata,
@@ -631,37 +866,103 @@ impl Inspector {
     }
 }
 
+/// Probes a local file and, if it is new or changed, inspects and records
+/// it. Every open, from the volume root to the last stamp, happens with
+/// cloud placeholders exposed, and the thread's mode is restored before
+/// returning.
+fn check(
+    target: &Target,
+    inventory: &mut Inventory,
+) -> Result<Option<(Observation, Change)>, Reason> {
+    let _exposed = Exposure::new().ok_or(Reason::UnsafePath)?;
+    let parent = target.parent()?;
+    let name = target.file_name();
+    let probe = parent.probe(name)?;
+    inventory.record(&target.path, probe, || parent.inspect(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{
+        fs::OpenOptions,
         io::{Cursor, SeekFrom},
         path::PathBuf,
+        sync::OnceLock,
     };
-    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, SetFileAttributesW};
+    use windows::{
+        Wdk::Storage::FileSystem::RtlQueryThreadPlaceholderCompatibilityMode,
+        Win32::{
+            Foundation::{
+                STATUS_ACCESS_DENIED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+                STATUS_SHARING_VIOLATION,
+            },
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL, SetFileAttributesW,
+            },
+        },
+    };
 
+    /// C: and D: are disk volumes, E: a CD-ROM and Z: a network drive.
     fn devices() -> Devices {
+        let mut drives: [Option<Drive>; 26] = Default::default();
+        drives[2] = Some(Drive::Volume("\\Device\\HarddiskVolume10".into()));
+        drives[3] = Some(Drive::Volume("\\Device\\HarddiskVolume1".into()));
+        drives[4] = Some(Drive::Unsupported);
+        drives[25] = Some(Drive::Network);
         Devices {
-            map: vec![
-                ("\\Device\\HarddiskVolume1".into(), 'D'),
-                ("\\Device\\HarddiskVolume10".into(), 'C'),
-            ],
-            system_root: "C:\\Windows".into(),
+            drives,
+            system_root: Some("C:\\Windows".into()),
         }
     }
 
-    fn local(path: &str) -> Location {
-        Location {
+    fn local(path: &str) -> Resolved {
+        let letter = char::from(path.as_bytes()[0]);
+        let device = match letter.to_ascii_uppercase() {
+            'C' => "\\Device\\HarddiskVolume10",
+            'D' => "\\Device\\HarddiskVolume1",
+            _ => unreachable!(),
+        };
+        Resolved::Local(Target {
             path: path.into(),
-            local: true,
-        }
+            letter,
+            device: device.into(),
+            names: path[3..].split('\\').map(Into::into).collect(),
+        })
     }
 
-    fn remote(path: &str) -> Location {
-        Location {
-            path: path.into(),
-            local: false,
+    fn refused(path: &str) -> Resolved {
+        Resolved::Refuse(path.into())
+    }
+
+    #[test]
+    fn classifies_drive_mappings() {
+        for device in ["\\Device\\HarddiskVolume3", "\\device\\HARDDISKVOLUME42"] {
+            assert_eq!(Drive::of(Some(device)), Drive::Volume(device.into()));
         }
+        for device in [
+            "\\Device\\LanmanRedirector\\;Z:0000000000012345\\server\\share",
+            "\\Device\\Mup\\;LanmanRedirector\\;Z:0000000000012345\\server\\share",
+            "\\device\\mup",
+        ] {
+            assert_eq!(Drive::of(Some(device)), Drive::Network);
+        }
+        for device in [
+            "\\Device\\HarddiskVolume",
+            "\\Device\\HarddiskVolume3a",
+            "\\Device\\HarddiskVolume3\\",
+            "\\Device\\HarddiskVolume\u{0663}",
+            "\\Device\\HarddiskVolumeShadowCopy1",
+            "\\Device\\CdRom0",
+            "\\Device\\Ramdisk0",
+            "\\Device\\WebDavRedirector\\;W:0000\\server\\share",
+            "\\Device\\Mupx",
+            "\\??\\C:\\substituted",
+            "",
+        ] {
+            assert_eq!(Drive::of(Some(device)), Drive::Unsupported, "{device}");
+        }
+        assert_eq!(Drive::of(None), Drive::Unsupported);
     }
 
     #[test]
@@ -675,49 +976,455 @@ mod tests {
             d.resolve("\\device\\harddiskvolume1\\Tools\\a.exe"),
             local("D:\\Tools\\a.exe")
         );
-        assert_eq!(
-            d.resolve("\\Device\\HarddiskVolume100\\a.exe"),
-            remote("\\Device\\HarddiskVolume100\\a.exe")
-        );
+        // A volume that is not mapped may be newly mounted.
+        for unmapped in [
+            "\\Device\\HarddiskVolume100\\a.exe",
+            "\\Device\\HarddiskVolume2\\a.exe",
+            "\\Device\\HarddiskVolume01\\a.exe",
+        ] {
+            assert_eq!(d.resolve(unmapped), Resolved::Unmapped(unmapped.into()));
+        }
+        for unsafe_name in [
+            "\\Device\\HarddiskVolume10",
+            "\\Device\\HarddiskVolume10x\\a.exe",
+            "\\Device\\HarddiskVolumeShadowCopy1\\Windows\\cmd.exe",
+            "\\Device\\CdRom0\\setup.exe",
+            "\\Device\\WebDavRedirector\\server\\a.exe",
+        ] {
+            assert_eq!(
+                d.resolve(unsafe_name),
+                refused(unsafe_name),
+                "{unsafe_name}"
+            );
+        }
+        assert_eq!(d.resolve("\\Device\\HarddiskVolume10\\"), refused("C:\\"));
     }
 
     #[test]
     fn resolves_namespace_prefixes_and_system_root() {
-        let d = devices();
+        let mut d = devices();
         assert_eq!(d.resolve("\\??\\C:\\x\\a.exe"), local("C:\\x\\a.exe"));
         assert_eq!(d.resolve("\\\\?\\d:\\a.exe"), local("d:\\a.exe"));
+        assert_eq!(d.resolve("D:\\a.exe"), local("D:\\a.exe"));
         assert_eq!(
             d.resolve("\\SystemRoot\\System32\\smss.exe"),
             local("C:\\Windows\\System32\\smss.exe")
         );
-        // A drive letter that is not a known local volume is never opened.
-        assert_eq!(d.resolve("Z:\\a.exe"), remote("Z:\\a.exe"));
+        // Drives that are not disk volumes, and drive paths without a root.
+        assert_eq!(d.resolve("E:\\setup.exe"), refused("E:\\setup.exe"));
+        assert_eq!(d.resolve("\\??\\e:\\a.exe"), refused("e:\\a.exe"));
+        assert_eq!(d.resolve("C:a.exe"), refused("C:a.exe"));
+        assert_eq!(d.resolve("\\??\\C:"), refused("C:"));
+        // The Windows folder is never taken from the environment.
+        d.system_root = None;
+        let name = "\\SystemRoot\\System32\\smss.exe";
+        assert_eq!(d.resolve(name), refused(name));
+        // An unusual Windows folder gets the same checks as any other path.
+        d.system_root = Some("C:\\Win dows.".into());
+        assert_eq!(
+            d.resolve(name),
+            refused("C:\\Win dows.\\System32\\smss.exe")
+        );
+        d.system_root = Some("\\\\server\\share".into());
+        assert_eq!(d.resolve(name), Resolved::Skip);
     }
 
     #[test]
-    fn never_inspects_network_or_unknown_paths() {
+    fn never_inspects_network_or_unrelated_names() {
         let d = devices();
-        assert_eq!(
-            d.resolve("\\??\\UNC\\server\\share\\a.exe"),
-            remote("\\\\server\\share\\a.exe")
-        );
-        assert_eq!(
-            d.resolve("\\\\server\\share\\a.exe"),
-            remote("\\\\server\\share\\a.exe")
-        );
-        for path in ["\\Device\\Mup\\server\\share\\a.exe", "", "a.exe", "\\"] {
-            assert_eq!(d.resolve(path), remote(path));
+        for name in [
+            "\\??\\UNC\\server\\share\\a.exe",
+            "\\\\?\\unc\\server\\share\\a.exe",
+            "\\\\server\\share\\a.exe",
+            "\\Device\\Mup\\server\\share\\a.exe",
+            "\\Device\\LanmanRedirector\\server\\share\\a.exe",
+            "Z:\\a.exe",
+            "\\??\\Z:\\a.exe",
+            // A drive letter that is not present.
+            "Y:\\a.exe",
+            "\\\\.\\C:\\a.exe",
+            "\\??\\GLOBALROOT\\Device\\HarddiskVolume10\\a.exe",
+            "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\a.exe",
+            "\\??\\",
+            "",
+            "a.exe",
+            "\\",
+            "\\Windows\\a.exe",
+            "1:\\a.exe",
+        ] {
+            assert_eq!(d.resolve(name), Resolved::Skip, "{name}");
         }
     }
 
     #[test]
+    fn refuses_unusual_names_before_opening_anything() {
+        let d = devices();
+        for name in [
+            "C:\\",
+            "C:\\dir\\",
+            "C:\\dir\\\\a.exe",
+            "C:\\.\\a.exe",
+            "C:\\dir\\..\\a.exe",
+            "C:\\..",
+            "C:\\dir/a.exe",
+            "C:\\a.exe:stream",
+            "C:\\a.exe::$DATA",
+            "C:\\a*.exe",
+            "C:\\a?.exe",
+            "C:\\\"a\".exe",
+            "C:\\a|b.exe",
+            "C:\\a<b.exe",
+            "C:\\a>b.exe",
+            "C:\\a\u{1}.exe",
+            "C:\\a\u{7f}.exe",
+            "C:\\dir \\a.exe",
+            "C:\\a.exe ",
+            "C:\\a.exe.",
+            "C:\\a.\\b.exe",
+        ] {
+            assert_eq!(d.resolve(name), refused(name), "{name:?}");
+        }
+        // Device and short names are only names in their folder.
+        for name in [
+            "C:\\CON",
+            "C:\\dir\\nul.exe",
+            "C:\\PROGRA~1\\a.exe",
+            "C:\\a b\\.hidden\\x.y.exe",
+            "C:\\caf\u{e9}\\\u{1f600}.exe",
+        ] {
+            assert_eq!(d.resolve(name), local(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn limits_name_lengths_and_depth() {
+        let d = devices();
+        // 255 units, counting a character outside the BMP as two.
+        let longest = format!("{}\u{1f600}", "n".repeat(253));
+        let path = format!("C:\\{longest}");
+        assert_eq!(d.resolve(&path), local(&path));
+        let path = format!("C:\\{longest}x");
+        assert_eq!(d.resolve(&path), refused(&path));
+        let path = format!("C:{}", "\\n".repeat(MAX_NAMES));
+        assert_eq!(d.resolve(&path), local(&path));
+        let path = format!("C:{}", "\\n".repeat(MAX_NAMES + 1));
+        assert_eq!(d.resolve(&path), refused(&path));
+        // 1,024 units in all, as given or once expanded.
+        let long = "n".repeat(MAX_NAME_UNITS - 1);
+        let path = format!("C:\\{long}\\{long}\\{long}\\{long}\\x");
+        assert_eq!(path.len(), MAX_PATH_UNITS);
+        assert_eq!(d.resolve(&path), local(&path));
+        let path = format!("{path}x");
+        assert_eq!(d.resolve(&path), refused(&path));
+        let rest = format!("{long}\\{long}\\{long}\\{}", "x".repeat(241));
+        let native = format!("\\Device\\HarddiskVolume1\\{rest}");
+        assert!(native.len() > MAX_PATH_UNITS);
+        let expected = format!("D:\\{rest}");
+        assert!(expected.len() <= MAX_PATH_UNITS);
+        assert_eq!(d.resolve(&native), refused(&expected));
+        let mut d = d;
+        let root = format!("C:\\{}", "w".repeat(200));
+        d.system_root = Some(root.clone());
+        let rest = format!("{long}\\{long}\\{long}\\{}", "x".repeat(200));
+        let name = format!("\\SystemRoot\\{rest}");
+        assert!(name.len() <= MAX_PATH_UNITS);
+        assert_eq!(d.resolve(&name), refused(&format!("{root}\\{rest}")));
+    }
+
+    #[test]
     fn resolves_live_system_volume() {
-        let root = std::env::var("SystemRoot").unwrap();
+        let root = windows_folder().unwrap();
         let d = Devices::query();
-        let device = dos_device(root.chars().next().unwrap()).unwrap();
+        assert_eq!(d.system_root.as_deref(), Some(root.as_str()));
+        let letter = root.chars().next().unwrap();
+        let device = dos_device(letter).unwrap();
         let native = format!("{device}{}\\System32\\cmd.exe", &root[2..]);
-        let expected = format!("{root}\\System32\\cmd.exe");
-        assert_eq!(d.resolve(&native), local(&expected));
+        let Resolved::Local(target) = d.resolve(&native) else {
+            panic!("{native}");
+        };
+        assert_eq!(target.path, format!("{root}\\System32\\cmd.exe"));
+        assert_eq!(target.device, device);
+        assert_eq!(target.file_name(), "cmd.exe");
+    }
+
+    /// The checked local target of a drive path, as the inspector resolves it.
+    fn target(path: &str) -> Target {
+        match Devices::query().resolve(path) {
+            Resolved::Local(target) => target,
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+
+    /// Probes a local file as the inspector does.
+    fn probe(path: &str) -> Result<Stamp, Reason> {
+        let target = target(path);
+        let _exposed = Exposure::new().unwrap();
+        target.parent()?.probe(target.file_name())
+    }
+
+    /// Inspects a local file as the inspector does.
+    fn inspect(path: &str) -> Result<Observation, Reason> {
+        let target = target(path);
+        let _exposed = Exposure::new().unwrap();
+        target.parent()?.inspect(target.file_name())
+    }
+
+    #[test]
+    fn maps_open_statuses_to_reasons() {
+        use Reason::*;
+        let cases = [
+            (
+                STATUS_REPARSE_POINT_ENCOUNTERED,
+                Op::AttributeOpen,
+                UnsafePath,
+            ),
+            (STATUS_REPARSE_POINT_ENCOUNTERED, Op::DataOpen, UnsafePath),
+            (STATUS_FILE_IS_A_DIRECTORY, Op::AttributeOpen, Unsupported),
+            (STATUS_OBJECT_NAME_NOT_FOUND, Op::AttributeOpen, NotFound),
+            (STATUS_OBJECT_PATH_NOT_FOUND, Op::DataOpen, NotFound),
+            (STATUS_ACCESS_DENIED, Op::AttributeOpen, AccessDenied),
+            (STATUS_SHARING_VIOLATION, Op::DataOpen, InUse),
+            (NTSTATUS(0xC000_0001_u32 as i32), Op::AttributeOpen, Unknown),
+        ];
+        for (status, op, reason) in cases {
+            assert_eq!(status_reason(status, op), reason, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn reparse_ancestor_is_refused_before_descent() {
+        let device = dos_device(windows_folder().unwrap().chars().next().unwrap()).unwrap();
+        let root = || native::open(None, &format!("{device}\\"), Open::Folder).unwrap();
+        let directory = FILE_ATTRIBUTE_DIRECTORY.0;
+        // The refused handle is consumed and closed; no folder is returned
+        // to open anything in.
+        for attributes in [
+            directory | FILE_ATTRIBUTE_REPARSE_POINT.0,
+            directory | FILE_ATTRIBUTE_OFFLINE.0,
+            directory | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0,
+            FILE_ATTRIBUTE_ARCHIVE.0,
+            0,
+        ] {
+            assert!(matches!(
+                Folder::adopt(root(), attributes),
+                Err(Reason::UnsafePath)
+            ));
+        }
+        assert!(Folder::adopt(root(), directory).is_ok());
+        // The root of the system volume is itself a plain folder.
+        assert!(Folder::open(None, &format!("{device}\\")).is_ok());
+    }
+
+    #[test]
+    fn walk_stops_at_marked_folders() {
+        let dir = scratch("offline-dir");
+        let file = dir.join("a.exe");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, pe(0x8664, 0x80)).unwrap();
+        let name = file.to_str().unwrap();
+        let set = |attributes| unsafe {
+            SetFileAttributesW(&HSTRING::from(dir.to_str().unwrap()), attributes)
+        };
+        set(FILE_ATTRIBUTE_OFFLINE).unwrap();
+        let mut inspector = Inspector::default();
+        let refused = Err(Failure {
+            path: name.into(),
+            reason: Reason::UnsafePath,
+        });
+        assert_eq!(inspector.lookup(name), refused);
+        assert_eq!(probe(name), Err(Reason::UnsafePath));
+        assert!(inspector.inventory.seen.is_empty());
+        set(FILE_ATTRIBUTE_NORMAL).unwrap();
+        assert_eq!(inspector.lookup(name).unwrap().unwrap().change, Change::New);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn walk_stops_at_linked_folders() {
+        let real = scratch("link-real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("a.exe"), pe(0x8664, 0x80)).unwrap();
+        let mut inspector = Inspector::default();
+        assert!(
+            inspector
+                .lookup(real.join("a.exe").to_str().unwrap())
+                .is_ok()
+        );
+        // Absolute and relative links to a local folder.
+        for (link, target) in [
+            (scratch("link-absolute"), real.clone()),
+            (scratch("link-relative"), PathBuf::from("link-real")),
+        ] {
+            match std::os::windows::fs::symlink_dir(&target, &link) {
+                Ok(()) => {
+                    let name = link.join("a.exe");
+                    let name = name.to_str().unwrap();
+                    assert_eq!(
+                        inspector.lookup(name),
+                        Err(Failure {
+                            path: name.into(),
+                            reason: Reason::UnsafePath,
+                        })
+                    );
+                    std::fs::remove_dir(&link).unwrap();
+                }
+                // Creating a link needs a privilege or Developer Mode.
+                Err(e) if matches!(e.raw_os_error(), Some(1314 | 1 | 50)) => {
+                    eprintln!("skipped folder link check without the privilege to create one");
+                }
+                Err(e) => panic!("could not create the test link: {e}"),
+            }
+        }
+        assert_eq!(inspector.inventory.seen.len(), 1);
+        std::fs::remove_file(real.join("a.exe")).unwrap();
+        std::fs::remove_dir(&real).unwrap();
+    }
+
+    #[test]
+    fn held_parent_reads_the_file_it_found_after_a_rename() {
+        let dir = scratch("renamed");
+        let moved = scratch("renamed-away");
+        let file = dir.join("a.exe");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, pe(0x8664, 0x80)).unwrap();
+        let name = file.to_str().unwrap();
+        let target = target(name);
+        let _exposed = Exposure::new().unwrap();
+        let parent = target.parent().unwrap();
+        // The checked folder moves and another takes its name.
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, pe(0x14c, 0x80)).unwrap();
+        let found = parent.inspect(target.file_name()).unwrap();
+        assert_eq!(found.metadata.arch.as_deref(), Some("x64"));
+        // A new walk finds the file now at the path.
+        let found = inspect(name).unwrap();
+        assert_eq!(found.metadata.arch.as_deref(), Some("x86"));
+        for dir in [&dir, &moved] {
+            std::fs::remove_file(dir.join("a.exe")).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_drive_mappings_are_refused_until_refreshed() {
+        let root = windows_folder().unwrap();
+        let path = format!("{root}\\System32\\cmd.exe");
+        let live = Devices::query();
+        let letter = root.as_bytes()[0];
+        let at = usize::from(letter.to_ascii_uppercase() - b'A');
+        let Some(Drive::Volume(device)) = live.drives[at].clone() else {
+            panic!("{root}");
+        };
+        let native = format!("{device}{}", &path[2..]);
+        // The letter maps to another volume now.
+        let mut stale = Devices::query();
+        stale.drives[at] = Some(Drive::Volume("\\Device\\HarddiskVolume999999".into()));
+        let mut inspector = Inspector {
+            devices: stale,
+            ..Inspector::default()
+        };
+        let refused = |path: &str| {
+            Err(Failure {
+                path: path.into(),
+                reason: Reason::UnsafePath,
+            })
+        };
+        assert_eq!(inspector.lookup(&path), refused(&path));
+        // The native name is unmapped and refused until a refresh is due.
+        assert_eq!(inspector.lookup(&native), refused(&native));
+        inspector.refreshed -= REFRESH_INTERVAL;
+        assert_eq!(inspector.lookup(&native).unwrap().unwrap().path, path);
+        assert_eq!(inspector.lookup(&path), Ok(None));
+    }
+
+    #[test]
+    fn volumes_moved_to_another_letter_are_found_after_a_refresh() {
+        let root = windows_folder().unwrap();
+        let path = format!("{root}\\System32\\cmd.exe");
+        let live = Devices::query();
+        let at = usize::from(root.as_bytes()[0].to_ascii_uppercase() - b'A');
+        let Some(Drive::Volume(device)) = live.drives[at].clone() else {
+            panic!("{root}");
+        };
+        let native = format!("{device}{}", &path[2..]);
+        // The volume was on another letter when the map was read. That letter
+        // must not map to the volume now; nothing is actually remapped.
+        let Some(old) = (0..26)
+            .filter(|&other| other != at)
+            .find(|&other| dos_device(letter(other)).as_deref() != Some(device.as_str()))
+        else {
+            eprintln!("skipped moved volume check without another letter to simulate");
+            return;
+        };
+        let moved = format!("{}:{}", letter(old), &path[2..]);
+        // The stale map holds the volume only on the old letter.
+        let mut stale = Devices::query();
+        let volume = Some(Drive::Volume(device));
+        for drive in &mut stale.drives {
+            if *drive == volume {
+                *drive = None;
+            }
+        }
+        stale.drives[old] = volume;
+        let mut inspector = Inspector {
+            devices: stale,
+            ..Inspector::default()
+        };
+        // Each lookup is refused, with no refresh until one is due.
+        for _ in 0..3 {
+            assert_eq!(
+                inspector.lookup(&native),
+                Err(Failure {
+                    path: moved.clone(),
+                    reason: Reason::UnsafePath,
+                })
+            );
+            assert!(inspector.stale);
+        }
+        inspector.refreshed -= REFRESH_INTERVAL;
+        assert_eq!(inspector.lookup(&native).unwrap().unwrap().path, path);
+        assert!(!inspector.stale);
+        assert_eq!(inspector.lookup(&native), Ok(None));
+    }
+
+    #[test]
+    fn hard_links_are_inventoried_per_path() {
+        let path = scratch("hard-a.exe");
+        let link = scratch("hard-b.exe");
+        std::fs::write(&path, pe(0x8664, 0x80)).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        let mut inspector = Inspector::default();
+        for name in [&path, &link] {
+            let launch = inspector.lookup(name.to_str().unwrap()).unwrap().unwrap();
+            assert_eq!(launch.change, Change::New);
+        }
+        assert_eq!(inspector.lookup(link.to_str().unwrap()), Ok(None));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    #[test]
+    fn lookups_restore_the_placeholder_mode() {
+        let mode = || unsafe { RtlQueryThreadPlaceholderCompatibilityMode() };
+        let before = mode();
+        let mut inspector = Inspector::default();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        assert!(inspector.lookup(exe).unwrap().is_some());
+        assert_eq!(mode(), before);
+        // An unchanged repeat, and failures at the walk and at the file.
+        assert_eq!(inspector.lookup(exe), Ok(None));
+        assert_eq!(mode(), before);
+        let missing = scratch("missing-dir\\a.exe");
+        assert!(inspector.lookup(missing.to_str().unwrap()).is_err());
+        assert_eq!(mode(), before);
+        let text = scratch("mode.exe");
+        std::fs::write(&text, "not an image").unwrap();
+        assert!(inspector.lookup(text.to_str().unwrap()).is_err());
+        assert_eq!(mode(), before);
+        std::fs::remove_file(&text).unwrap();
     }
 
     fn pe(machine: u16, offset: u32) -> Vec<u8> {
@@ -795,10 +1502,24 @@ mod tests {
         assert_eq!(metadata.product, None);
     }
 
+    /// A path in a temp folder this test process created and alone owns, so
+    /// fixtures never open or remove anything that was already there.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("stillwatch-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(name)
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        ROOT.get_or_init(|| {
+            let temp = std::env::temp_dir();
+            let id = std::process::id();
+            for n in 0..64 {
+                let dir = temp.join(format!("stillwatch-test-{id}-{n}"));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return dir,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => panic!("could not create a scratch folder: {e}"),
+                }
+            }
+            panic!("no free scratch folder name");
+        })
+        .join(name)
     }
 
     #[test]
@@ -888,11 +1609,12 @@ mod tests {
     #[test]
     fn stamps_only_regular_files() {
         let missing = scratch("missing-dir\\a.exe");
-        assert_eq!(Stamp::of(missing.to_str().unwrap()), Err(Reason::NotFound));
-        // This open refuses a directory with code 5.
+        assert_eq!(probe(missing.to_str().unwrap()), Err(Reason::NotFound));
+        // A directory is refused by both file opens.
         let dir = scratch("directory.exe");
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(Stamp::of(dir.to_str().unwrap()), Err(Reason::AccessDenied));
+        assert_eq!(probe(dir.to_str().unwrap()), Err(Reason::Unsupported));
+        assert_eq!(inspect(dir.to_str().unwrap()), Err(Reason::Unsupported));
         std::fs::remove_dir(&dir).unwrap();
         // A file symbolic link is opened itself and is not a regular file.
         // Creating one needs a privilege or Developer Mode.
@@ -902,7 +1624,7 @@ mod tests {
         let _ = std::fs::remove_file(&link);
         match std::os::windows::fs::symlink_file(&target, &link) {
             Ok(()) => {
-                assert_eq!(Stamp::of(link.to_str().unwrap()), Err(Reason::Unsupported));
+                assert_eq!(probe(link.to_str().unwrap()), Err(Reason::Unsupported));
                 assert_eq!(inspect(link.to_str().unwrap()), Err(Reason::Unsupported));
                 std::fs::remove_file(&link).unwrap();
             }
@@ -1018,19 +1740,19 @@ mod tests {
         std::fs::write(&path, "one").unwrap();
         set_mtime(&path);
         let mut inventory = Inventory::default();
-        let stamp = Stamp::of(name).unwrap();
+        let stamp = probe(name).unwrap();
         let (_, change) = inventory
             .record(name, stamp, || checked(stamp, version("1")))
             .unwrap()
             .unwrap();
         assert_eq!(change, Change::New);
         assert_eq!(
-            inventory.record(name, Stamp::of(name).unwrap(), || unreachable!()),
+            inventory.record(name, probe(name).unwrap(), || unreachable!()),
             Ok(None)
         );
         std::fs::write(&path, "two").unwrap();
         set_mtime(&path);
-        let rewritten = Stamp::of(name).unwrap();
+        let rewritten = probe(name).unwrap();
         assert_eq!(
             (
                 rewritten.size,
@@ -1060,7 +1782,7 @@ mod tests {
         std::fs::write(&other, "two").unwrap();
         set_mtime(&other);
         std::fs::rename(&other, &path).unwrap();
-        let replaced = Stamp::of(name).unwrap();
+        let replaced = probe(name).unwrap();
         assert_eq!(
             (replaced.size, replaced.modified),
             (rewritten.size, rewritten.modified)
@@ -1212,7 +1934,7 @@ mod tests {
         let mut inventory = Inventory::default();
         let mut loads = 0;
         let mut record = |inventory: &mut Inventory, key: &str| {
-            let stamp = Stamp::of(key)?;
+            let stamp = probe(key)?;
             let found = inventory.record(key, stamp, || {
                 loads += 1;
                 checked(stamp, version(&format!("{loads}.0")))
@@ -1417,7 +2139,13 @@ mod tests {
         assert!(inspect(name).is_ok());
         // While the data handle is open, writers are refused but the name
         // can move, and the handle still reads the file it opened.
-        let held = open_data(name).unwrap();
+        let target = target(name);
+        let _exposed = Exposure::new().unwrap();
+        let held = target
+            .parent()
+            .unwrap()
+            .file(target.file_name(), Open::Data)
+            .unwrap();
         let before = Stamp::read(&held).unwrap();
         let refused = OpenOptions::new().write(true).open(&path).unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(32));
@@ -1443,7 +2171,7 @@ mod tests {
         let name = path.to_str().unwrap();
         let set = |attributes| unsafe { SetFileAttributesW(&HSTRING::from(name), attributes) };
         set(FILE_ATTRIBUTE_OFFLINE).unwrap();
-        assert_eq!(Stamp::of(name), Err(Reason::Unsupported));
+        assert_eq!(probe(name), Err(Reason::Unsupported));
         assert_eq!(inspect(name), Err(Reason::Unsupported));
         set(FILE_ATTRIBUTE_NORMAL).unwrap();
         assert!(inspect(name).is_ok());
