@@ -437,6 +437,8 @@ struct Node {
     value: Range<usize>,
     /// The value length the node declares, before clamping.
     declared: usize,
+    /// The value is typed binary rather than text.
+    binary: bool,
     /// Ends where the node ends.
     children: Range<usize>,
 }
@@ -492,6 +494,7 @@ impl Tree<'_> {
             key: key..key_end,
             value: value..value_end,
             declared: value_length,
+            binary: kind == 0,
             children: align(value_end).min(stop)..stop,
         }))
     }
@@ -523,6 +526,8 @@ enum Field {
 /// A string table's key and fields.
 struct Table {
     key: Range<usize>,
+    /// The table declares a value of its own, which a table never has.
+    valued: bool,
     fields: [Field; 4],
 }
 
@@ -537,7 +542,11 @@ fn parse(block: &[u8]) -> Step<Version> {
     }
     let fixed = match need(block.get(root.value))? {
         [] => None,
-        fixed if fixed.len() == FIXED_SIZE && le32(fixed, 0) == Some(FIXED_SIGNATURE) => {
+        fixed
+            if root.binary
+                && fixed.len() == FIXED_SIZE
+                && le32(fixed, 0) == Some(FIXED_SIGNATURE) =>
+        {
             Some(fixed)
         }
         _ => return incomplete(),
@@ -547,7 +556,12 @@ fn parse(block: &[u8]) -> Step<Version> {
     let mut translations: Option<&[u8]> = None;
     let mut at = root.children.start;
     while let Some(group) = tree.next(&mut at, root.children.end)? {
-        if tree.key_is(&group.key, "StringFileInfo") {
+        let string_info = tree.key_is(&group.key, "StringFileInfo");
+        // A group's value would hide its children, so groups have none.
+        if group.declared != 0 && (string_info || tree.key_is(&group.key, "VarFileInfo")) {
+            return incomplete();
+        }
+        if string_info {
             if tables.is_some() {
                 return incomplete();
             }
@@ -566,6 +580,7 @@ fn parse(block: &[u8]) -> Step<Version> {
                 }
                 found.push(Table {
                     key: table.key,
+                    valued: table.declared != 0,
                     fields,
                 });
             }
@@ -579,7 +594,10 @@ fn parse(block: &[u8]) -> Step<Version> {
             while let Some(variable) = tree.next(&mut at, group.children.end)? {
                 if tree.key_is(&variable.key, "Translation") {
                     let value = need(block.get(variable.value))?;
-                    if translations.is_some() || !value.len().is_multiple_of(4) {
+                    if translations.is_some()
+                        || !value.len().is_multiple_of(4)
+                        || !(value.is_empty() || variable.binary)
+                    {
                         return incomplete();
                     }
                     translations = Some(value);
@@ -604,13 +622,13 @@ fn parse(block: &[u8]) -> Step<Version> {
             keys.push(fallback.into());
         }
     }
-    // Each selected table must be unique.
+    // Each selected table must be unique and hold no value of its own.
     let tables = tables.unwrap_or_default();
     let mut chosen = Vec::new();
     for key in &keys {
         let mut matching = tables.iter().filter(|table| tree.key_is(&table.key, key));
         if let Some(table) = matching.next() {
-            if matching.next().is_some() {
+            if table.valued || matching.next().is_some() {
                 return incomplete();
             }
             chosen.push(table);
@@ -632,7 +650,8 @@ fn parse(block: &[u8]) -> Step<Version> {
 }
 
 /// Returns a field's text from the first chosen table that has a
-/// nonblank value. A duplicate or unterminated value it reaches is incomplete.
+/// nonblank value. A duplicate, binary or unterminated value it reaches is
+/// incomplete.
 fn lookup(block: &[u8], tables: &[&Table], field: usize) -> Step<Option<String>> {
     for table in tables {
         let node = match &table.fields[field] {
@@ -644,6 +663,9 @@ fn lookup(block: &[u8], tables: &[&Table], field: usize) -> Step<Option<String>>
         // in the node is unterminated, below.
         if node.declared == 0 {
             continue;
+        }
+        if node.binary {
+            return incomplete();
         }
         let units: Vec<u16> = need(block.get(node.value.clone()))?
             .as_chunks::<2>()
@@ -1191,6 +1213,79 @@ mod tests {
         let len = long.len() as u16;
         put16(&mut long, 0, len + 4);
         assert_eq!(version_of(long), None);
+    }
+
+    #[test]
+    fn misdeclared_values_and_types_are_incomplete() {
+        let english = || table("040904b0", &[("ProductName", "Tool")]);
+        // A container's value would hide its children behind the fixed
+        // fallback or the English table.
+        let valued = |key: &str, children: &[Vec<u8>]| node(key, 1, &[], 1000, children);
+        let german = || node("Translation", 0, &[7, 4, 176, 4], 4, &[]);
+        let german_table = || table("040704b0", &[("ProductName", "Werkzeug")]);
+        for children in [
+            vec![valued("StringFileInfo", &[english()])],
+            vec![strings(&[valued(
+                "040904b0",
+                &[string("ProductName", "Tool")],
+            )])],
+            vec![
+                valued("VarFileInfo", &[german()]),
+                strings(&[german_table(), english()]),
+            ],
+        ] {
+            assert_eq!(version_of(info(&fixed(), &children)), None);
+        }
+        // Text typed binary, a fixed value typed text and a translation list
+        // typed text are malformed.
+        let binary = node("FileVersion", 0, &utf16z("12"), 3, &[]);
+        assert_eq!(
+            version_of(info(&[], &[strings(&[group("040904b0", &[binary])])])),
+            None
+        );
+        let mut text_fixed = typical();
+        put16(&mut text_fixed, 2, (FIXED_SIZE / 2) as u16);
+        put16(&mut text_fixed, 4, 1);
+        assert_eq!(version_of(text_fixed), None);
+        let text_list = group(
+            "VarFileInfo",
+            &[node("Translation", 1, &[9, 4, 176, 4], 2, &[])],
+        );
+        assert_eq!(version_of(info(&fixed(), &[text_list])), None);
+        // Unselected tables, empty values and binary typed containers with no
+        // value stay tolerated.
+        let block = info(
+            &[],
+            &[
+                node(
+                    "VarFileInfo",
+                    0,
+                    &[],
+                    0,
+                    &[node("Translation", 1, &[], 0, &[])],
+                ),
+                node(
+                    "StringFileInfo",
+                    0,
+                    &[],
+                    0,
+                    &[
+                        valued("041104b0", &[]),
+                        node(
+                            "040904b0",
+                            0,
+                            &[],
+                            0,
+                            &[
+                                node("CompanyName", 0, &[], 0, &[]),
+                                string("ProductName", "Tool"),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(version_of(block), Some(details(["Tool", "", "", ""])));
     }
 
     #[test]
