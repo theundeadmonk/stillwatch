@@ -340,8 +340,10 @@ column is `path only`:
 A path is a sighting of a name, not a check of a file. Stillwatch makes no
 claim about where the file is stored, whether it exists or can be read,
 which file ran, what Windows itself does to start the process, where output
-is redirected, or what the started program does on the network. Nothing is
-ever reported as new, changed or uncached.
+is redirected, or what the started program does on the network. No row
+is marked `new`, `changed` or plain `uncached`, since no file is checked.
+The only other status is `path only uncached`, described below: the path
+set is full and the path is printed without being tracked.
 
 - Paths are kept in memory as in the [inventory](#executable-inventory),
   compared case-insensitively, at most 10,000 of them. A later start of a
@@ -362,8 +364,9 @@ ever reported as new, changed or uncached.
   network paths, drive letters that are not present, and other namespaces
   print nothing, while unsupported or unmapped volumes, substituted drives,
   drive mappings that changed and unusual names are counted as "Path could
-  not be checked safely". Those are the only failed checks in this mode,
-  together with image names that could not be read; no version check runs,
+  not be checked safely", as is an image name from Windows that is too
+  long or not valid text. That is the only failed check in this mode: no
+  file is opened, so no file check can fail, and no version check runs,
   so no incomplete version check is reported.
 
 ## Failed checks

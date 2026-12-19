@@ -741,7 +741,7 @@ impl Inventory {
         probe: Stamp,
         inspect: impl FnOnce() -> Result<Observation, Reason>,
     ) -> Result<Option<(Observation, Change)>, Reason> {
-        let key = path.to_lowercase();
+        let key = key(path);
         let known = self.seen.get(&key).map(|seen| seen.stamp);
         if known == Some(probe) {
             return Ok(None);
@@ -776,8 +776,14 @@ impl Inventory {
     }
 }
 
+/// The key of a path in the inventory and the path set, so names that differ
+/// only in case share an entry.
+fn key(path: &str) -> String {
+    path.to_lowercase()
+}
+
 /// Resolved paths sighted in paths-only mode, up to `MAX_INVENTORY`, keyed
-/// by case-folded path as the inventory keys them. Holds no file details.
+/// like the inventory. Holds no file details.
 #[derive(Default)]
 struct Paths {
     seen: HashSet<String>,
@@ -788,7 +794,7 @@ impl Paths {
     /// repeat. Once full, other paths are reported as uncached on every
     /// sighting and never stored.
     fn sight(&mut self, path: String) -> Option<Sighting> {
-        let key = path.to_lowercase();
+        let key = key(&path);
         if self.seen.contains(&key) {
             return None;
         }
@@ -2453,11 +2459,12 @@ mod tests {
         );
         assert_eq!(inspector.lookup("\\\\server\\share\\a.exe"), Ok(None));
         assert_eq!(CHECKS.get(), checks);
-        // Full mode checks the same file, and reports its replacement.
+        // Full mode checks the same file, and reports its replacement, whose
+        // size differs even where times and the change journal do not.
         let mut full = Inspector::new(Mode::Full);
         std::fs::write(&file, pe(0x8664, 0x80)).unwrap();
         assert_eq!(launched(full.lookup(existing)).change, Change::New);
-        std::fs::write(&file, pe(0x14c, 0x80)).unwrap();
+        std::fs::write(&file, pe(0x14c, 0x100)).unwrap();
         assert!(matches!(
             launched(full.lookup(existing)).change,
             Change::Changed { .. }

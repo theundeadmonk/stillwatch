@@ -201,15 +201,12 @@ fn row(pid: u32, sighting: &Sighting) -> String {
         Sighting::Launch(launch) => launch,
         Sighting::Path { path, cached } => {
             let name = path.rsplit('\\').next().unwrap_or_default();
-            let status = if *cached {
-                "path only"
-            } else {
-                "path only uncached"
-            };
-            let mut fields = vec![pid.to_string(), shown(name), shown(path)];
-            fields.extend(["-"; 5].map(String::from));
-            fields.push(status.into());
-            return fields.join("\t");
+            let uncached = if *cached { "" } else { " uncached" };
+            return format!(
+                "{pid}\t{}\t{}\t-\t-\t-\t-\t-\tpath only{uncached}",
+                shown(name),
+                shown(path)
+            );
         }
     };
     let Launch {
@@ -228,7 +225,9 @@ fn row(pid: u32, sighting: &Sighting) -> String {
     let name = path.rsplit('\\').next().unwrap_or_default();
     let field = |value: &str| value.replace(|c: char| c.is_control(), " ");
     // Metadata text is already cleaned and never empty.
-    let optional = |value: &Option<String>| value.as_deref().unwrap_or("-").to_owned();
+    fn optional(value: &Option<String>) -> &str {
+        value.as_deref().unwrap_or("-")
+    }
     let change = match change {
         Change::New => "new".to_owned(),
         Change::Uncached => "uncached".to_owned(),
@@ -240,8 +239,8 @@ fn row(pid: u32, sighting: &Sighting) -> String {
             format!("changed {} -> {}", optional(old), optional(new))
         }
     };
-    [
-        pid.to_string(),
+    format!(
+        "{pid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{change}",
         field(name),
         field(path),
         optional(arch),
@@ -249,9 +248,7 @@ fn row(pid: u32, sighting: &Sighting) -> String {
         optional(company),
         optional(product_version),
         optional(file_version),
-        change,
-    ]
-    .join("\t")
+    )
 }
 
 /// A path shown in paths-only mode, with each control character, line or
@@ -498,9 +495,11 @@ mod tests {
         .unwrap();
         let native = native.unwrap();
         // The NT name ends with the drive path after its letter and colon.
-        let device = &native[..native.len() - (exe.len() - 2)];
+        let (drive, tail) = exe.split_at(2);
+        assert!(drive.ends_with(':'), "{exe}");
+        let device = native.strip_suffix(tail).expect(&native);
         let rest = format!("\\stillwatch-missing-{}\\a.exe", std::process::id());
-        (format!("{}{rest}", &exe[..2]), format!("{device}{rest}"))
+        (format!("{drive}{rest}"), format!("{device}{rest}"))
     }
 
     #[test]
