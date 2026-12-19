@@ -102,13 +102,13 @@ mod tests {
         })
         .unwrap();
         let (native, launch) = found.unwrap();
-        let launch = launch.unwrap();
+        let launch = launch.unwrap().unwrap();
         assert!(native.starts_with("\\Device\\"));
         assert!(launch.path.eq_ignore_ascii_case(exe.to_str().unwrap()));
         assert_eq!(launch.change, Change::New);
         assert!(visits > 1);
         // A later ETW start of the same unchanged file prints nothing.
-        assert_eq!(inspector.lookup(&native), None);
+        assert_eq!(inspector.lookup(&native), Ok(None));
     }
 
     #[test]

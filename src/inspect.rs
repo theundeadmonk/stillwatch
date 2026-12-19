@@ -157,25 +157,98 @@ fn machine_name(machine: u16) -> String {
     }
 }
 
-/// Reads the COFF machine field of a PE image without loading it.
-fn pe_machine(mut reader: impl Read + Seek) -> Option<u16> {
-    let mut dos = [0u8; 64];
-    reader.read_exact(&mut dos).ok()?;
-    if &dos[..2] != b"MZ" {
-        return None;
+/// Why a local file could not be checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    NotFound,
+    AccessDenied,
+    InUse,
+    Unreadable,
+    Header,
+    Unsupported,
+    Unknown,
+}
+
+impl Reason {
+    pub const ALL: [Self; 7] = [
+        Self::NotFound,
+        Self::AccessDenied,
+        Self::InUse,
+        Self::Unreadable,
+        Self::Header,
+        Self::Unsupported,
+        Self::Unknown,
+    ];
+
+    /// Fixed printable ASCII text for warnings.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotFound => "File or path not found",
+            Self::AccessDenied => "Windows reported 'access denied'",
+            Self::InUse => "File in use or locked",
+            Self::Unreadable => "Unreadable",
+            Self::Header => "Unrecognized or incomplete header",
+            Self::Unsupported => "Unsupported file type",
+            Self::Unknown => "Unknown reason",
+        }
     }
-    let offset = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?);
+}
+
+/// A required file operation whose error decides the reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    /// Opening the file for its attributes.
+    AttributeOpen,
+    /// Reading the file's required metadata through that handle.
+    Metadata,
+    /// Opening the file to read its header.
+    DataOpen,
+    Seek,
+    HeaderRead,
+}
+
+/// Classifies the original error of a failed required operation.
+fn classify(op: Op, error: &io::Error) -> Reason {
+    match (error.raw_os_error(), op) {
+        (Some(2 | 3), _) => Reason::NotFound,
+        (Some(5), _) => Reason::AccessDenied,
+        (Some(32 | 33), _) => Reason::InUse,
+        // ERROR_CRC and ERROR_READ_FAULT.
+        (Some(23 | 30), _) => Reason::Unreadable,
+        // ERROR_HANDLE_EOF.
+        (Some(38), Op::HeaderRead) => Reason::Header,
+        (_, Op::HeaderRead) if error.kind() == io::ErrorKind::UnexpectedEof => Reason::Header,
+        (_, Op::HeaderRead | Op::Seek) => Reason::Unreadable,
+        (_, Op::AttributeOpen | Op::Metadata | Op::DataOpen) => Reason::Unknown,
+    }
+}
+
+/// Reads the COFF machine field of a PE image without loading it.
+fn pe_machine(mut reader: impl Read + Seek) -> Result<u16, Reason> {
+    fn read(reader: &mut impl Read, buf: &mut [u8]) -> Result<(), Reason> {
+        reader
+            .read_exact(buf)
+            .map_err(|e| classify(Op::HeaderRead, &e))
+    }
+    let mut dos = [0u8; 64];
+    read(&mut reader, &mut dos)?;
+    if &dos[..2] != b"MZ" {
+        return Err(Reason::Header);
+    }
+    let offset = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]);
     // The PE header must follow the DOS header and real images keep it near the start.
     if !(64..=0x10_0000).contains(&offset) {
-        return None;
+        return Err(Reason::Header);
     }
-    reader.seek(SeekFrom::Start(offset.into())).ok()?;
+    reader
+        .seek(SeekFrom::Start(offset.into()))
+        .map_err(|e| classify(Op::Seek, &e))?;
     let mut header = [0u8; 6];
-    reader.read_exact(&mut header).ok()?;
+    read(&mut reader, &mut header)?;
     if &header[..4] != b"PE\0\0" {
-        return None;
+        return Err(Reason::Header);
     }
-    Some(u16::from_le_bytes([header[4], header[5]]))
+    Ok(u16::from_le_bytes([header[4], header[5]]))
 }
 
 /// Trims, removes control characters and bounds untrusted resource text.
@@ -330,11 +403,12 @@ fn version_info(path: &str) -> Metadata {
     metadata
 }
 
-/// Inspects a local file, or returns `None` if its PE header cannot be read.
+/// Inspects a local file, or returns why its PE header cannot be read.
 /// Missing or malformed version resource parts are left as `None`.
-fn inspect(path: &str) -> Option<Metadata> {
-    let machine = File::open(path).ok().and_then(pe_machine)?;
-    Some(Metadata {
+fn inspect(path: &str) -> Result<Metadata, Reason> {
+    let file = File::open(path).map_err(|e| classify(Op::DataOpen, &e))?;
+    let machine = pe_machine(file)?;
+    Ok(Metadata {
         arch: Some(machine_name(machine)),
         ..version_info(path)
     })
@@ -387,20 +461,22 @@ impl Stamp {
     /// Reads the file's attributes, ID and USN through one handle opened
     /// without following a final reparse point and without read access to
     /// its data. Nothing is written and the change journal is only queried.
-    fn of(path: &str) -> Option<Self> {
+    /// Fails for anything other than a regular file, including a directory
+    /// (which this open refuses) and a symbolic link (which it does not follow).
+    fn of(path: &str) -> Result<Self, Reason> {
         let file = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES.0)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)
-            .ok()?;
-        let info = file.metadata().ok()?;
+            .map_err(|e| classify(Op::AttributeOpen, &e))?;
+        let info = file.metadata().map_err(|e| classify(Op::Metadata, &e))?;
         if !info.is_file() {
-            return None;
+            return Err(Reason::Unsupported);
         }
         let handle = HANDLE(file.as_raw_handle());
         let usn = file_usn(handle);
-        Some(Self {
+        Ok(Self {
             size: info.file_size(),
             modified: info.last_write_time(),
             created: info.creation_time(),
@@ -527,26 +603,26 @@ struct Inventory {
 }
 
 impl Inventory {
-    /// Inspects a new or changed file and records it. Returns `None` for an
-    /// unchanged repeat, or without recording anything when the file cannot
-    /// be inspected, so a passing failure never resets the path. Once full,
-    /// tracked paths are still updated, but other paths are only reported
-    /// as uncached and never stored.
+    /// Inspects a new or changed file and records it. Returns `Ok(None)` for
+    /// an unchanged repeat. When the file cannot be inspected, returns why
+    /// without recording anything, so a passing failure never resets the path
+    /// and a later sighting tries again. Once full, tracked paths are still
+    /// updated, but other paths are only reported as uncached and never stored.
     fn record(
         &mut self,
         path: &str,
         stamp: Stamp,
-        inspect: impl FnOnce() -> Option<Metadata>,
-    ) -> Option<(Metadata, Change)> {
+        inspect: impl FnOnce() -> Result<Metadata, Reason>,
+    ) -> Result<Option<(Metadata, Change)>, Reason> {
         let key = path.to_lowercase();
         let tracked = match self.seen.get(&key) {
-            Some(seen) if seen.stamp == stamp => return None,
+            Some(seen) if seen.stamp == stamp => return Ok(None),
             Some(_) => true,
             None => self.seen.len() < MAX_INVENTORY,
         };
         let metadata = inspect()?;
         if !tracked {
-            return Some((metadata, Change::Uncached));
+            return Ok(Some((metadata, Change::Uncached)));
         }
         let seen = Seen {
             stamp,
@@ -559,7 +635,7 @@ impl Inventory {
             },
             None => Change::New,
         };
-        Some((metadata, change))
+        Ok(Some((metadata, change)))
     }
 
     /// Returns true if `change` added the path that filled the inventory.
@@ -567,6 +643,13 @@ impl Inventory {
     fn filled_by(&self, change: &Change) -> bool {
         *change == Change::New && self.seen.len() == MAX_INVENTORY
     }
+}
+
+/// A local file that could not be checked, with its resolved path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub path: String,
+    pub reason: Reason,
 }
 
 /// Resolves ETW image names and reports new and changed local executables.
@@ -587,9 +670,9 @@ impl Default for Inspector {
 }
 
 impl Inspector {
-    /// Returns a launch to report, or `None` for unchanged repeats and for
-    /// images that are not local or cannot be read.
-    pub fn lookup(&mut self, native: &str) -> Option<Launch> {
+    /// Returns a launch to report, `Ok(None)` for unchanged repeats and for
+    /// images that are not local, or why a local image could not be checked.
+    pub fn lookup(&mut self, native: &str) -> Result<Option<Launch>, Failure> {
         let mut location = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, at most every few seconds.
         if !location.local
@@ -602,11 +685,15 @@ impl Inspector {
         }
         let Location { path, local } = location;
         if !local {
-            return None;
+            return Ok(None);
         }
-        // A missing or unreadable file is skipped like a failed inspection.
-        let stamp = Stamp::of(&path)?;
-        let (metadata, change) = self.inventory.record(&path, stamp, || inspect(&path))?;
+        let checked = Stamp::of(&path)
+            .and_then(|stamp| self.inventory.record(&path, stamp, || inspect(&path)));
+        let (metadata, change) = match checked {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(reason) => return Err(Failure { path, reason }),
+        };
         if self.inventory.filled_by(&change) {
             // Never panic in the ETW callback if stderr is closed.
             let _ = writeln!(
@@ -614,11 +701,11 @@ impl Inspector {
                 "Stillwatch: inventory full at {MAX_INVENTORY} paths; other new paths are reported as uncached on every launch."
             );
         }
-        Some(Launch {
+        Ok(Some(Launch {
             path,
             metadata,
             change,
-        })
+        }))
     }
 }
 
@@ -718,24 +805,27 @@ mod tests {
 
     #[test]
     fn parses_pe_machine_and_rejects_malformed_headers() {
-        assert_eq!(pe_machine(Cursor::new(pe(0x8664, 0x80))), Some(0x8664));
-        assert_eq!(pe_machine(Cursor::new(pe(0xaa64, 0x40))), Some(0xaa64));
+        assert_eq!(pe_machine(Cursor::new(pe(0x8664, 0x80))), Ok(0x8664));
+        assert_eq!(pe_machine(Cursor::new(pe(0xaa64, 0x40))), Ok(0xaa64));
         let mut not_mz = pe(0x14c, 0x80);
         not_mz[0] = b'X';
-        assert_eq!(pe_machine(Cursor::new(not_mz)), None);
+        assert_eq!(pe_machine(Cursor::new(not_mz)), Err(Reason::Header));
         let mut bad_signature = pe(0x14c, 0x80);
         bad_signature[0x80] = b'X';
-        assert_eq!(pe_machine(Cursor::new(bad_signature)), None);
+        assert_eq!(pe_machine(Cursor::new(bad_signature)), Err(Reason::Header));
         let mut truncated = pe(0x14c, 0x80);
         truncated.truncate(0x83);
-        assert_eq!(pe_machine(Cursor::new(truncated)), None);
+        assert_eq!(pe_machine(Cursor::new(truncated)), Err(Reason::Header));
         let mut inside_dos_header = pe(0x14c, 0x80);
         inside_dos_header[0x3c..0x40].copy_from_slice(&8u32.to_le_bytes());
-        assert_eq!(pe_machine(Cursor::new(inside_dos_header)), None);
+        assert_eq!(
+            pe_machine(Cursor::new(inside_dos_header)),
+            Err(Reason::Header)
+        );
         let mut far = pe(0x14c, 0x80);
         far[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(pe_machine(Cursor::new(far)), None);
-        assert_eq!(pe_machine(Cursor::new(b"MZ")), None);
+        assert_eq!(pe_machine(Cursor::new(far)), Err(Reason::Header));
+        assert_eq!(pe_machine(Cursor::new(b"MZ")), Err(Reason::Header));
         assert_eq!(machine_name(0x14c), "x86");
         assert_eq!(machine_name(0x1234), "0x1234");
     }
@@ -786,15 +876,97 @@ mod tests {
 
     #[test]
     fn missing_and_non_pe_files_have_no_metadata() {
-        assert_eq!(inspect("C:\\stillwatch\\missing.exe"), None);
+        assert_eq!(
+            inspect("C:\\stillwatch\\missing.exe"),
+            Err(Reason::NotFound)
+        );
         let path = scratch("text.exe");
         std::fs::write(&path, "not an image").unwrap();
-        assert_eq!(inspect(path.to_str().unwrap()), None);
+        assert_eq!(inspect(path.to_str().unwrap()), Err(Reason::Header));
         std::fs::write(&path, pe(0x14c, 0x80)).unwrap();
         let metadata = inspect(path.to_str().unwrap()).unwrap();
         assert_eq!(metadata.arch.as_deref(), Some("x86"));
         assert_eq!(metadata.product, None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn classifies_failed_operations() {
+        use Op::*;
+        use Reason::*;
+        let code = io::Error::from_raw_os_error;
+        let eof = || io::Error::from(io::ErrorKind::UnexpectedEof);
+        let cases = [
+            (AttributeOpen, code(2), NotFound),
+            (Metadata, code(3), NotFound),
+            (HeaderRead, code(2), NotFound),
+            (AttributeOpen, code(5), AccessDenied),
+            // A read or seek can fail after a successful open.
+            (HeaderRead, code(5), AccessDenied),
+            (Seek, code(5), AccessDenied),
+            (DataOpen, code(32), InUse),
+            (HeaderRead, code(33), InUse),
+            (DataOpen, code(23), Unreadable),
+            (HeaderRead, code(30), Unreadable),
+            (HeaderRead, eof(), Header),
+            (HeaderRead, code(38), Header),
+            (Seek, eof(), Unreadable),
+            (DataOpen, code(38), Unknown),
+            // Remaining errors, with or without a Windows code.
+            (HeaderRead, code(1234), Unreadable),
+            (Seek, io::Error::other("x"), Unreadable),
+            (HeaderRead, io::Error::other("x"), Unreadable),
+            (AttributeOpen, code(1234), Unknown),
+            (Metadata, io::Error::other("x"), Unknown),
+            (DataOpen, eof(), Unknown),
+        ];
+        for (op, error, reason) in cases {
+            assert_eq!(classify(op, &error), reason, "{op:?} {error:?}");
+        }
+    }
+
+    /// A reader whose reads fail with a Windows error code.
+    struct Failing(i32);
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(self.0))
+        }
+    }
+
+    impl Seek for Failing {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Err(io::Error::from_raw_os_error(self.0))
+        }
+    }
+
+    #[test]
+    fn header_read_errors_keep_their_reason() {
+        assert_eq!(pe_machine(Failing(5)), Err(Reason::AccessDenied));
+        assert_eq!(pe_machine(Failing(33)), Err(Reason::InUse));
+        assert_eq!(pe_machine(Failing(1234)), Err(Reason::Unreadable));
+    }
+
+    #[test]
+    fn stamps_only_regular_files() {
+        let missing = scratch("missing-dir\\a.exe");
+        assert_eq!(Stamp::of(missing.to_str().unwrap()), Err(Reason::NotFound));
+        // This open refuses a directory with code 5.
+        let dir = scratch("directory.exe");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Stamp::of(dir.to_str().unwrap()), Err(Reason::AccessDenied));
+        std::fs::remove_dir(&dir).unwrap();
+        // A file symbolic link is opened itself and is not a regular file.
+        // Creating one needs a privilege or Developer Mode.
+        let target = scratch("link-target.exe");
+        let link = scratch("link.exe");
+        std::fs::write(&target, pe(0x14c, 0x80)).unwrap();
+        let _ = std::fs::remove_file(&link);
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            assert_eq!(Stamp::of(link.to_str().unwrap()), Err(Reason::Unsupported));
+            std::fs::remove_file(&link).unwrap();
+        }
+        std::fs::remove_file(&target).unwrap();
     }
 
     fn version(file_version: &str) -> Metadata {
@@ -895,12 +1067,13 @@ mod tests {
         let mut inventory = Inventory::default();
         let stamp = Stamp::of(name).unwrap();
         let (_, change) = inventory
-            .record(name, stamp, || Some(version("1")))
+            .record(name, stamp, || Ok(version("1")))
+            .unwrap()
             .unwrap();
         assert_eq!(change, Change::New);
         assert_eq!(
             inventory.record(name, Stamp::of(name).unwrap(), || unreachable!()),
-            None
+            Ok(None)
         );
         std::fs::write(&path, "two").unwrap();
         set_mtime(&path);
@@ -923,7 +1096,8 @@ mod tests {
         let expected = (rewritten != stamp).then(|| changed("1", "2"));
         assert_eq!(
             inventory
-                .record(name, rewritten, || Some(version("2")))
+                .record(name, rewritten, || Ok(version("2")))
+                .unwrap()
                 .map(|(_, change)| change),
             expected
         );
@@ -944,7 +1118,8 @@ mod tests {
         }
         assert_eq!(
             inventory
-                .record(name, replaced, || Some(version("3")))
+                .record(name, replaced, || Ok(version("3")))
+                .unwrap()
                 .map(|(_, change)| change),
             (replaced != rewritten).then(|| changed(last, "3"))
         );
@@ -994,10 +1169,11 @@ mod tests {
         ];
         for variant in variants {
             let mut inventory = Inventory::default();
-            inventory.record("a", base, || Some(version("1"))).unwrap();
+            inventory.record("a", base, || Ok(version("1"))).unwrap();
             assert_eq!(
                 inventory
-                    .record("a", variant, || Some(version("1")))
+                    .record("a", variant, || Ok(version("1")))
+                    .unwrap()
                     .unwrap()
                     .1,
                 changed("1", "1")
@@ -1005,7 +1181,8 @@ mod tests {
             // The reverse transition, such as a journal becoming available, too.
             assert_eq!(
                 inventory
-                    .record("a", base, || Some(version("1")))
+                    .record("a", base, || Ok(version("1")))
+                    .unwrap()
                     .unwrap()
                     .1,
                 changed("1", "1")
@@ -1023,11 +1200,15 @@ mod tests {
             ..stamp(1)
         };
         let mut inventory = Inventory::default();
-        let (_, change) = inventory.record("a", weak, || Some(version("1"))).unwrap();
-        assert_eq!(change, Change::New);
-        assert_eq!(inventory.record("a", weak, || unreachable!()), None);
         let (_, change) = inventory
-            .record("a", Stamp { size: 2, ..weak }, || Some(version("2")))
+            .record("a", weak, || Ok(version("1")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(change, Change::New);
+        assert_eq!(inventory.record("a", weak, || unreachable!()), Ok(None));
+        let (_, change) = inventory
+            .record("a", Stamp { size: 2, ..weak }, || Ok(version("2")))
+            .unwrap()
             .unwrap();
         assert_eq!(change, changed("1", "2"));
         // A valid USN without journal context is still compared on its own.
@@ -1037,16 +1218,20 @@ mod tests {
         };
         let mut inventory = Inventory::default();
         inventory
-            .record("b", unjournaled, || Some(version("1")))
+            .record("b", unjournaled, || Ok(version("1")))
             .unwrap();
-        assert_eq!(inventory.record("b", unjournaled, || unreachable!()), None);
+        assert_eq!(
+            inventory.record("b", unjournaled, || unreachable!()),
+            Ok(None)
+        );
         let moved = Stamp {
             usn: Some(2),
             ..unjournaled
         };
         assert_eq!(
             inventory
-                .record("b", moved, || Some(version("1")))
+                .record("b", moved, || Ok(version("1")))
+                .unwrap()
                 .unwrap()
                 .1,
             changed("1", "1")
@@ -1072,68 +1257,86 @@ mod tests {
         let mut record = |inventory: &mut Inventory, key: &str| {
             inventory.record(key, Stamp::of(key)?, || {
                 loads += 1;
-                Some(version(&format!("{loads}.0")))
+                Ok(version(&format!("{loads}.0")))
             })
         };
         assert_eq!(
             record(&mut inventory, name),
-            Some((version("1.0"), Change::New))
+            Ok(Some((version("1.0"), Change::New)))
         );
         // Unchanged repeats, in any case, are silent and not reinspected.
-        assert_eq!(record(&mut inventory, name), None);
-        assert_eq!(record(&mut inventory, &name.to_uppercase()), None);
+        assert_eq!(record(&mut inventory, name), Ok(None));
+        assert_eq!(record(&mut inventory, &name.to_uppercase()), Ok(None));
         // A distinct path is inventoried separately.
-        let (_, change) = record(&mut inventory, other.to_str().unwrap()).unwrap();
+        let (_, change) = record(&mut inventory, other.to_str().unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(change, Change::New);
         std::fs::write(&path, "changed").unwrap();
         assert_eq!(
             record(&mut inventory, name),
-            Some((version("3.0"), changed("1.0", "3.0")))
+            Ok(Some((version("3.0"), changed("1.0", "3.0"))))
         );
-        assert_eq!(record(&mut inventory, name), None);
-        // A missing file is silent and keeps the earlier entry.
+        assert_eq!(record(&mut inventory, name), Ok(None));
+        // A missing file is reported as such and keeps the earlier entry.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(record(&mut inventory, name), None);
+        assert_eq!(record(&mut inventory, name), Err(Reason::NotFound));
         assert_eq!(inventory.seen.len(), 2);
         std::fs::write(&path, "replaced file").unwrap();
         assert_eq!(
-            record(&mut inventory, name).unwrap().1,
+            record(&mut inventory, name).unwrap().unwrap().1,
             changed("3.0", "4.0")
         );
         assert_eq!(loads, 4);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&other).unwrap();
-        assert!(Stamp::of(std::env::temp_dir().to_str().unwrap()).is_none());
     }
 
     #[test]
-    fn failed_inspection_is_silent_and_keeps_prior_state() {
+    fn failed_inspection_returns_why_and_keeps_prior_state() {
         let mut inventory = Inventory::default();
-        assert_eq!(inventory.record("a", stamp(1), || None), None);
+        let failed = || Err(Reason::InUse);
+        assert_eq!(inventory.record("a", stamp(1), failed), Err(Reason::InUse));
         assert!(inventory.seen.is_empty());
         // A path that failed once is still new when it can be read.
         let (_, change) = inventory
-            .record("a", stamp(1), || Some(version("1")))
+            .record("a", stamp(1), || Ok(version("1")))
+            .unwrap()
             .unwrap();
         assert_eq!(change, Change::New);
-        assert_eq!(inventory.record("a", stamp(2), || None), None);
-        // The failed read did not replace the recorded version.
+        // A changed file that fails is tried again on every sighting.
+        for _ in 0..2 {
+            assert_eq!(inventory.record("a", stamp(2), failed), Err(Reason::InUse));
+        }
+        // The original stamp is still the recorded one, so it stays silent.
+        assert_eq!(inventory.record("a", stamp(1), || unreachable!()), Ok(None));
+        // The failed reads did not replace the recorded version.
         let (_, change) = inventory
-            .record("a", stamp(2), || Some(version("2")))
+            .record("a", stamp(2), || Ok(version("2")))
+            .unwrap()
             .unwrap();
         assert_eq!(change, changed("1", "2"));
+        assert_eq!(inventory.record("a", stamp(2), || unreachable!()), Ok(None));
     }
 
     #[test]
     fn inventory_without_versions_still_reports_changes() {
         let mut inventory = Inventory::default();
-        let unversioned = || Some(Metadata::default());
+        let unversioned = || Ok(Metadata::default());
         assert_eq!(
-            inventory.record("a", stamp(1), unversioned).unwrap().1,
+            inventory
+                .record("a", stamp(1), unversioned)
+                .unwrap()
+                .unwrap()
+                .1,
             Change::New
         );
         assert_eq!(
-            inventory.record("a", stamp(2), unversioned).unwrap().1,
+            inventory
+                .record("a", stamp(2), unversioned)
+                .unwrap()
+                .unwrap()
+                .1,
             Change::Changed {
                 old: None,
                 new: None
@@ -1146,7 +1349,9 @@ mod tests {
         let mut inventory = Inventory::default();
         let mut warnings = 0;
         let mut record = |inventory: &mut Inventory, path: &str, stamp, version: &str| {
-            let (_, change) = inventory.record(path, stamp, || Some(self::version(version)))?;
+            let (_, change) = inventory
+                .record(path, stamp, || Ok(self::version(version)))
+                .unwrap()?;
             warnings += usize::from(inventory.filled_by(&change));
             Some(change)
         };
@@ -1161,7 +1366,10 @@ mod tests {
         }
         // Every tracked repeat stays silent and is not reinspected.
         for path in paths.iter().rev() {
-            assert_eq!(inventory.record(path, stamp(1), || unreachable!()), None);
+            assert_eq!(
+                inventory.record(path, stamp(1), || unreachable!()),
+                Ok(None)
+            );
         }
         // Another path is reported on each launch but never stored or evicting.
         for _ in 0..3 {
@@ -1170,7 +1378,11 @@ mod tests {
                 Some(Change::Uncached)
             );
         }
-        assert_eq!(inventory.record("C:\\extra.exe", stamp(1), || None), None);
+        // A failed check of an untracked path stores and evicts nothing.
+        assert_eq!(
+            inventory.record("C:\\extra.exe", stamp(1), || Err(Reason::Header)),
+            Err(Reason::Header)
+        );
         // Tracked paths still report and record changes while full.
         assert_eq!(
             record(&mut inventory, &paths[0], stamp(2), "2"),
@@ -1193,17 +1405,27 @@ mod tests {
             &win32[2..]
         );
         let mut inspector = Inspector::default();
+        let failure = |reason| {
+            Err(Failure {
+                path: win32.into(),
+                reason,
+            })
+        };
+        // A failed check names the resolved path and is retried next time.
+        std::fs::write(&path, "not an image").unwrap();
+        assert_eq!(inspector.lookup(&native), failure(Reason::Header));
+        assert_eq!(inspector.lookup(&native), failure(Reason::Header));
         std::fs::copy(format!("{system}\\cmd.exe"), &path).unwrap();
-        let first = inspector.lookup(&native).unwrap();
+        let first = inspector.lookup(&native).unwrap().unwrap();
         assert_eq!(first.path, win32);
         assert_eq!(first.change, Change::New);
         assert_eq!(
             first.metadata.company.as_deref(),
             Some("Microsoft Corporation")
         );
-        assert_eq!(inspector.lookup(&native), None);
+        assert_eq!(inspector.lookup(&native), Ok(None));
         std::fs::copy(format!("{system}\\whoami.exe"), &path).unwrap();
-        let second = inspector.lookup(&native).unwrap();
+        let second = inspector.lookup(&native).unwrap().unwrap();
         assert!(second.metadata.file_version.is_some());
         assert_eq!(
             second.change,
@@ -1212,13 +1434,13 @@ mod tests {
                 new: second.metadata.file_version.clone(),
             }
         );
-        assert_eq!(inspector.lookup(&native), None);
+        assert_eq!(inspector.lookup(&native), Ok(None));
         std::fs::remove_file(&path).unwrap();
-        // Missing and network images are never reported.
-        assert_eq!(inspector.lookup(&native), None);
+        // A missing image fails; network images are never opened.
+        assert_eq!(inspector.lookup(&native), failure(Reason::NotFound));
         assert_eq!(
             inspector.lookup("\\Device\\Mup\\server\\share\\a.exe"),
-            None
+            Ok(None)
         );
     }
 }
