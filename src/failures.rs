@@ -1,4 +1,5 @@
-//! Sampled stderr warnings for local files that could not be checked.
+//! Sampled stderr warnings for local files that could not be checked, or
+//! whose version details could not be read completely.
 //!
 //! Each reason keeps a total and the time of its last example. No paths are
 //! stored, so output and memory stay bounded however many checks fail.
@@ -12,7 +13,7 @@ const EXAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_NAME: usize = 160;
 const TRUNCATED: &str = "...";
 
-/// Failed checks per reason in this session.
+/// Failed and incomplete checks per reason in this session.
 #[derive(Default)]
 pub struct Failures {
     counts: [u64; Reason::ALL.len()],
@@ -20,7 +21,7 @@ pub struct Failures {
 }
 
 impl Failures {
-    /// Counts a failed check at monotonic time `now`. Returns the reason's
+    /// Counts a check at monotonic time `now`. Returns the reason's
     /// total so far and whether to show this failure as an example: the
     /// first one, then one at least `EXAMPLE_INTERVAL` after the last example.
     pub fn note(&mut self, reason: Reason, now: Instant) -> (u64, bool) {
@@ -34,31 +35,45 @@ impl Failures {
         (self.counts[at], show)
     }
 
-    /// One line of totals per reason, or `None` if no check failed.
+    /// A line of failed check totals per reason, then a line with the total
+    /// of incomplete version checks, each only if nonzero. `None` if neither.
     pub fn summary(&self) -> Option<String> {
         let totals: Vec<String> = Reason::ALL
             .iter()
             .zip(self.counts)
-            .filter(|&(_, count)| count > 0)
+            .filter(|&(&reason, count)| count > 0 && reason != Reason::Incomplete)
             .map(|(reason, count)| format!("{} = {count}", reason.label()))
             .collect();
-        (!totals.is_empty()).then(|| {
-            format!(
+        let mut summary = String::new();
+        if !totals.is_empty() {
+            summary += &format!(
                 "Stillwatch: failed checks this session, counted per attempt and not per file: {}.\n",
                 totals.join("; ")
-            )
-        })
+            );
+        }
+        let incomplete = self.counts[Reason::Incomplete as usize];
+        if incomplete > 0 {
+            summary += &format!(
+                "Stillwatch: incomplete version checks this session, with their inventory rows printed, counted per attempt and not per file = {incomplete}.\n"
+            );
+        }
+        (!summary.is_empty()).then_some(summary)
     }
 }
 
-/// One warning line for an example failure, in printable ASCII.
+/// One warning line for an example failed or incomplete check, in printable ASCII.
 pub fn example(pid: u32, path: &str, reason: Reason, count: u64) -> String {
-    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
-    format!(
-        "Stillwatch couldn't check {} (PID {pid}). {}. Failed checks for this reason so far = {count}. Examples are limited.\n",
-        quoted(name),
-        reason.label()
-    )
+    let name = quoted(path.rsplit(['\\', '/']).next().unwrap_or_default());
+    let label = reason.label();
+    if reason == Reason::Incomplete {
+        format!(
+            "Stillwatch couldn't fully check {name} (PID {pid}). {label}. Incomplete version checks so far = {count}. Examples are limited.\n"
+        )
+    } else {
+        format!(
+            "Stillwatch couldn't check {name} (PID {pid}). {label}. Failed checks for this reason so far = {count}. Examples are limited.\n"
+        )
+    }
 }
 
 /// Quotes an untrusted file name as printable ASCII, escaping quotes,
@@ -152,6 +167,33 @@ mod tests {
             assert_eq!(reason as usize, at);
             assert!(printable(&example(u32::MAX, "C:\\a.exe", reason, u64::MAX)));
         }
+    }
+
+    #[test]
+    fn incomplete_checks_are_labelled_and_totalled_apart_from_failures() {
+        assert_eq!(
+            example(9, "C:\\tools\\tool.exe", Reason::Incomplete, 2),
+            "Stillwatch couldn't fully check 'tool.exe' (PID 9). Version check incomplete \
+             (inventory row emitted). Incomplete version checks so far = 2. Examples are limited.\n"
+        );
+        let now = Instant::now();
+        let mut failures = Failures::default();
+        assert_eq!(failures.note(Reason::Incomplete, now), (1, true));
+        assert_eq!(failures.note(Reason::Incomplete, now), (2, false));
+        // Incomplete checks have their own example slot and total.
+        assert_eq!(failures.note(Reason::Changed, now), (1, true));
+        assert_eq!(
+            failures.summary().unwrap(),
+            "Stillwatch: failed checks this session, counted per attempt and not per file: \
+             File changed during check = 1.\n\
+             Stillwatch: incomplete version checks this session, with their inventory rows \
+             printed, counted per attempt and not per file = 2.\n"
+        );
+        let mut only = Failures::default();
+        only.note(Reason::Incomplete, now);
+        let summary = only.summary().unwrap();
+        assert!(summary.starts_with("Stillwatch: incomplete version checks"));
+        assert_eq!(summary.lines().count(), 1);
     }
 
     #[test]

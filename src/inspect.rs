@@ -1,12 +1,13 @@
 //! Read-only, offline inspection of executable images named by ETW.
 //!
-//! Files are only opened for reading: the PE header is parsed from bytes and
-//! version resources are loaded by version.dll as data. Nothing is executed.
+//! Files are only opened for reading. The PE header and embedded version
+//! resource are parsed as bytes through one handle. Nothing is executed.
 
+use crate::pe;
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, Write},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -17,10 +18,11 @@ use windows::{
     Win32::{
         Foundation::HANDLE,
         Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_VER_GET_NEUTRAL, FileIdInfo, GetDriveTypeW,
-            GetFileInformationByHandleEx, GetFileVersionInfoExW, GetFileVersionInfoSizeExW,
-            GetLogicalDrives, QueryDosDeviceW, VS_FFI_SIGNATURE, VS_FIXEDFILEINFO, VerQueryValueW,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
+            GetLogicalDrives, QueryDosDeviceW,
         },
         System::{
             IO::DeviceIoControl,
@@ -34,10 +36,18 @@ use windows::{
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_VERSION_INFO: u32 = 1 << 20;
-const MAX_TEXT: usize = 256;
 /// Most distinct paths remembered in one session, bounding inventory memory.
 const MAX_INVENTORY: usize = 10_000;
+/// Opens a final reparse point itself and asks not to recall remote content.
+/// Neither flag proves that opening a file stays offline.
+const NO_FOLLOW: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0;
+/// Attributes of files whose content is never read: directories, final
+/// reparse points such as symbolic links, and files marked offline or
+/// recalled on access.
+const SKIPPED: u32 = FILE_ATTRIBUTE_DIRECTORY.0
+    | FILE_ATTRIBUTE_REPARSE_POINT.0
+    | FILE_ATTRIBUTE_OFFLINE.0
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 
 /// Where an ETW image name points and whether it may be inspected.
 #[derive(Debug, PartialEq, Eq)]
@@ -166,18 +176,25 @@ pub enum Reason {
     Unreadable,
     Header,
     Unsupported,
+    /// The file ended early or its stamp changed while it was read.
+    Changed,
     Unknown,
+    /// Not a failure: the launch was reported, but its version details could
+    /// not be read completely.
+    Incomplete,
 }
 
 impl Reason {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::NotFound,
         Self::AccessDenied,
         Self::InUse,
         Self::Unreadable,
         Self::Header,
         Self::Unsupported,
+        Self::Changed,
         Self::Unknown,
+        Self::Incomplete,
     ];
 
     /// Fixed printable ASCII text for warnings.
@@ -189,7 +206,9 @@ impl Reason {
             Self::Unreadable => "Unreadable",
             Self::Header => "Unrecognized or incomplete header",
             Self::Unsupported => "Unsupported file type",
+            Self::Changed => "File changed during check",
             Self::Unknown => "Unknown reason",
+            Self::Incomplete => "Version check incomplete (inventory row emitted)",
         }
     }
 }
@@ -201,10 +220,11 @@ enum Op {
     AttributeOpen,
     /// Reading the file's required metadata through that handle.
     Metadata,
-    /// Opening the file to read its header.
+    /// Opening the file to read its image.
     DataOpen,
     Seek,
-    HeaderRead,
+    /// Reading the image.
+    Read,
 }
 
 /// Classifies the original error of a failed required operation.
@@ -216,201 +236,79 @@ fn classify(op: Op, error: &io::Error) -> Reason {
         // ERROR_CRC and ERROR_READ_FAULT.
         (Some(23 | 30), _) => Reason::Unreadable,
         // ERROR_HANDLE_EOF.
-        (Some(38), Op::HeaderRead) => Reason::Header,
-        (_, Op::HeaderRead) if error.kind() == io::ErrorKind::UnexpectedEof => Reason::Header,
-        (_, Op::HeaderRead | Op::Seek) => Reason::Unreadable,
+        (Some(38), Op::Read) => Reason::Header,
+        (_, Op::Read) if error.kind() == io::ErrorKind::UnexpectedEof => Reason::Header,
+        (_, Op::Read | Op::Seek) => Reason::Unreadable,
         (_, Op::AttributeOpen | Op::Metadata | Op::DataOpen) => Reason::Unknown,
     }
 }
 
-/// Reads the COFF machine field of a PE image without loading it.
-fn pe_machine(mut reader: impl Read + Seek) -> Result<u16, Reason> {
-    fn read(reader: &mut impl Read, buf: &mut [u8]) -> Result<(), Reason> {
-        reader
-            .read_exact(buf)
-            .map_err(|e| classify(Op::HeaderRead, &e))
-    }
-    let mut dos = [0u8; 64];
-    read(&mut reader, &mut dos)?;
-    if &dos[..2] != b"MZ" {
-        return Err(Reason::Header);
-    }
-    let offset = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]);
-    // The PE header must follow the DOS header and real images keep it near the start.
-    if !(64..=0x10_0000).contains(&offset) {
-        return Err(Reason::Header);
-    }
-    reader
-        .seek(SeekFrom::Start(offset.into()))
-        .map_err(|e| classify(Op::Seek, &e))?;
-    let mut header = [0u8; 6];
-    read(&mut reader, &mut header)?;
-    if &header[..4] != b"PE\0\0" {
-        return Err(Reason::Header);
-    }
-    Ok(u16::from_le_bytes([header[4], header[5]]))
-}
-
-/// Trims, removes control characters and bounds untrusted resource text.
-fn clean(text: &str) -> Option<String> {
-    let text = text.split('\0').next().unwrap_or_default();
-    let cleaned: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_TEXT)
-        .collect();
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-struct VersionBlock(Vec<u32>);
-
-impl VersionBlock {
-    fn load(path: &str) -> Option<Self> {
-        let name = HSTRING::from(path);
-        let mut handle = 0;
-        let size = unsafe { GetFileVersionInfoSizeExW(FILE_VER_GET_NEUTRAL, &name, &mut handle) };
-        if size == 0 || size > MAX_VERSION_INFO {
-            return None;
-        }
-        // u32 storage keeps the block aligned for the structures inside it.
-        let mut block = vec![0u32; size.div_ceil(4) as usize];
-        unsafe {
-            GetFileVersionInfoExW(
-                FILE_VER_GET_NEUTRAL,
-                &name,
-                None,
-                size,
-                block.as_mut_ptr().cast(),
-            )
-            .ok()?;
-        }
-        Some(Self(block))
-    }
-
-    /// Returns the bytes of a value, checked to lie inside the block.
-    fn query(&self, sub_block: &str) -> Option<&[u8]> {
-        let mut pointer = std::ptr::null_mut();
-        let mut len = 0u32;
-        let found = unsafe {
-            VerQueryValueW(
-                self.0.as_ptr().cast(),
-                &HSTRING::from(sub_block),
-                &mut pointer,
-                &mut len,
-            )
-        };
-        if !found.as_bool() || pointer.is_null() {
-            return None;
-        }
-        // String lengths are in UTF-16 units; other values are in bytes.
-        let bytes = if sub_block.starts_with("\\StringFileInfo") {
-            len as usize * 2
-        } else {
-            len as usize
-        };
-        let start = self.0.as_ptr() as usize;
-        let end = start + self.0.len() * 4;
-        let at = pointer as usize;
-        if at < start || at > end {
-            return None;
-        }
-        let bytes = bytes.min(end - at);
-        // The range was checked to lie within the block borrowed by self.
-        Some(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), bytes) })
-    }
-
-    fn text(&self, sub_block: &str) -> Option<String> {
-        let units: Vec<u16> = self
-            .query(sub_block)?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair))
-            .collect();
-        clean(&String::from_utf16_lossy(&units))
-    }
-
-    fn fixed(&self) -> Option<VS_FIXEDFILEINFO> {
-        let bytes = self.query("\\")?;
-        if bytes.len() < size_of::<VS_FIXEDFILEINFO>() {
-            return None;
-        }
-        let info = unsafe { bytes.as_ptr().cast::<VS_FIXEDFILEINFO>().read_unaligned() };
-        (info.dwSignature == VS_FFI_SIGNATURE as u32).then_some(info)
-    }
-
-    fn translations(&self) -> Vec<String> {
-        let mut found: Vec<String> = self
-            .query("\\VarFileInfo\\Translation")
-            .unwrap_or_default()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(8)
-            .map(|&[l0, l1, p0, p1]| {
-                let lang = u16::from_le_bytes([l0, l1]);
-                let page = u16::from_le_bytes([p0, p1]);
-                format!("{lang:04x}{page:04x}")
-            })
-            .collect();
-        // Common tables for files with a missing or wrong translation list.
-        for fallback in ["040904b0", "040904e4", "04090000", "000004b0"] {
-            if !found.iter().any(|f| f == fallback) {
-                found.push(fallback.into());
-            }
-        }
-        found
+/// Returns why the required part of an image could not be read.
+fn fault_reason(fault: pe::Fault) -> Reason {
+    match fault {
+        pe::Fault::Header => Reason::Header,
+        pe::Fault::Seek(error) => classify(Op::Seek, &error),
+        pe::Fault::Read(error) => classify(Op::Read, &error),
+        pe::Fault::Ended => Reason::Changed,
     }
 }
 
-fn dotted(high: u32, low: u32) -> String {
-    format!(
-        "{}.{}.{}.{}",
-        high >> 16,
-        high & 0xffff,
-        low >> 16,
-        low & 0xffff
-    )
+/// What one check of a file found.
+#[derive(Debug, PartialEq, Eq)]
+struct Observation {
+    /// The stamp of the file that was read.
+    stamp: Stamp,
+    metadata: Metadata,
+    /// Set when the version details could not be read completely; they are
+    /// then all `None`.
+    incomplete: bool,
 }
 
-/// Reads version resource strings, falling back to the fixed version numbers.
-fn version_info(path: &str) -> Metadata {
-    let Some(block) = VersionBlock::load(path) else {
-        return Metadata::default();
-    };
-    let tables = block.translations();
-    let text = |key: &str| {
-        tables
-            .iter()
-            .find_map(|t| block.text(&format!("\\StringFileInfo\\{t}\\{key}")))
-    };
-    let mut metadata = Metadata {
-        product: text("ProductName"),
-        company: text("CompanyName"),
-        product_version: text("ProductVersion"),
-        file_version: text("FileVersion"),
-        ..Default::default()
-    };
-    if let Some(fixed) = block.fixed() {
-        metadata
-            .product_version
-            .get_or_insert_with(|| dotted(fixed.dwProductVersionMS, fixed.dwProductVersionLS));
-        metadata
-            .file_version
-            .get_or_insert_with(|| dotted(fixed.dwFileVersionMS, fixed.dwFileVersionLS));
+/// Opens a file for reading its data. Others may read, rename and delete it
+/// meanwhile, but not write to it.
+fn open_data(path: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+        .custom_flags(NO_FOLLOW)
+        .open(path)
+}
+
+/// Checks a local file through one data handle, so the stamp, architecture
+/// and version details all come from the same file.
+fn inspect(path: &str) -> Result<Observation, Reason> {
+    let file = open_data(path).map_err(|e| classify(Op::DataOpen, &e))?;
+    observe(&file, |file| Stamp::read(file))
+}
+
+/// Reads the stamp of `file`, its image, then its stamp again, failing if
+/// the two stamps differ.
+fn observe<F: Read + Seek>(
+    mut file: F,
+    mut stamp: impl FnMut(&F) -> Result<Stamp, Reason>,
+) -> Result<Observation, Reason> {
+    let before = stamp(&file)?;
+    let image = pe::read(&mut file, before.size).map_err(fault_reason)?;
+    if stamp(&file)? != before {
+        return Err(Reason::Changed);
     }
-    metadata
-}
-
-/// Inspects a local file, or returns why its PE header cannot be read.
-/// Missing or malformed version resource parts are left as `None`.
-fn inspect(path: &str) -> Result<Metadata, Reason> {
-    let file = File::open(path).map_err(|e| classify(Op::DataOpen, &e))?;
-    let machine = pe_machine(file)?;
-    Ok(Metadata {
-        arch: Some(machine_name(machine)),
-        ..version_info(path)
+    let incomplete = image.version.is_none();
+    let pe::Version {
+        product,
+        company,
+        product_version,
+        file_version,
+    } = image.version.unwrap_or_default();
+    Ok(Observation {
+        stamp: before,
+        metadata: Metadata {
+            arch: Some(machine_name(image.machine)),
+            product,
+            company,
+            product_version,
+            file_version,
+        },
+        incomplete,
     })
 }
 
@@ -434,6 +332,8 @@ pub struct Launch {
     pub path: String,
     pub metadata: Metadata,
     pub change: Change,
+    /// The version details could not be read completely and are left out.
+    pub incomplete: bool,
 }
 
 /// Identifies one version of a file; any difference in any part, including a
@@ -458,20 +358,27 @@ struct Stamp {
 }
 
 impl Stamp {
-    /// Reads the file's attributes, ID and USN through one handle opened
-    /// without following a final reparse point and without read access to
-    /// its data. Nothing is written and the change journal is only queried.
-    /// Fails for anything other than a regular file, including a directory
-    /// (which this open refuses) and a symbolic link (which it does not follow).
+    /// Probes a path through a handle opened without following a final
+    /// reparse point and without read access to its data, and closed at once.
+    /// The probe only decides whether the file needs a check; a directory is
+    /// refused by this open.
     fn of(path: &str) -> Result<Self, Reason> {
         let file = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES.0)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .custom_flags(NO_FOLLOW)
             .open(path)
             .map_err(|e| classify(Op::AttributeOpen, &e))?;
+        Self::read(&file)
+    }
+
+    /// Reads the attributes, ID and USN of an open file. Nothing is written
+    /// and the change journal is only queried. Fails for anything other than
+    /// a regular file whose content may be read, including a symbolic link,
+    /// which this module's opens do not follow.
+    fn read(file: &File) -> Result<Self, Reason> {
         let info = file.metadata().map_err(|e| classify(Op::Metadata, &e))?;
-        if !info.is_file() {
+        if !info.is_file() || info.file_attributes() & SKIPPED != 0 {
             return Err(Reason::Unsupported);
         }
         let handle = HANDLE(file.as_raw_handle());
@@ -604,38 +511,45 @@ struct Inventory {
 
 impl Inventory {
     /// Inspects a new or changed file and records it. Returns `Ok(None)` for
-    /// an unchanged repeat. When the file cannot be inspected, returns why
-    /// without recording anything, so a passing failure never resets the path
-    /// and a later sighting tries again. Once full, tracked paths are still
-    /// updated, but other paths are only reported as uncached and never stored.
+    /// an unchanged repeat. The `probe` stamp only decides whether to inspect;
+    /// what is compared and recorded is the stamp of the file inspected, so a
+    /// file that turns out to be the one already recorded stays silent. When
+    /// the file cannot be inspected, returns why without recording anything,
+    /// so a passing failure never resets the path and a later sighting tries
+    /// again. Once full, tracked paths are still updated, but other paths are
+    /// only reported as uncached and never stored.
     fn record(
         &mut self,
         path: &str,
-        stamp: Stamp,
-        inspect: impl FnOnce() -> Result<Metadata, Reason>,
-    ) -> Result<Option<(Metadata, Change)>, Reason> {
+        probe: Stamp,
+        inspect: impl FnOnce() -> Result<Observation, Reason>,
+    ) -> Result<Option<(Observation, Change)>, Reason> {
         let key = path.to_lowercase();
-        let tracked = match self.seen.get(&key) {
-            Some(seen) if seen.stamp == stamp => return Ok(None),
+        let known = self.seen.get(&key).map(|seen| seen.stamp);
+        if known == Some(probe) {
+            return Ok(None);
+        }
+        let found = inspect()?;
+        let tracked = match known {
+            Some(stamp) if stamp == found.stamp => return Ok(None),
             Some(_) => true,
             None => self.seen.len() < MAX_INVENTORY,
         };
-        let metadata = inspect()?;
         if !tracked {
-            return Ok(Some((metadata, Change::Uncached)));
+            return Ok(Some((found, Change::Uncached)));
         }
         let seen = Seen {
-            stamp,
-            file_version: metadata.file_version.clone(),
+            stamp: found.stamp,
+            file_version: found.metadata.file_version.clone(),
         };
         let change = match self.seen.insert(key, seen) {
             Some(previous) => Change::Changed {
                 old: previous.file_version,
-                new: metadata.file_version.clone(),
+                new: found.metadata.file_version.clone(),
             },
             None => Change::New,
         };
-        Ok(Some((metadata, change)))
+        Ok(Some((found, change)))
     }
 
     /// Returns true if `change` added the path that filled the inventory.
@@ -688,8 +602,15 @@ impl Inspector {
             return Ok(None);
         }
         let checked = Stamp::of(&path)
-            .and_then(|stamp| self.inventory.record(&path, stamp, || inspect(&path)));
-        let (metadata, change) = match checked {
+            .and_then(|probe| self.inventory.record(&path, probe, || inspect(&path)));
+        let (
+            Observation {
+                metadata,
+                incomplete,
+                ..
+            },
+            change,
+        ) = match checked {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(reason) => return Err(Failure { path, reason }),
@@ -705,6 +626,7 @@ impl Inspector {
             path,
             metadata,
             change,
+            incomplete,
         }))
     }
 }
@@ -712,7 +634,11 @@ impl Inspector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Cursor, path::PathBuf};
+    use std::{
+        io::{Cursor, SeekFrom},
+        path::PathBuf,
+    };
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, SetFileAttributesW};
 
     fn devices() -> Devices {
         Devices {
@@ -803,39 +729,35 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn parses_pe_machine_and_rejects_malformed_headers() {
-        assert_eq!(pe_machine(Cursor::new(pe(0x8664, 0x80))), Ok(0x8664));
-        assert_eq!(pe_machine(Cursor::new(pe(0xaa64, 0x40))), Ok(0xaa64));
-        let mut not_mz = pe(0x14c, 0x80);
-        not_mz[0] = b'X';
-        assert_eq!(pe_machine(Cursor::new(not_mz)), Err(Reason::Header));
-        let mut bad_signature = pe(0x14c, 0x80);
-        bad_signature[0x80] = b'X';
-        assert_eq!(pe_machine(Cursor::new(bad_signature)), Err(Reason::Header));
-        let mut truncated = pe(0x14c, 0x80);
-        truncated.truncate(0x83);
-        assert_eq!(pe_machine(Cursor::new(truncated)), Err(Reason::Header));
-        let mut inside_dos_header = pe(0x14c, 0x80);
-        inside_dos_header[0x3c..0x40].copy_from_slice(&8u32.to_le_bytes());
-        assert_eq!(
-            pe_machine(Cursor::new(inside_dos_header)),
-            Err(Reason::Header)
-        );
-        let mut far = pe(0x14c, 0x80);
-        far[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(pe_machine(Cursor::new(far)), Err(Reason::Header));
-        assert_eq!(pe_machine(Cursor::new(b"MZ")), Err(Reason::Header));
-        assert_eq!(machine_name(0x14c), "x86");
-        assert_eq!(machine_name(0x1234), "0x1234");
+    /// Reads the machine field of an image in memory.
+    fn pe_machine(bytes: impl AsRef<[u8]>) -> Result<u16, Reason> {
+        let bytes = bytes.as_ref();
+        let image = pe::read(Cursor::new(bytes), bytes.len() as u64).map_err(fault_reason)?;
+        Ok(image.machine)
     }
 
     #[test]
-    fn cleans_untrusted_text() {
-        assert_eq!(clean("  Contoso\0junk"), Some("Contoso".into()));
-        assert_eq!(clean("a\tb\u{1b}[31mc\n"), Some("a b [31mc".into()));
-        assert_eq!(clean(" \0 "), None);
-        assert_eq!(clean(&"x".repeat(1000)).unwrap().len(), MAX_TEXT);
+    fn parses_pe_machine_and_rejects_malformed_headers() {
+        assert_eq!(pe_machine(pe(0x8664, 0x80)), Ok(0x8664));
+        assert_eq!(pe_machine(pe(0xaa64, 0x40)), Ok(0xaa64));
+        let mut not_mz = pe(0x14c, 0x80);
+        not_mz[0] = b'X';
+        assert_eq!(pe_machine(not_mz), Err(Reason::Header));
+        let mut bad_signature = pe(0x14c, 0x80);
+        bad_signature[0x80] = b'X';
+        assert_eq!(pe_machine(bad_signature), Err(Reason::Header));
+        let mut truncated = pe(0x14c, 0x80);
+        truncated.truncate(0x83);
+        assert_eq!(pe_machine(truncated), Err(Reason::Header));
+        let mut inside_dos_header = pe(0x14c, 0x80);
+        inside_dos_header[0x3c..0x40].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(pe_machine(inside_dos_header), Err(Reason::Header));
+        let mut far = pe(0x14c, 0x80);
+        far[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(pe_machine(far), Err(Reason::Header));
+        assert_eq!(pe_machine(b"MZ"), Err(Reason::Header));
+        assert_eq!(machine_name(0x14c), "x86");
+        assert_eq!(machine_name(0x1234), "0x1234");
     }
 
     #[test]
@@ -844,7 +766,9 @@ mod tests {
             "{}\\System32\\cmd.exe",
             std::env::var("SystemRoot").unwrap()
         );
-        let metadata = inspect(&path).unwrap();
+        let found = inspect(&path).unwrap();
+        assert!(!found.incomplete);
+        let metadata = found.metadata;
         assert!(metadata.arch.is_some());
         assert_eq!(metadata.company.as_deref(), Some("Microsoft Corporation"));
         assert!(metadata.product.is_some());
@@ -855,7 +779,10 @@ mod tests {
     #[test]
     fn reads_architecture_of_unversioned_image() {
         let exe = std::env::current_exe().unwrap();
-        let metadata = inspect(exe.to_str().unwrap()).unwrap();
+        let found = inspect(exe.to_str().unwrap()).unwrap();
+        // An image without a version resource is a complete check.
+        assert!(!found.incomplete);
+        let metadata = found.metadata;
         let expected = if cfg!(target_arch = "x86_64") {
             "x64"
         } else if cfg!(target_arch = "aarch64") {
@@ -883,10 +810,16 @@ mod tests {
         let path = scratch("text.exe");
         std::fs::write(&path, "not an image").unwrap();
         assert_eq!(inspect(path.to_str().unwrap()), Err(Reason::Header));
+        // Six bytes from the PE signature through the machine field give
+        // the architecture, but the version check is incomplete.
         std::fs::write(&path, pe(0x14c, 0x80)).unwrap();
-        let metadata = inspect(path.to_str().unwrap()).unwrap();
-        assert_eq!(metadata.arch.as_deref(), Some("x86"));
-        assert_eq!(metadata.product, None);
+        let found = inspect(path.to_str().unwrap()).unwrap();
+        assert!(found.incomplete);
+        assert_eq!(found.metadata.arch.as_deref(), Some("x86"));
+        assert_eq!(found.metadata.product, None);
+        // One byte fewer fails.
+        std::fs::write(&path, &pe(0x14c, 0x80)[..0x85]).unwrap();
+        assert_eq!(inspect(path.to_str().unwrap()), Err(Reason::Header));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -899,23 +832,23 @@ mod tests {
         let cases = [
             (AttributeOpen, code(2), NotFound),
             (Metadata, code(3), NotFound),
-            (HeaderRead, code(2), NotFound),
+            (Read, code(2), NotFound),
             (AttributeOpen, code(5), AccessDenied),
             // A read or seek can fail after a successful open.
-            (HeaderRead, code(5), AccessDenied),
+            (Read, code(5), AccessDenied),
             (Seek, code(5), AccessDenied),
             (DataOpen, code(32), InUse),
-            (HeaderRead, code(33), InUse),
+            (Read, code(33), InUse),
             (DataOpen, code(23), Unreadable),
-            (HeaderRead, code(30), Unreadable),
-            (HeaderRead, eof(), Header),
-            (HeaderRead, code(38), Header),
+            (Read, code(30), Unreadable),
+            (Read, eof(), Header),
+            (Read, code(38), Header),
             (Seek, eof(), Unreadable),
             (DataOpen, code(38), Unknown),
             // Remaining errors, with or without a Windows code.
-            (HeaderRead, code(1234), Unreadable),
+            (Read, code(1234), Unreadable),
             (Seek, io::Error::other("x"), Unreadable),
-            (HeaderRead, io::Error::other("x"), Unreadable),
+            (Read, io::Error::other("x"), Unreadable),
             (AttributeOpen, code(1234), Unknown),
             (Metadata, io::Error::other("x"), Unknown),
             (DataOpen, eof(), Unknown),
@@ -942,9 +875,14 @@ mod tests {
 
     #[test]
     fn header_read_errors_keep_their_reason() {
-        assert_eq!(pe_machine(Failing(5)), Err(Reason::AccessDenied));
-        assert_eq!(pe_machine(Failing(33)), Err(Reason::InUse));
-        assert_eq!(pe_machine(Failing(1234)), Err(Reason::Unreadable));
+        let reason = |code| {
+            pe::read(Failing(code), 1 << 20)
+                .map(|_| ())
+                .map_err(fault_reason)
+        };
+        assert_eq!(reason(5), Err(Reason::AccessDenied));
+        assert_eq!(reason(33), Err(Reason::InUse));
+        assert_eq!(reason(1234), Err(Reason::Unreadable));
     }
 
     #[test]
@@ -965,6 +903,7 @@ mod tests {
         match std::os::windows::fs::symlink_file(&target, &link) {
             Ok(()) => {
                 assert_eq!(Stamp::of(link.to_str().unwrap()), Err(Reason::Unsupported));
+                assert_eq!(inspect(link.to_str().unwrap()), Err(Reason::Unsupported));
                 std::fs::remove_file(&link).unwrap();
             }
             // Missing privilege or a filesystem without symlink support.
@@ -972,6 +911,15 @@ mod tests {
             Err(e) => panic!("could not create the test symlink: {e}"),
         }
         std::fs::remove_file(&target).unwrap();
+    }
+
+    /// A complete check that read `metadata` from a file with `stamp`.
+    fn checked(stamp: Stamp, metadata: Metadata) -> Result<Observation, Reason> {
+        Ok(Observation {
+            stamp,
+            metadata,
+            incomplete: false,
+        })
     }
 
     fn version(file_version: &str) -> Metadata {
@@ -1072,7 +1020,7 @@ mod tests {
         let mut inventory = Inventory::default();
         let stamp = Stamp::of(name).unwrap();
         let (_, change) = inventory
-            .record(name, stamp, || Ok(version("1")))
+            .record(name, stamp, || checked(stamp, version("1")))
             .unwrap()
             .unwrap();
         assert_eq!(change, Change::New);
@@ -1101,7 +1049,7 @@ mod tests {
         let expected = (rewritten != stamp).then(|| changed("1", "2"));
         assert_eq!(
             inventory
-                .record(name, rewritten, || Ok(version("2")))
+                .record(name, rewritten, || checked(rewritten, version("2")))
                 .unwrap()
                 .map(|(_, change)| change),
             expected
@@ -1123,7 +1071,7 @@ mod tests {
         }
         assert_eq!(
             inventory
-                .record(name, replaced, || Ok(version("3")))
+                .record(name, replaced, || checked(replaced, version("3")))
                 .unwrap()
                 .map(|(_, change)| change),
             (replaced != rewritten).then(|| changed(last, "3"))
@@ -1174,10 +1122,12 @@ mod tests {
         ];
         for variant in variants {
             let mut inventory = Inventory::default();
-            inventory.record("a", base, || Ok(version("1"))).unwrap();
+            inventory
+                .record("a", base, || checked(base, version("1")))
+                .unwrap();
             assert_eq!(
                 inventory
-                    .record("a", variant, || Ok(version("1")))
+                    .record("a", variant, || checked(variant, version("1")))
                     .unwrap()
                     .unwrap()
                     .1,
@@ -1186,7 +1136,7 @@ mod tests {
             // The reverse transition, such as a journal becoming available, too.
             assert_eq!(
                 inventory
-                    .record("a", base, || Ok(version("1")))
+                    .record("a", base, || checked(base, version("1")))
                     .unwrap()
                     .unwrap()
                     .1,
@@ -1206,13 +1156,15 @@ mod tests {
         };
         let mut inventory = Inventory::default();
         let (_, change) = inventory
-            .record("a", weak, || Ok(version("1")))
+            .record("a", weak, || checked(weak, version("1")))
             .unwrap()
             .unwrap();
         assert_eq!(change, Change::New);
         assert_eq!(inventory.record("a", weak, || unreachable!()), Ok(None));
         let (_, change) = inventory
-            .record("a", Stamp { size: 2, ..weak }, || Ok(version("2")))
+            .record("a", Stamp { size: 2, ..weak }, || {
+                checked(Stamp { size: 2, ..weak }, version("2"))
+            })
             .unwrap()
             .unwrap();
         assert_eq!(change, changed("1", "2"));
@@ -1223,7 +1175,7 @@ mod tests {
         };
         let mut inventory = Inventory::default();
         inventory
-            .record("b", unjournaled, || Ok(version("1")))
+            .record("b", unjournaled, || checked(unjournaled, version("1")))
             .unwrap();
         assert_eq!(
             inventory.record("b", unjournaled, || unreachable!()),
@@ -1235,7 +1187,7 @@ mod tests {
         };
         assert_eq!(
             inventory
-                .record("b", moved, || Ok(version("1")))
+                .record("b", moved, || checked(moved, version("1")))
                 .unwrap()
                 .unwrap()
                 .1,
@@ -1260,10 +1212,12 @@ mod tests {
         let mut inventory = Inventory::default();
         let mut loads = 0;
         let mut record = |inventory: &mut Inventory, key: &str| {
-            inventory.record(key, Stamp::of(key)?, || {
+            let stamp = Stamp::of(key)?;
+            let found = inventory.record(key, stamp, || {
                 loads += 1;
-                Ok(version(&format!("{loads}.0")))
-            })
+                checked(stamp, version(&format!("{loads}.0")))
+            })?;
+            Ok(found.map(|(found, change)| (found.metadata, change)))
         };
         assert_eq!(
             record(&mut inventory, name),
@@ -1305,7 +1259,7 @@ mod tests {
         assert!(inventory.seen.is_empty());
         // A path that failed once is still new when it can be read.
         let (_, change) = inventory
-            .record("a", stamp(1), || Ok(version("1")))
+            .record("a", stamp(1), || checked(stamp(1), version("1")))
             .unwrap()
             .unwrap();
         assert_eq!(change, Change::New);
@@ -1317,20 +1271,192 @@ mod tests {
         assert_eq!(inventory.record("a", stamp(1), || unreachable!()), Ok(None));
         // The failed reads did not replace the recorded version.
         let (_, change) = inventory
-            .record("a", stamp(2), || Ok(version("2")))
+            .record("a", stamp(2), || checked(stamp(2), version("2")))
             .unwrap()
             .unwrap();
         assert_eq!(change, changed("1", "2"));
         assert_eq!(inventory.record("a", stamp(2), || unreachable!()), Ok(None));
     }
 
+    /// A check from a file with `stamp` whose version details are incomplete.
+    fn partial(stamp: Stamp) -> Result<Observation, Reason> {
+        Ok(Observation {
+            stamp,
+            metadata: Metadata {
+                arch: Some("x64".into()),
+                ..Default::default()
+            },
+            incomplete: true,
+        })
+    }
+
+    #[test]
+    fn observes_stamp_and_image_through_one_file() {
+        let image = pe(0x8664, 0x80);
+        let len = image.len() as u64;
+        let sized = |size| Stamp { size, ..stamp(1) };
+        let found = observe(Cursor::new(&image), |_| Ok(sized(len))).unwrap();
+        assert_eq!(found.stamp, sized(len));
+        assert!(found.incomplete);
+        assert_eq!(found.metadata.arch.as_deref(), Some("x64"));
+        // A stamp that changes during the read fails the check, as does a
+        // file that ends before its recorded size.
+        let moved = Stamp {
+            usn: Some(2),
+            ..sized(len)
+        };
+        let mut stamps = [sized(len), moved].into_iter();
+        assert_eq!(
+            observe(Cursor::new(&image), |_| Ok(stamps.next().unwrap())),
+            Err(Reason::Changed)
+        );
+        assert_eq!(
+            observe(Cursor::new(&image), |_| Ok(sized(len + 100))),
+            Err(Reason::Changed)
+        );
+        // A file that becomes unsupported, or whose header is rejected, fails.
+        let mut stamps = [Ok(sized(len)), Err(Reason::Unsupported)].into_iter();
+        assert_eq!(
+            observe(Cursor::new(&image), |_| stamps.next().unwrap()),
+            Err(Reason::Unsupported)
+        );
+        let mut text = image.clone();
+        text[0] = b'X';
+        assert_eq!(
+            observe(Cursor::new(&text), |_| Ok(sized(len))),
+            Err(Reason::Header)
+        );
+    }
+
+    #[test]
+    fn records_the_stamp_of_the_file_read_not_the_probe() {
+        let mut inventory = Inventory::default();
+        // The name led to another file by the time it was opened: that file is recorded.
+        let (found, change) = inventory
+            .record("a", stamp(1), || checked(stamp(2), version("2")))
+            .unwrap()
+            .unwrap();
+        assert_eq!((found.stamp, change), (stamp(2), Change::New));
+        assert_eq!(inventory.record("a", stamp(2), || unreachable!()), Ok(None));
+        // A probe that differs, followed by a read of the recorded file, stays silent.
+        assert_eq!(
+            inventory.record("a", stamp(1), || checked(stamp(2), version("2"))),
+            Ok(None)
+        );
+        assert_eq!(
+            inventory
+                .record("a", stamp(1), || checked(stamp(3), version("3")))
+                .unwrap()
+                .unwrap()
+                .1,
+            changed("2", "3")
+        );
+    }
+
+    #[test]
+    fn incomplete_versions_are_reported_and_recorded_without_old_details() {
+        let mut inventory = Inventory::default();
+        inventory
+            .record("a", stamp(1), || checked(stamp(1), version("1")))
+            .unwrap();
+        // A changed file is reported even if its version cannot be read
+        // completely, and the old version is never carried over.
+        let (found, change) = inventory
+            .record("a", stamp(2), || partial(stamp(2)))
+            .unwrap()
+            .unwrap();
+        assert!(found.incomplete);
+        assert_eq!(found.metadata.arch.as_deref(), Some("x64"));
+        assert_eq!(found.metadata.file_version, None);
+        assert_eq!(
+            change,
+            Change::Changed {
+                old: Some("1".into()),
+                new: None
+            }
+        );
+        assert_eq!(inventory.record("a", stamp(2), || unreachable!()), Ok(None));
+        // A failed check keeps the last record.
+        assert_eq!(
+            inventory.record("a", stamp(3), || Err(Reason::Changed)),
+            Err(Reason::Changed)
+        );
+        assert_eq!(inventory.record("a", stamp(2), || unreachable!()), Ok(None));
+        // A later change recovers the version.
+        let (found, change) = inventory
+            .record("a", stamp(3), || checked(stamp(3), version("3")))
+            .unwrap()
+            .unwrap();
+        assert!(!found.incomplete);
+        assert_eq!(
+            change,
+            Change::Changed {
+                old: None,
+                new: Some("3".into())
+            }
+        );
+        // A new path is reported even when incomplete.
+        let (found, change) = inventory
+            .record("b", stamp(1), || partial(stamp(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!((found.incomplete, change), (true, Change::New));
+    }
+
+    #[test]
+    fn data_handle_refuses_writers_but_not_renames() {
+        let path = scratch("held.exe");
+        let moved = scratch("held-moved.exe");
+        let _ = std::fs::remove_file(&moved);
+        std::fs::write(&path, pe(0x8664, 0x80)).unwrap();
+        let name = path.to_str().unwrap();
+        // An open writer makes the check fail as in use until it is closed.
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(inspect(name), Err(Reason::InUse));
+        drop(writer);
+        assert!(inspect(name).is_ok());
+        // While the data handle is open, writers are refused but the name
+        // can move, and the handle still reads the file it opened.
+        let held = open_data(name).unwrap();
+        let before = Stamp::read(&held).unwrap();
+        let refused = OpenOptions::new().write(true).open(&path).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(32));
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        // The rename moves the USN but not the file ID.
+        let found = observe(&held, |file| Stamp::read(file)).unwrap();
+        assert_eq!(
+            (found.stamp.file, found.stamp.size),
+            (before.file, before.size)
+        );
+        assert_eq!(found.metadata.arch.as_deref(), Some("x64"));
+        drop(held);
+        std::fs::write(&moved, "rewritten").unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn offline_files_are_never_read() {
+        let path = scratch("offline.exe");
+        std::fs::write(&path, pe(0x8664, 0x80)).unwrap();
+        let name = path.to_str().unwrap();
+        let set = |attributes| unsafe { SetFileAttributesW(&HSTRING::from(name), attributes) };
+        set(FILE_ATTRIBUTE_OFFLINE).unwrap();
+        assert_eq!(Stamp::of(name), Err(Reason::Unsupported));
+        assert_eq!(inspect(name), Err(Reason::Unsupported));
+        set(FILE_ATTRIBUTE_NORMAL).unwrap();
+        assert!(inspect(name).is_ok());
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn inventory_without_versions_still_reports_changes() {
         let mut inventory = Inventory::default();
-        let unversioned = || Ok(Metadata::default());
+        let unversioned = |stamp| move || checked(stamp, Metadata::default());
         assert_eq!(
             inventory
-                .record("a", stamp(1), unversioned)
+                .record("a", stamp(1), unversioned(stamp(1)))
                 .unwrap()
                 .unwrap()
                 .1,
@@ -1338,7 +1464,7 @@ mod tests {
         );
         assert_eq!(
             inventory
-                .record("a", stamp(2), unversioned)
+                .record("a", stamp(2), unversioned(stamp(2)))
                 .unwrap()
                 .unwrap()
                 .1,
@@ -1355,7 +1481,7 @@ mod tests {
         let mut warnings = 0;
         let mut record = |inventory: &mut Inventory, path: &str, stamp, version: &str| {
             let (_, change) = inventory
-                .record(path, stamp, || Ok(self::version(version)))
+                .record(path, stamp, || checked(stamp, self::version(version)))
                 .unwrap()?;
             warnings += usize::from(inventory.filled_by(&change));
             Some(change)
@@ -1388,6 +1514,12 @@ mod tests {
             inventory.record("C:\\extra.exe", stamp(1), || Err(Reason::Header)),
             Err(Reason::Header)
         );
+        // An incomplete check of an untracked path is still reported.
+        let (found, change) = inventory
+            .record("C:\\extra.exe", stamp(1), || partial(stamp(1)))
+            .unwrap()
+            .unwrap();
+        assert_eq!((found.incomplete, change), (true, Change::Uncached));
         // Tracked paths still report and record changes while full.
         assert_eq!(
             record(&mut inventory, &paths[0], stamp(2), "2"),
