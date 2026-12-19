@@ -888,6 +888,7 @@ mod tests {
         fs::OpenOptions,
         io::{Cursor, SeekFrom},
         path::PathBuf,
+        sync::OnceLock,
     };
     use windows::{
         Wdk::Storage::FileSystem::RtlQueryThreadPlaceholderCompatibilityMode,
@@ -1218,7 +1219,7 @@ mod tests {
     fn walk_stops_at_marked_folders() {
         let dir = scratch("offline-dir");
         let file = dir.join("a.exe");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         std::fs::write(&file, pe(0x8664, 0x80)).unwrap();
         let name = file.to_str().unwrap();
         let set = |attributes| unsafe {
@@ -1235,13 +1236,14 @@ mod tests {
         assert!(inspector.inventory.seen.is_empty());
         set(FILE_ATTRIBUTE_NORMAL).unwrap();
         assert_eq!(inspector.lookup(name).unwrap().unwrap().change, Change::New);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
     fn walk_stops_at_linked_folders() {
         let real = scratch("link-real");
-        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir(&real).unwrap();
         std::fs::write(real.join("a.exe"), pe(0x8664, 0x80)).unwrap();
         let mut inspector = Inspector::default();
         assert!(
@@ -1254,7 +1256,6 @@ mod tests {
             (scratch("link-absolute"), real.clone()),
             (scratch("link-relative"), PathBuf::from("link-real")),
         ] {
-            let _ = std::fs::remove_dir(&link);
             match std::os::windows::fs::symlink_dir(&target, &link) {
                 Ok(()) => {
                     let name = link.join("a.exe");
@@ -1276,17 +1277,17 @@ mod tests {
             }
         }
         assert_eq!(inspector.inventory.seen.len(), 1);
-        std::fs::remove_dir_all(&real).unwrap();
+        std::fs::remove_file(real.join("a.exe")).unwrap();
+        std::fs::remove_dir(&real).unwrap();
     }
 
     #[test]
     fn held_parent_reads_the_file_it_found_after_a_rename() {
         let dir = scratch("renamed");
         let moved = scratch("renamed-away");
-        let _ = std::fs::remove_dir_all(&moved);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.exe"), pe(0x8664, 0x80)).unwrap();
         let file = dir.join("a.exe");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, pe(0x8664, 0x80)).unwrap();
         let name = file.to_str().unwrap();
         let target = target(name);
         let _exposed = Exposure::new().unwrap();
@@ -1294,14 +1295,16 @@ mod tests {
         // The checked folder moves and another takes its name.
         std::fs::rename(&dir, &moved).unwrap();
         std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("a.exe"), pe(0x14c, 0x80)).unwrap();
+        std::fs::write(&file, pe(0x14c, 0x80)).unwrap();
         let found = parent.inspect(target.file_name()).unwrap();
         assert_eq!(found.metadata.arch.as_deref(), Some("x64"));
         // A new walk finds the file now at the path.
         let found = inspect(name).unwrap();
         assert_eq!(found.metadata.arch.as_deref(), Some("x86"));
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::remove_dir_all(&moved).unwrap();
+        for dir in [&dir, &moved] {
+            std::fs::remove_file(dir.join("a.exe")).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+        }
     }
 
     #[test]
@@ -1346,12 +1349,25 @@ mod tests {
             panic!("{root}");
         };
         let native = format!("{device}{}", &path[2..]);
-        // The volume was on a letter that is absent now when the map was read.
-        let old = live.drives.iter().position(Option::is_none).unwrap();
+        // The volume was on another letter when the map was read. That letter
+        // must not map to the volume now; nothing is actually remapped.
+        let Some(old) = (0..26)
+            .filter(|&other| other != at)
+            .find(|&other| dos_device(letter(other)).as_deref() != Some(device.as_str()))
+        else {
+            eprintln!("skipped moved volume check without another letter to simulate");
+            return;
+        };
         let moved = format!("{}:{}", letter(old), &path[2..]);
+        // The stale map holds the volume only on the old letter.
         let mut stale = Devices::query();
-        stale.drives[at] = None;
-        stale.drives[old] = Some(Drive::Volume(device));
+        let volume = Some(Drive::Volume(device));
+        for drive in &mut stale.drives {
+            if *drive == volume {
+                *drive = None;
+            }
+        }
+        stale.drives[old] = volume;
         let mut inspector = Inspector {
             devices: stale,
             ..Inspector::default()
@@ -1377,7 +1393,6 @@ mod tests {
     fn hard_links_are_inventoried_per_path() {
         let path = scratch("hard-a.exe");
         let link = scratch("hard-b.exe");
-        let _ = std::fs::remove_file(&link);
         std::fs::write(&path, pe(0x8664, 0x80)).unwrap();
         std::fs::hard_link(&path, &link).unwrap();
         let mut inspector = Inspector::default();
@@ -1487,10 +1502,24 @@ mod tests {
         assert_eq!(metadata.product, None);
     }
 
+    /// A path in a temp folder this test process created and alone owns, so
+    /// fixtures never open or remove anything that was already there.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("stillwatch-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(name)
+        static ROOT: OnceLock<PathBuf> = OnceLock::new();
+        ROOT.get_or_init(|| {
+            let temp = std::env::temp_dir();
+            let id = std::process::id();
+            for n in 0..64 {
+                let dir = temp.join(format!("stillwatch-test-{id}-{n}"));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return dir,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => panic!("could not create a scratch folder: {e}"),
+                }
+            }
+            panic!("no free scratch folder name");
+        })
+        .join(name)
     }
 
     #[test]
