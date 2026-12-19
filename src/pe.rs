@@ -132,15 +132,12 @@ impl<R: Read + Seek> Source<R> {
     /// budgets are incomplete; failed seeks and reads, and an end of file
     /// before the recorded length, are faults.
     fn fetch(&mut self, offset: u64, buf: &mut [u8]) -> Step<()> {
-        if self.fill(offset, buf)? < buf.len() {
-            return incomplete();
-        }
-        Ok(())
+        self.fill(offset, buf, buf.len()).map(drop)
     }
 
-    /// Like `fetch`, but returns how many bytes were filled when the read
-    /// call budget runs out part way.
-    fn fill(&mut self, offset: u64, buf: &mut [u8]) -> Step<usize> {
+    /// Like `fetch`, but when the read call budget runs out after at least
+    /// `least` bytes, returns how many were filled.
+    fn fill(&mut self, offset: u64, buf: &mut [u8], least: usize) -> Step<usize> {
         let count = need(u64::try_from(buf.len()).ok())?;
         if count == 0 {
             return Ok(0);
@@ -170,13 +167,11 @@ impl<R: Read + Seek> Source<R> {
                 Err(error) => return Err(Fault::Read(error).into()),
             }
         }
+        if filled < least {
+            return incomplete();
+        }
         Ok(filled)
     }
-}
-
-/// The read call budget ran out before the machine field.
-fn exhausted() -> Fault {
-    Fault::Read(io::Error::other("too many short or interrupted reads"))
 }
 
 /// Reads the machine field and, when possible, the embedded version of the
@@ -196,7 +191,7 @@ pub fn read(reader: impl Read + Seek, len: u64) -> Result<Image, Fault> {
     };
     // Ranges are checked first, so only the read budget is left to stop here.
     let required = |stop: Stop| match stop {
-        Stop::Incomplete => exhausted(),
+        Stop::Incomplete => Fault::Read(io::Error::other("too many short or interrupted reads")),
         Stop::Fault(fault) => fault,
     };
     let mut dos = [0u8; 64];
@@ -223,10 +218,7 @@ pub fn read(reader: impl Read + Seek, len: u64) -> Result<Image, Fault> {
         .get_mut(..usize::try_from(available).map_err(|_| Fault::Header)?)
         .ok_or(Fault::Header)?;
     // Running out of read calls after the machine field still leaves it observed.
-    let filled = source.fill(offset, head).map_err(required)?;
-    if filled < 6 {
-        return Err(exhausted());
-    }
+    let filled = source.fill(offset, head, 6).map_err(required)?;
     if !coff.starts_with(b"PE\0\0") {
         return Err(Fault::Header);
     }
@@ -781,9 +773,7 @@ mod tests {
                         out.extend((payload.len() as u32).to_le_bytes());
                         out.extend([0u8; 8]);
                         out.extend(payload);
-                        while !out.len().is_multiple_of(4) {
-                            out.push(0);
-                        }
+                        pad(out);
                     }
                 }
             }
