@@ -78,10 +78,12 @@ fn under<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 fn dos_device(letter: char) -> Option<String> {
     let mut target = [0u16; MAX_PATH_UNITS];
     let len = unsafe { QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut target)) };
-    let first = target.get(..len as usize)?.split(|&c| c == 0).next()?;
-    (!first.is_empty())
-        .then(|| String::from_utf16(first).ok())
-        .flatten()
+    let first = target
+        .get(..len as usize)?
+        .split(|&c| c == 0)
+        .next()
+        .filter(|first| !first.is_empty())?;
+    String::from_utf16(first).ok()
 }
 
 /// Returns the Windows folder, such as `C:\Windows`, without consulting the
@@ -342,10 +344,9 @@ impl Folder {
 
     /// Opens the file `name` in this folder.
     fn file(&self, name: &str, kind: Open) -> Result<File, Reason> {
-        let op = if kind == Open::Data {
-            Op::DataOpen
-        } else {
-            Op::AttributeOpen
+        let op = match kind {
+            Open::Data => Op::DataOpen,
+            Open::Probe | Open::Folder => Op::AttributeOpen,
         };
         native::open(Some(self.0.as_handle()), name, kind)
             .map(File::from)
