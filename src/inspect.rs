@@ -525,12 +525,13 @@ impl Inventory {
         inspect: impl FnOnce() -> Result<Observation, Reason>,
     ) -> Result<Option<(Observation, Change)>, Reason> {
         let key = path.to_lowercase();
-        if self.seen.get(&key).is_some_and(|seen| seen.stamp == probe) {
+        let known = self.seen.get(&key).map(|seen| seen.stamp);
+        if known == Some(probe) {
             return Ok(None);
         }
         let found = inspect()?;
-        let tracked = match self.seen.get(&key) {
-            Some(seen) if seen.stamp == found.stamp => return Ok(None),
+        let tracked = match known {
+            Some(stamp) if stamp == found.stamp => return Ok(None),
             Some(_) => true,
             None => self.seen.len() < MAX_INVENTORY,
         };

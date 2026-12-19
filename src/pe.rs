@@ -526,7 +526,7 @@ enum Field {
 /// A string table's key and fields.
 struct Table {
     key: Range<usize>,
-    /// The table declares a value of its own, which a table never has.
+    /// The table declares a value of its own.
     valued: bool,
     fields: [Field; 4],
 }
@@ -556,13 +556,9 @@ fn parse(block: &[u8]) -> Step<Version> {
     let mut translations: Option<&[u8]> = None;
     let mut at = root.children.start;
     while let Some(group) = tree.next(&mut at, root.children.end)? {
-        let string_info = tree.key_is(&group.key, "StringFileInfo");
         // A group's value would hide its children, so groups have none.
-        if group.declared != 0 && (string_info || tree.key_is(&group.key, "VarFileInfo")) {
-            return incomplete();
-        }
-        if string_info {
-            if tables.is_some() {
+        if tree.key_is(&group.key, "StringFileInfo") {
+            if tables.is_some() || group.declared != 0 {
                 return incomplete();
             }
             let mut found = Vec::new();
@@ -586,7 +582,7 @@ fn parse(block: &[u8]) -> Step<Version> {
             }
             tables = Some(found);
         } else if tree.key_is(&group.key, "VarFileInfo") {
-            if variables {
+            if variables || group.declared != 0 {
                 return incomplete();
             }
             variables = true;
@@ -596,7 +592,7 @@ fn parse(block: &[u8]) -> Step<Version> {
                     let value = need(block.get(variable.value))?;
                     if translations.is_some()
                         || !value.len().is_multiple_of(4)
-                        || !(value.is_empty() || variable.binary)
+                        || (!value.is_empty() && !variable.binary)
                     {
                         return incomplete();
                     }
