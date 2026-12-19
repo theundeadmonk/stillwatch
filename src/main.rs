@@ -6,10 +6,11 @@ mod pe;
 mod processes;
 
 use failures::Failures;
-use inspect::{Change, Failure, Inspector, Launch, Metadata, Reason};
+use inspect::{Change, Failure, Inspector, Launch, Metadata, Mode, Reason, Sighting};
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
 use std::{
     cell::RefCell,
+    ffi::OsString,
     io::{self, Write},
     time::Instant,
 };
@@ -28,10 +29,18 @@ const PROCESS: u64 = 0x10;
 /// Shared by the main thread, the console control handler and the callback.
 static LIFECYCLE: Lifecycle<Etw> = Lifecycle::new(Etw);
 
+const USAGE: &str = "Stillwatch: unsupported arguments.\n\
+                     Usage: stillwatch.exe [--paths-only]\n  \
+                     --paths-only  Report executable paths without opening the files.\n";
+
+const PATHS_ONLY_NOTICE: &str = "Stillwatch: paths-only mode. Executable files are not opened, \
+                                 so file inspection and change detection are off.\n";
+
 thread_local! {
     // The startup snapshot and ProcessTrace both run on the thread that calls
-    // ProcessTrace, so no locking is needed. The inspector is created on first use.
-    static INSPECTOR: RefCell<Inspector> = RefCell::new(Inspector::default());
+    // ProcessTrace, so no locking is needed. Main installs the one inspector
+    // of the chosen mode on this thread before listening starts.
+    static INSPECTOR: RefCell<Option<Inspector>> = const { RefCell::new(None) };
     // Failed checks reported on the same thread, summarized when watch returns.
     static FAILURES: RefCell<Failures> = RefCell::default();
 }
@@ -140,17 +149,66 @@ fn image_name(buffer: &[u16]) -> Option<String> {
     String::from_utf16(&buffer[..end]).ok()
 }
 
-/// Prints a process if its executable is new or changed, or a sampled
-/// warning to stderr if it could not be checked. A printed process whose
-/// version details are incomplete is followed by a sampled diagnostic.
-/// Stops listening if stdout is closed.
+/// Prints a process if its executable is new or changed, or in paths-only
+/// mode if its path is new, or a sampled warning to stderr if it could not be
+/// checked. A printed process whose version details are incomplete is
+/// followed by a sampled diagnostic. Stops listening if stdout is closed.
 fn report(pid: u32, native: &str) {
-    let found = INSPECTOR.with_borrow_mut(|inspector| inspector.lookup(native));
+    deliver(&LIFECYCLE, &mut io::stdout(), pid, native);
+}
+
+/// Reports through this thread's inspector to `out`, cancelling `lifecycle`
+/// if `out` fails. Without an installed inspector nothing is looked up or
+/// written, and listening is cancelled: there is no fallback mode.
+fn deliver<C: Cleanup>(lifecycle: &Lifecycle<C>, out: &mut impl Write, pid: u32, native: &str) {
+    let found =
+        INSPECTOR.with_borrow_mut(|slot| slot.as_mut().map(|inspector| inspector.lookup(native)));
+    let Some(found) = found else {
+        lifecycle.cancel();
+        return;
+    };
     // Inspection can be slow, so check again before printing.
-    if LIFECYCLE.cancelled() {
+    if lifecycle.cancelled() {
         return;
     }
-    // Only new and changed local executables are reported.
+    let sighting = match found {
+        Ok(Some(sighting)) => sighting,
+        Ok(None) => return,
+        Err(Failure { path, reason }) => {
+            warn(pid, &path, reason);
+            return;
+        }
+    };
+    // Never panic across the native callback if stdout is closed.
+    if writeln!(out, "{}", row(pid, &sighting)).is_err() {
+        lifecycle.cancel();
+        return;
+    }
+    if let Sighting::Launch(Launch {
+        path,
+        incomplete: true,
+        ..
+    }) = &sighting
+        && !lifecycle.cancelled()
+    {
+        warn(pid, path, Reason::Incomplete);
+    }
+}
+
+/// One tab-separated output line of nine fields, without a line break.
+fn row(pid: u32, sighting: &Sighting) -> String {
+    let launch = match sighting {
+        Sighting::Launch(launch) => launch,
+        Sighting::Path { path, cached } => {
+            let name = path.rsplit('\\').next().unwrap_or_default();
+            let uncached = if *cached { "" } else { " uncached" };
+            return format!(
+                "{pid}\t{}\t{}\t-\t-\t-\t-\t-\tpath only{uncached}",
+                shown(name),
+                shown(path)
+            );
+        }
+    };
     let Launch {
         path,
         metadata:
@@ -162,19 +220,14 @@ fn report(pid: u32, native: &str) {
                 file_version,
             },
         change,
-        incomplete,
-    } = match found {
-        Ok(Some(launch)) => launch,
-        Ok(None) => return,
-        Err(Failure { path, reason }) => {
-            warn(pid, &path, reason);
-            return;
-        }
-    };
+        ..
+    } = launch;
     let name = path.rsplit('\\').next().unwrap_or_default();
     let field = |value: &str| value.replace(|c: char| c.is_control(), " ");
     // Metadata text is already cleaned and never empty.
-    let optional = |value: Option<String>| value.unwrap_or_else(|| "-".to_owned());
+    fn optional(value: &Option<String>) -> &str {
+        value.as_deref().unwrap_or("-")
+    }
     let change = match change {
         Change::New => "new".to_owned(),
         Change::Uncached => "uncached".to_owned(),
@@ -186,26 +239,38 @@ fn report(pid: u32, native: &str) {
             format!("changed {} -> {}", optional(old), optional(new))
         }
     };
-    let line = [
-        pid.to_string(),
+    format!(
+        "{pid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{change}",
         field(name),
-        field(&path),
+        field(path),
         optional(arch),
         optional(product),
         optional(company),
         optional(product_version),
         optional(file_version),
-        change,
-    ]
-    .join("\t");
-    // Never panic across the native callback if stdout is closed.
-    if writeln!(io::stdout(), "{line}").is_err() {
-        LIFECYCLE.cancel();
-        return;
-    }
-    if incomplete && !LIFECYCLE.cancelled() {
-        warn(pid, &path, Reason::Incomplete);
-    }
+    )
+}
+
+/// A path shown in paths-only mode, with each control character, line or
+/// paragraph separator and bidirectional control replaced by a space.
+fn shown(text: &str) -> String {
+    text.replace(hidden, " ")
+}
+
+/// True for a character never shown in a paths-only row: a control
+/// character, U+2028, U+2029 or a Unicode `Bidi_Control` character.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
 }
 
 /// Counts a failed or incomplete check and prints it if it is due as an
@@ -306,7 +371,46 @@ fn watch() -> Result<()> {
     result.and(LIFECYCLE.result())
 }
 
+/// Reads the command line: no arguments for full mode, or exactly
+/// `--paths-only`. Anything else, including a repeat, is refused.
+fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
+    let mut args = args.into_iter();
+    let mode = match args.next() {
+        None => Mode::Full,
+        Some(arg) if arg == "--paths-only" => Mode::PathsOnly,
+        Some(_) => return None,
+    };
+    args.next().is_none().then_some(mode)
+}
+
+/// Installs the session's only inspector on this thread. False if one is
+/// already installed, which is left as it is.
+fn install(inspector: Inspector) -> bool {
+    INSPECTOR.with_borrow_mut(|slot| {
+        let empty = slot.is_none();
+        if empty {
+            *slot = Some(inspector);
+        }
+        empty
+    })
+}
+
 fn main() -> std::process::ExitCode {
+    // Arguments are checked before the handler is registered or ETW is used.
+    let Some(mode) = parse(std::env::args_os().skip(1)) else {
+        let _ = io::stderr().write_all(USAGE.as_bytes());
+        return std::process::ExitCode::FAILURE;
+    };
+    if !install(Inspector::new(mode)) {
+        let _ = writeln!(
+            io::stderr(),
+            "Stillwatch: the inspector was already set up."
+        );
+        return std::process::ExitCode::FAILURE;
+    }
+    if mode == Mode::PathsOnly {
+        let _ = io::stderr().write_all(PATHS_ONLY_NOTICE.as_bytes());
+    }
     let result = watch();
     if let Some(summary) = FAILURES.with_borrow(Failures::summary) {
         let _ = io::stderr().write_all(summary.as_bytes());
@@ -336,6 +440,309 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::inspect::CHECKS;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+
+    /// Cleanup that touches no real ETW session, so tests never cancel the
+    /// shared listener.
+    struct NoEtw;
+
+    impl Cleanup for NoEtw {
+        fn close(&self, _: u64) -> WIN32_ERROR {
+            ERROR_SUCCESS
+        }
+        fn stop(&self, _: u64) -> WIN32_ERROR {
+            ERROR_SUCCESS
+        }
+    }
+
+    /// Runs `test` on a new thread, with an empty inspector slot and no failures.
+    fn fresh<T: Send>(test: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| scope.spawn(test).join().unwrap())
+    }
+
+    /// Output that is always closed.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn summary() -> Option<String> {
+        FAILURES.with_borrow(Failures::summary)
+    }
+
+    /// The drive path and NT name of a file that does not exist, on the
+    /// volume of this test's executable.
+    fn missing() -> (String, String) {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap().to_owned();
+        let mut native = None;
+        processes::for_each_running(|pid, name| {
+            let own = pid == std::process::id();
+            if own {
+                native = Some(name.to_owned());
+            }
+            !own
+        })
+        .unwrap();
+        let native = native.unwrap();
+        // The NT name ends with the drive path after its letter and colon.
+        let (drive, tail) = exe.split_at(2);
+        assert!(drive.ends_with(':'), "{exe}");
+        let device = native.strip_suffix(tail).expect(&native);
+        let rest = format!("\\stillwatch-missing-{}\\a.exe", std::process::id());
+        (format!("{drive}{rest}"), format!("{device}{rest}"))
+    }
+
+    #[test]
+    fn accepts_no_arguments_or_exactly_paths_only() {
+        let args = |args: &[&str]| parse(args.iter().map(OsString::from));
+        assert_eq!(args(&[]), Some(Mode::Full));
+        assert_eq!(args(&["--paths-only"]), Some(Mode::PathsOnly));
+        for refused in [
+            &["--paths-only", "--paths-only"][..],
+            &["--paths-only", "x"],
+            &["x", "--paths-only"],
+            &["--path-only"],
+            &["--PATHS-ONLY"],
+            &["--paths-only="],
+            &["--paths-only "],
+            &["-paths-only"],
+            &["paths-only"],
+            &[""],
+        ] {
+            assert_eq!(args(refused), None, "{refused:?}");
+        }
+        // A name that is not valid Unicode is refused, never repaired.
+        let mut units: Vec<u16> = "--paths-only".encode_utf16().collect();
+        units.push(0xd800);
+        assert_eq!(parse([OsString::from_wide(&units)]), None);
+        assert_eq!(parse([OsString::from_wide(&[0xd800])]), None);
+        assert!(USAGE.is_ascii() && !USAGE.contains("--path-only"));
+    }
+
+    #[test]
+    fn installs_one_inspector_and_never_replaces_it() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::PathsOnly)));
+            assert!(!install(Inspector::new(Mode::Full)));
+            // The first inspector stays in place.
+            let lifecycle = Lifecycle::new(NoEtw);
+            let (path, native) = missing();
+            let mut out = Vec::new();
+            deliver(&lifecycle, &mut out, 1, &native);
+            let expected = format!("1\ta.exe\t{path}\t-\t-\t-\t-\t-\tpath only\n");
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+            assert!(!lifecycle.cancelled());
+        });
+    }
+
+    #[test]
+    fn reporting_without_an_inspector_cancels_without_looking_up() {
+        fresh(|| {
+            let lifecycle = Lifecycle::new(NoEtw);
+            let checks = CHECKS.get();
+            let mut out = Vec::new();
+            for native in [missing().1, "C:\\a.exe:stream".into(), String::new()] {
+                deliver(&lifecycle, &mut out, 1, &native);
+                assert!(lifecycle.cancelled());
+            }
+            assert!(out.is_empty());
+            assert_eq!(summary(), None);
+            assert_eq!(CHECKS.get(), checks);
+            INSPECTOR.with_borrow(|slot| assert!(slot.is_none()));
+        });
+        // The shared listener is untouched.
+        assert!(!LIFECYCLE.cancelled());
+    }
+
+    #[test]
+    fn paths_only_reports_startup_and_live_sightings_once() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::PathsOnly)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let checks = CHECKS.get();
+            let own = std::process::id();
+            let exe = std::env::current_exe().unwrap();
+            let mut out = Vec::new();
+            let mut own_native = None;
+            // Startup: the running process list.
+            processes::for_each_running(|pid, native| {
+                if pid == own {
+                    deliver(&lifecycle, &mut out, pid, native);
+                    own_native = Some(native.to_owned());
+                }
+                true
+            })
+            .unwrap();
+            let own_native = own_native.unwrap();
+            let line = String::from_utf8(std::mem::take(&mut out)).unwrap();
+            let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split('\t').collect();
+            assert_eq!(fields.len(), 9);
+            assert_eq!(fields[0], own.to_string());
+            assert!(fields[2].eq_ignore_ascii_case(exe.to_str().unwrap()));
+            assert_eq!(fields[3..], ["-", "-", "-", "-", "-", "path only"]);
+            // Live: the same image again is silent; another path is printed.
+            deliver(&lifecycle, &mut out, 7, &own_native);
+            assert!(out.is_empty());
+            let (path, native) = missing();
+            deliver(&lifecycle, &mut out, 8, &native);
+            deliver(&lifecycle, &mut out, 9, &path.to_uppercase());
+            assert_eq!(
+                String::from_utf8(std::mem::take(&mut out)).unwrap(),
+                format!("8\ta.exe\t{path}\t-\t-\t-\t-\t-\tpath only\n")
+            );
+            // Refused names are counted as unsafe paths; network names are skipped.
+            deliver(&lifecycle, &mut out, 10, "C:\\a.exe:stream");
+            deliver(
+                &lifecycle,
+                &mut out,
+                11,
+                "\\Device\\Mup\\server\\share\\a.exe",
+            );
+            assert!(out.is_empty());
+            assert_eq!(
+                summary().unwrap(),
+                "Stillwatch: failed checks this session, counted per attempt and not per \
+                 file: Path could not be checked safely = 1.\n"
+            );
+            assert_eq!(CHECKS.get(), checks);
+            assert!(!lifecycle.cancelled());
+        });
+    }
+
+    #[test]
+    fn full_mode_still_inspects_and_reports_changes() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let checks = CHECKS.get();
+            let exe = std::env::current_exe().unwrap();
+            let exe = exe.to_str().unwrap();
+            let mut out = Vec::new();
+            deliver(&lifecycle, &mut out, 3, exe);
+            let line = String::from_utf8(std::mem::take(&mut out)).unwrap();
+            let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split('\t').collect();
+            assert_eq!(fields.len(), 9);
+            assert_ne!(fields[3], "-");
+            assert_eq!(fields[8], "new");
+            deliver(&lifecycle, &mut out, 4, exe);
+            assert!(out.is_empty());
+            assert_eq!(CHECKS.get(), checks + 2);
+            // A missing file is a failed check, not a row.
+            deliver(&lifecycle, &mut out, 5, &missing().0);
+            assert!(out.is_empty());
+            assert!(summary().unwrap().contains("File or path not found = 1"));
+        });
+    }
+
+    #[test]
+    fn closed_output_or_shutdown_stops_printing() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::PathsOnly)));
+            let (path, native) = missing();
+            let lifecycle = Lifecycle::new(NoEtw);
+            deliver(&lifecycle, &mut Closed, 1, &native);
+            assert!(lifecycle.cancelled());
+            // Once cancelled, nothing more is printed or warned.
+            let mut out = Vec::new();
+            deliver(&lifecycle, &mut out, 2, &format!("{path}x"));
+            deliver(&lifecycle, &mut out, 3, "C:\\a.exe:stream");
+            assert!(out.is_empty());
+            assert_eq!(summary(), None);
+        });
+    }
+
+    #[test]
+    fn paths_only_rows_have_nine_fields_and_no_hidden_characters() {
+        let row_of = |path: &str, cached| {
+            row(
+                42,
+                &Sighting::Path {
+                    path: path.into(),
+                    cached,
+                },
+            )
+        };
+        assert_eq!(
+            row_of("C:\\Tools\\a.exe", true),
+            "42\ta.exe\tC:\\Tools\\a.exe\t-\t-\t-\t-\t-\tpath only"
+        );
+        assert_eq!(
+            row_of("C:\\a.exe", false),
+            "42\ta.exe\tC:\\a.exe\t-\t-\t-\t-\t-\tpath only uncached"
+        );
+        let hidden_chars = [
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{2028}', '\u{2029}',
+            '\t', '\n', '\r', '\0', '\u{1b}', '\u{7f}', '\u{85}', '\u{9f}',
+        ];
+        for c in hidden_chars {
+            assert!(hidden(c), "{c:?}");
+            let line = row_of(&format!("C:\\d{c}r\\a{c}b.exe"), true);
+            assert_eq!(
+                line, "42\ta b.exe\tC:\\d r\\a b.exe\t-\t-\t-\t-\t-\tpath only",
+                "{c:?}"
+            );
+        }
+        // Neighbouring printable characters are kept.
+        for c in [
+            '\u{61b}', '\u{61d}', '\u{200d}', '\u{2010}', '\u{2027}', '\u{202f}', '\u{2065}',
+            '\u{206a}', '\u{a0}', '\u{fe0f}', 'é', ' ',
+        ] {
+            assert!(!hidden(c), "{c:?}");
+            let path = format!("C:\\a{c}b.exe");
+            assert_eq!(
+                row_of(&path, true),
+                format!("42\ta{c}b.exe\t{path}\t-\t-\t-\t-\t-\tpath only")
+            );
+        }
+    }
+
+    #[test]
+    fn full_mode_rows_are_unchanged() {
+        let launch = |path: &str, change| {
+            Sighting::Launch(Launch {
+                path: path.into(),
+                metadata: Metadata {
+                    arch: Some("x64".into()),
+                    product: Some("P".into()),
+                    company: None,
+                    product_version: Some("1".into()),
+                    file_version: Some("1.0".into()),
+                },
+                change,
+                incomplete: false,
+            })
+        };
+        assert_eq!(
+            row(4242, &launch("C:\\T\\a\tb.exe", Change::New)),
+            "4242\ta b.exe\tC:\\T\\a b.exe\tx64\tP\t-\t1\t1.0\tnew"
+        );
+        // Full mode only replaces control characters, as before.
+        let changed = Change::Changed {
+            old: None,
+            new: Some("2".into()),
+        };
+        assert_eq!(
+            row(1, &launch("C:\\a\u{202e}.exe", changed)),
+            "1\ta\u{202e}.exe\tC:\\a\u{202e}.exe\tx64\tP\t-\t1\t1.0\tchanged - -> 2"
+        );
+        let plain = Change::Changed {
+            old: None,
+            new: None,
+        };
+        assert!(row(1, &launch("C:\\a.exe", plain)).ends_with("\tchanged"));
+        assert!(row(1, &launch("C:\\a.exe", Change::Uncached)).ends_with("\tuncached"));
+    }
 
     #[test]
     fn image_names_are_decoded_strictly() {
