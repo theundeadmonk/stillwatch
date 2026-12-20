@@ -1,3 +1,4 @@
+mod candidates;
 mod cell;
 mod failures;
 mod inspect;
@@ -10,7 +11,7 @@ mod processes;
 mod registry;
 
 use failures::Failures;
-use inspect::{Change, Failure, Inspector, Launch, Metadata, Mode, Reason, Sighting};
+use inspect::{Change, Failure, Inspector, Launch, Metadata, Mode, Reason, Scope, Sighting};
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
 use permissions::{Permissions, Replacement};
 use std::{
@@ -37,12 +38,17 @@ static LIFECYCLE: Lifecycle<Etw> = Lifecycle::new(Etw);
 
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      Usage: stillwatch.exe [--paths-only | --file-permissions | --permissions | \
-                     --registered | --packages]\n  \
+                     --registered | --packages | --candidates \"C:\\folder\"]\n  \
                      --paths-only        Report executable paths without opening the files.\n  \
                      --file-permissions  Also look for broad write grants on each executable.\n  \
                      --permissions       Also look for broad write and replacement grants.\n  \
                      --registered        List desktop app registrations once, then exit.\n  \
-                     --packages          List this account's app packages once, then exit.\n";
+                     --packages          List this account's app packages once, then exit.\n  \
+                     --candidates \"C:\\folder\"\n                      \
+                     List names ending in .exe directly in one local NTFS folder once, without \
+                     opening them, then exit. Opening and listing the folder can still reach a \
+                     storage provider or remote storage. Give the folder without a final \
+                     backslash.\n";
 
 const PATHS_ONLY_NOTICE: &str = "Stillwatch: paths-only mode. Executable files are not opened, \
                                  so file inspection and change detection are off.\n";
@@ -428,7 +434,7 @@ fn watch() -> Result<()> {
 }
 
 /// What one run of Stillwatch does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Command {
     /// Monitor process starts in the given mode.
     Watch(Mode),
@@ -436,12 +442,15 @@ enum Command {
     Registered,
     /// List the calling user's app packages once, then exit.
     Packages,
+    /// List the candidate executable names in one folder once, then exit.
+    Candidates(Scope),
 }
 
-/// Reads the command line: no arguments for full monitoring, or exactly one
+/// Reads the command line: no arguments for full monitoring, exactly one
 /// of `--paths-only`, `--file-permissions`, `--permissions`, `--registered`
-/// or `--packages`.
-/// Anything else, including a repeat or a combination, is refused.
+/// or `--packages`, or `--candidates` and one folder that passes the path
+/// checks as text. Anything else, including a repeat or a combination, is
+/// refused.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
     let command = match args.next() {
@@ -451,6 +460,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
         Some(arg) if arg == "--permissions" => Command::Watch(Mode::Permissions),
         Some(arg) if arg == "--registered" => Command::Registered,
         Some(arg) if arg == "--packages" => Command::Packages,
+        Some(arg) if arg == "--candidates" => {
+            Command::Candidates(Scope::parse(&args.next()?.into_string().ok()?)?)
+        }
         Some(_) => return None,
     };
     args.next().is_none().then_some(command)
@@ -480,6 +492,11 @@ fn main() -> std::process::ExitCode {
         // The package list never starts monitoring either.
         Some(Command::Packages) => {
             let code = packages::run(&mut io::stdout().lock(), &mut io::stderr());
+            return std::process::ExitCode::from(code);
+        }
+        // Nor does the candidate list.
+        Some(Command::Candidates(scope)) => {
+            let code = candidates::run(&scope, &mut io::stdout().lock(), &mut io::stderr().lock());
             return std::process::ExitCode::from(code);
         }
         None => {
@@ -690,11 +707,98 @@ mod tests {
         units.push(0xd800);
         assert_eq!(parse([OsString::from_wide(&units)]), None);
         assert!(USAGE.contains(
-            "[--paths-only | --file-permissions | --permissions | --registered | --packages]"
+            "[--paths-only | --file-permissions | --permissions | --registered | --packages | \
+             --candidates \"C:\\folder\"]"
         ));
         for notice in [FILE_PERMISSIONS_NOTICE, PERMISSIONS_NOTICE] {
             assert!(notice.is_ascii() && notice.ends_with(".\n"));
         }
+    }
+
+    #[test]
+    fn candidates_take_exactly_one_checked_folder() {
+        let args = |args: &[&str]| parse(args.iter().map(OsString::from));
+        let scope = |letter, names: &[&str]| {
+            Some(Command::Candidates(Scope {
+                letter,
+                names: names.iter().map(|&name| name.into()).collect(),
+            }))
+        };
+        assert_eq!(args(&["--candidates", "C:\\Tools"]), scope('C', &["Tools"]));
+        assert_eq!(
+            args(&["--candidates", "c:\\Tools\\"]),
+            scope('C', &["Tools"])
+        );
+        assert_eq!(
+            args(&["--candidates", "z:\\A b\\.hidden\\\u{e9}"]),
+            scope('Z', &["A b", ".hidden", "\u{e9}"])
+        );
+        let deepest = vec!["d"; 64].join("\\");
+        assert!(args(&["--candidates", &format!("C:\\{deepest}")]).is_some());
+        assert!(args(&["--candidates", &format!("C:\\{deepest}\\d")]).is_none());
+        // The limit counts the whole argument, a final backslash included.
+        let longest = format!(
+            "C:\\{}\\{}",
+            vec!["n".repeat(255); 3].join("\\"),
+            "n".repeat(253)
+        );
+        assert_eq!(longest.len(), 1024);
+        assert!(args(&["--candidates", &longest]).is_some());
+        assert!(args(&["--candidates", &format!("{longest}\\")]).is_none());
+        assert!(args(&["--candidates", &format!("{}\\", &longest[..1023])]).is_some());
+        assert!(args(&["--candidates", &format!("{longest}x")]).is_none());
+        assert!(args(&["--candidates", &format!("C:\\{}", "n".repeat(256))]).is_none());
+        for refused in [
+            &["--candidates"][..],
+            &["--candidates", "C:\\Tools", "C:\\Other"],
+            &["--candidates", "C:\\Tools", "--packages"],
+            &["--packages", "--candidates", "C:\\Tools"],
+            &["--paths-only", "--candidates", "C:\\Tools"],
+            &["--candidates", "--candidates", "C:\\Tools"],
+            &["--candidates", "--packages"],
+            &["--Candidates", "C:\\Tools"],
+            &["--candidates=C:\\Tools"],
+            &["C:\\Tools"],
+            &["--candidates", ""],
+            &["--candidates", "C:"],
+            &["--candidates", "C:\\"],
+            &["--candidates", "C:\\\\"],
+            &["--candidates", "C:Tools"],
+            &["--candidates", "Tools"],
+            &["--candidates", "\\Tools"],
+            &["--candidates", "1:\\Tools"],
+            &["--candidates", "\u{e9}:\\Tools"],
+            &["--candidates", "\\\\server\\share\\Tools"],
+            &["--candidates", "\\\\?\\C:\\Tools"],
+            &["--candidates", "\\\\.\\C:\\Tools"],
+            &["--candidates", "\\??\\C:\\Tools"],
+            &["--candidates", "C:/Tools"],
+            &["--candidates", "C:\\Tools/bin"],
+            &["--candidates", "C:\\Tools\\\\bin"],
+            &["--candidates", "C:\\Tools\\\\"],
+            &["--candidates", "C:\\Tools\\."],
+            &["--candidates", "C:\\Tools\\..\\Windows"],
+            &["--candidates", "C:\\Tools."],
+            &["--candidates", "C:\\Tools "],
+            &["--candidates", " C:\\Tools"],
+            &["--candidates", "C:\\Tools:stream"],
+            &["--candidates", "C:\\Tools::$INDEX_ALLOCATION"],
+            &["--candidates", "C:\\To*ls"],
+            &["--candidates", "C:\\To?ls"],
+            &["--candidates", "C:\\To<ls"],
+            &["--candidates", "C:\\Tools|x"],
+            &["--candidates", "C:\\%TEMP%\\x\u{7}"],
+            // `"C:\Tools\"` in a command line arrives with a stray quote.
+            &["--candidates", "C:\\Tools\""],
+            &["--candidates", "\"C:\\Tools\""],
+        ] {
+            assert_eq!(args(refused), None, "{refused:?}");
+        }
+        let mut units: Vec<u16> = "C:\\Tools".encode_utf16().collect();
+        units.push(0xd800);
+        let folder = OsString::from_wide(&units);
+        assert_eq!(parse([OsString::from("--candidates"), folder]), None);
+        assert!(USAGE.contains("--candidates \"C:\\folder\"\n"));
     }
 
     #[test]

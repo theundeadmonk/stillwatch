@@ -65,11 +65,11 @@ const MAX_PATH_UNITS: usize = 1024;
 /// Most names below the volume root, the file's own included.
 const MAX_NAMES: usize = 64;
 /// Longest single name, in UTF-16 units.
-const MAX_NAME_UNITS: usize = 255;
+pub const MAX_NAME_UNITS: usize = 255;
 /// Attributes of a linked or mounted folder or file, or one whose content is
 /// marked offline or recalled on access. A walk never looks inside such a
 /// folder, and such a file is never read.
-const MARKERS: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0
+pub const MARKERS: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0
     | FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 /// Attributes of files whose content is never read: directories and marked files.
@@ -88,7 +88,7 @@ fn under<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// Returns the first NT device name a drive letter currently maps to.
-fn dos_device(letter: char) -> Option<String> {
+pub fn dos_device(letter: char) -> Option<String> {
     let mut target = [0u16; MAX_PATH_UNITS];
     let len = unsafe { QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut target)) };
     let first = target
@@ -113,7 +113,7 @@ fn windows_folder() -> Option<String> {
 }
 
 /// True for a disk volume device name: `\Device\HarddiskVolume` and decimal digits.
-fn is_disk_volume(device: &str) -> bool {
+pub fn is_disk_volume(device: &str) -> bool {
     strip_prefix_ci(device, "\\Device\\HarddiskVolume")
         .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -173,7 +173,7 @@ enum Resolved {
 /// True for a name that is opened only as itself in one folder: no
 /// separators, stream or device syntax, wildcards, quotes, controls, or
 /// trailing space or dot (which also rules out `.` and `..`).
-fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     (1..=MAX_NAME_UNITS).contains(&name.encode_utf16().count())
         && !name.ends_with([' ', '.'])
         && !name.contains(|c: char| {
@@ -181,16 +181,60 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
+/// True for the attributes of a folder a walk may look inside: a directory
+/// that is not linked, mounted, offline or recalled on access.
+pub fn plain_folder(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && attributes & MARKERS == 0
+}
+
+/// A folder named as a drive path, such as `C:\Tools`, checked as text
+/// only: nothing is opened and no mapping is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope {
+    /// The drive letter, in upper case.
+    pub letter: char,
+    /// The names below the volume root, at least one; the last is the
+    /// folder's own.
+    pub names: Vec<String>,
+}
+
+impl Scope {
+    /// Parses an absolute drive path below a root, with one optional
+    /// trailing backslash, under the limits and name checks of image
+    /// paths. Refuses roots, relative, UNC and device names, forward
+    /// slashes, empty or dot names, streams and wildcards.
+    pub fn parse(path: &str) -> Option<Self> {
+        let bytes = path.as_bytes();
+        if path.encode_utf16().count() > MAX_PATH_UNITS
+            || bytes.len() < 4
+            || !bytes[0].is_ascii_alphabetic()
+            || &bytes[1..3] != b":\\"
+        {
+            return None;
+        }
+        let rest = &path[3..];
+        let names = checked_names(rest.strip_suffix('\\').unwrap_or(rest))?;
+        Some(Self {
+            letter: char::from(bytes[0].to_ascii_uppercase()),
+            names: names.into_iter().map(Into::into).collect(),
+        })
+    }
+}
+
+/// The names in `rest`, split at backslashes, if there are at most
+/// `MAX_NAMES` and every one is valid.
+fn checked_names(rest: &str) -> Option<Vec<&str>> {
+    let names: Vec<&str> = rest.split('\\').collect();
+    (names.len() <= MAX_NAMES && names.iter().all(|name| valid_name(name))).then_some(names)
+}
+
 impl Target {
     /// Checks `rest`, the part of `path` after the drive's root backslash.
     fn resolve(letter: char, device: &str, path: String, rest: &str) -> Resolved {
-        let names: Vec<&str> = rest.split('\\').collect();
-        if path.encode_utf16().count() > MAX_PATH_UNITS
-            || names.len() > MAX_NAMES
-            || !names.iter().all(|name| valid_name(name))
-        {
-            return Resolved::Refuse(path);
-        }
+        let names = match checked_names(rest) {
+            Some(names) if path.encode_utf16().count() <= MAX_PATH_UNITS => names,
+            _ => return Resolved::Refuse(path),
+        };
         Resolved::Local(Self {
             letter,
             device: device.into(),
@@ -370,7 +414,7 @@ impl Folder {
     /// or closes it. A linked or marked folder, or a file, is refused. It is
     /// not `readable`.
     fn adopt(handle: OwnedHandle, attributes: u32) -> Result<Self, Reason> {
-        if attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 || attributes & MARKERS != 0 {
+        if !plain_folder(attributes) {
             return Err(Reason::UnsafePath);
         }
         Ok(Self {
@@ -383,7 +427,11 @@ impl Folder {
     fn file(&self, name: &str, kind: Open) -> Result<File, Reason> {
         let op = match kind {
             Open::Data | Open::DataAndPermissions => Op::DataOpen,
-            Open::Probe | Open::Folder | Open::FolderAndPermissions => Op::AttributeOpen,
+            Open::Probe
+            | Open::Folder
+            | Open::FolderAndPermissions
+            | Open::SyncFolder
+            | Open::Listing => Op::AttributeOpen,
         };
         native::open(Some(self.handle.as_handle()), name, kind)
             .map(File::from)
