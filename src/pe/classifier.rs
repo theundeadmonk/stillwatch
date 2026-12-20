@@ -18,7 +18,7 @@ const MEM_EXECUTE: u64 = 0x2000_0000;
 /// Windows GUI and console subsystems.
 const SUBSYSTEMS: [u16; 2] = [2, 3];
 /// Data directories read, up to and including the CLR runtime header.
-const DIRECTORIES: usize = 15;
+const DIRECTORIES: usize = CLR_INDEX + 1;
 const CLR_INDEX: usize = 14;
 /// Size of the CLR runtime header.
 const CLR_HEADER: u64 = 72;

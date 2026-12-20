@@ -1714,7 +1714,11 @@ mod tests {
             let table = OPT + optional_size;
             let headers = (table + SECTION_SIZE * sections.len()).next_multiple_of(0x200);
             let raw_end = sections.iter().map(|s| s[3] + s[2]).max().unwrap_or(0);
-            let mapped_end = sections.iter().map(|s| s[1] + s[0].max(s[2])).max();
+            let mapped_end = sections
+                .iter()
+                .map(|s| s[1] + s[0].max(s[2]))
+                .max()
+                .unwrap_or(0);
             let mut b = vec![0u8; headers.max(raw_end as usize)];
             b[..2].copy_from_slice(b"MZ");
             put32(&mut b, 0x3c, PE_AT as u32);
@@ -1727,11 +1731,7 @@ mod tests {
             put32(&mut b, ENTRY, 0x1000);
             put32(&mut b, OPT + 32, 0x1000);
             put32(&mut b, OPT + 36, 0x200);
-            put32(
-                &mut b,
-                IMAGE_SIZE,
-                mapped_end.unwrap_or(0).next_multiple_of(0x1000),
-            );
+            put32(&mut b, IMAGE_SIZE, mapped_end.next_multiple_of(0x1000));
             put32(&mut b, HEADERS, headers as u32);
             put16(&mut b, SUBSYSTEM, 3);
             put32(&mut b, OPT + prefix - 4, directories);
@@ -1877,6 +1877,19 @@ mod tests {
                     (|b| b.resize(0x2000, 0xcc), ProgramLike),
                 ],
             );
+            // The offset cap alone stops a seek the recorded length allows.
+            let len = 2 * u64::from(MAX_PE_OFFSET);
+            for (offset, seeks) in [(MAX_PE_OFFSET + 1, 1), (MAX_PE_OFFSET, 2)] {
+                let mut bytes = base.clone();
+                put32(&mut bytes, 0x3c, offset);
+                let mut probe = Probe::new(Cursor::new(&bytes));
+                let result = classify(&mut probe, len);
+                match offset {
+                    MAX_PE_OFFSET => assert!(matches!(result, Err(Fault::Ended))),
+                    _ => assert_eq!(result.unwrap(), Inconclusive),
+                }
+                assert_eq!(probe.seeks, seeks, "{offset:#x}");
+            }
         }
 
         #[test]
@@ -1961,6 +1974,14 @@ mod tests {
                     (|b| put32(b, OPT + 108, 14), Inconclusive),
                     (|b| put32(b, CLR, 0x2100 - 72), ProgramLike),
                     (|b| put32(b, CLR, 0x2100 - 71), Inconclusive),
+                    // The whole declared span, not just 72 bytes, must fit.
+                    (
+                        |b| {
+                            put32(b, CLR, 0x2100 - 72);
+                            put32(b, CLR + 4, 73);
+                        },
+                        Inconclusive,
+                    ),
                     (|b| put32(b, CLR, 0x1000), ProgramLike),
                     (|b| put32(b, CLR, 0x1ff0), Inconclusive),
                     // No fallback from a bad native entry point.
