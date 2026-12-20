@@ -1,7 +1,8 @@
 //! Native opens of checked names, one path component at a time.
 //!
 //! Each open names either an absolute volume root or exactly one child of an
-//! open parent folder. No open follows a reparse point, and no name is parsed
+//! open parent folder, or, with an empty name supplied internally, that
+//! parent again. No open follows a reparse point, and no name is parsed
 //! by Win32. Callers validate names and attributes; this module only opens,
 //! and lists a folder opened for that alone.
 //!
@@ -98,7 +99,8 @@ pub enum Open {
 
 /// Opens `name` relative to `parent`, or as an absolute native name without
 /// one, never following a reparse point and asking not to recall content.
-/// Returns the failing status otherwise.
+/// An empty `name` opens `parent` itself again. Returns the failing status
+/// otherwise.
 pub fn open(
     parent: Option<BorrowedHandle<'_>>,
     name: &str,
@@ -254,7 +256,8 @@ pub struct Batch(pub [u8; BATCH]);
 pub struct Directory(OwnedHandle);
 
 impl Directory {
-    /// Opens `name` in `parent` as `Open::Listing`.
+    /// Opens `name` in `parent` as `Open::Listing`, or, if `name` is empty,
+    /// `parent` itself again.
     pub fn open(parent: BorrowedHandle<'_>, name: &str) -> Result<Self, NTSTATUS> {
         open(Some(parent), name, Open::Listing).map(Self)
     }

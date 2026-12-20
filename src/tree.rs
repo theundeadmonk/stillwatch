@@ -2,13 +2,17 @@
 //! lists the names ending in `.exe` in one folder on a local NTFS disk and
 //! in the folders below it, by relative path.
 //!
-//! The selected folder is reached and checked as in `--candidates`. Each
-//! folder below it is opened by its single checked name relative to its
-//! open parent, first for its attributes only, checked, then opened again
-//! through that handle to list it, and checked again: the second handle
-//! must name the same file on the same volume. No file is opened, read or
-//! run; names and attributes come from the listings, decoded as in
-//! `--candidates`.
+//! The selected folder is reached and checked as in `--candidates`; a file
+//! given by mistake there can be opened with read access before it is
+//! refused. Each folder below it is opened by its single checked name
+//! relative to its open parent, first for its attributes only, checked,
+//! then opened again through that handle to list it, and checked again:
+//! the second handle must name the same file on the same volume. A folder
+//! replaced by a file before that first open is opened for its attributes
+//! only, then refused. Entries listed as files are never opened to
+//! identify them, read or run; names and attributes come from the
+//! listings, decoded as in `--candidates`. Opens ask not to follow links,
+//! which cannot guarantee that none is involved.
 
 use crate::{
     candidates::{self, LIMITS, Limits, MARKED, Record, Stop},
@@ -34,10 +38,10 @@ const ROOT: &str = "1";
 /// Written and flushed before the drive is looked up.
 const NOTICE: &str = "Stillwatch: candidate tree. The folder and the folders below it are \
     opened and listed, and the relative paths of candidate names and of gaps are printed; they \
-    can be sensitive. No file is opened, read or run, so a name proves neither a valid \
-    executable nor an installed program. Opening and listing folders can still reach a storage \
-    provider or remote storage behind a local-looking path. Use only a folder tree you know is \
-    local.\n";
+    can be sensitive. Listed files are not opened, read or run, so a name proves neither a \
+    valid executable nor an installed program. Opening and listing folders can still reach a \
+    link, storage provider or remote storage behind a local-looking path. Use only a folder \
+    tree you know is local.\n";
 
 /// Most folders open for listing at once, the selected folder included.
 const DEPTH: usize = 32;
@@ -321,8 +325,9 @@ impl Cursor {
 
     /// The next record, from this batch or the next one `list` fills, or
     /// `None` at the end of the folder. `records` counts every record read
-    /// in the pass; once it reaches `limit`, one more record stops the
-    /// pass before it is decoded, but the end may still be found.
+    /// in the pass, a malformed one included, as other folders are listed
+    /// after it; once it reaches `limit`, one more record stops the pass
+    /// before it is decoded, but the end may still be found.
     fn next(
         &mut self,
         list: impl FnOnce(&mut Batch) -> (NTSTATUS, usize),
@@ -343,10 +348,10 @@ impl Cursor {
         if *records == limit {
             return Err(Stop::Records);
         }
+        *records += 1;
         let bytes = &self.batch.0[..self.len];
         let (record, rest) = candidates::record(&bytes[at..])?;
         self.at = rest.map(|rest| self.len - rest.len());
-        *records += 1;
         Ok(Some(record))
     }
 }
@@ -456,7 +461,8 @@ fn same(identity: &native::Identity, volume: u32, id: Option<u64>) -> Result<u64
 }
 
 /// Writes the summary line and returns the exit code, 1 if the summary
-/// could not be written or flushed.
+/// could not be written or flushed. A write failure keeps the first gap
+/// already recorded.
 fn finish(report: &Report, err: &mut impl Write) -> u8 {
     let (code, state) = match report.stop {
         Some(Stop::Write) => (1, "could not write the candidate tree"),
@@ -465,24 +471,29 @@ fn finish(report: &Report, err: &mut impl Write) -> u8 {
         None => (0, "candidate tree complete"),
     };
     let mut line = format!(
-        "Stillwatch: {state}: {} candidates, {} gaps",
-        report.candidates, report.gaps
+        "Stillwatch: {state}: {}, {}",
+        count(report.candidates, "candidate"),
+        count(report.gaps, "gap")
     );
-    if code == 2 {
-        if let Some(reason) = report.first {
-            line.push_str(", first gap: ");
-            line.push_str(&describe(reason));
-        }
-        if let Some(stop) = report.stop {
-            line.push_str(", stopped: ");
-            line.push_str(&candidates::describe(stop));
-        }
+    if let Some(reason) = report.first {
+        line.push_str(", first gap: ");
+        line.push_str(&describe(reason));
+    }
+    if let Some(stop) = report.stop.filter(|&stop| stop != Stop::Write) {
+        line.push_str(", stopped: ");
+        line.push_str(&candidates::describe(stop));
     }
     line.push_str(".\n");
     match err.write_all(line.as_bytes()).and_then(|()| err.flush()) {
         Ok(()) => code,
         Err(_) => 1,
     }
+}
+
+/// `n` and `noun`, plural unless `n` is 1.
+fn count(n: u64, noun: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {noun}{s}")
 }
 
 #[cfg(test)]
@@ -613,11 +624,26 @@ mod tests {
             read(vec![first.clone(), bad.clone()], 3),
             (vec![FOLDER, 1, 2], Err(Stop::Records), 3)
         );
-        // A malformed record stops this folder after the records before it.
+        // A malformed record stops this folder after the records before it,
+        // and is charged, as the pass goes on to other folders.
         assert_eq!(
-            read(vec![first.clone(), bad], 10),
-            (vec![FOLDER, 1, 2], Err(Stop::Malformed), 3)
+            read(vec![first.clone(), bad.clone()], 10),
+            (vec![FOLDER, 1, 2], Err(Stop::Malformed), 4)
         );
+        // One budget across folders: a malformed first record in one
+        // leaves one record for the next.
+        let mut records = 0;
+        let mut broken = Cursor::new();
+        let result = broken.next(replies(vec![bad]), &mut records, 2);
+        assert_eq!(result.map(|_| ()), Err(Stop::Malformed));
+        assert_eq!(records, 1);
+        let mut next = replies(vec![first.clone()]);
+        let mut cursor = Cursor::new();
+        let record = cursor.next(&mut next, &mut records, 2);
+        assert_eq!(record.map(|r| r.map(|r| r.attributes)), Ok(Some(FOLDER)));
+        let result = cursor.next(&mut next, &mut records, 2);
+        assert_eq!(result.map(|_| ()), Err(Stop::Records));
+        assert_eq!(records, 2);
         // Bad replies and listing failures stop the folder.
         let mut cursor = Cursor::new();
         let mut records = 0;
@@ -730,9 +756,16 @@ mod tests {
             summary(report(5, 1, Some(Reason::Depth), Some(Stop::Records))),
             (
                 2,
-                "Stillwatch: incomplete candidate tree: 5 candidates, 1 gaps, first gap: folder \
+                "Stillwatch: incomplete candidate tree: 5 candidates, 1 gap, first gap: folder \
                  depth limit reached, stopped: record limit reached.\n"
                     .into()
+            )
+        );
+        assert_eq!(
+            summary(report(1, 0, None, None)),
+            (
+                0,
+                "Stillwatch: candidate tree complete: 1 candidate, 0 gaps.\n".into()
             )
         );
         assert_eq!(
@@ -744,11 +777,21 @@ mod tests {
                     .into()
             )
         );
+        // A write failure keeps the first gap and its own wording.
         assert_eq!(
             summary(report(1, 1, Some(Reason::Marked), Some(Stop::Write))),
             (
                 1,
-                "Stillwatch: could not write the candidate tree: 1 candidates, 1 gaps.\n".into()
+                "Stillwatch: could not write the candidate tree: 1 candidate, 1 gap, first gap: \
+                 linked or marked entry.\n"
+                    .into()
+            )
+        );
+        assert_eq!(
+            summary(report(2, 0, None, Some(Stop::Write))),
+            (
+                1,
+                "Stillwatch: could not write the candidate tree: 2 candidates, 0 gaps.\n".into()
             )
         );
         for reason in [
@@ -763,6 +806,7 @@ mod tests {
             assert!(line.is_ascii() && line.ends_with(".\n"), "{line}");
         }
         assert!(NOTICE.is_ascii() && NOTICE.ends_with(".\n"));
+        assert_eq!(HEADER, "root_number\tkind\trelative_path\n");
         // A summary that cannot be written exits with 1.
         let mut err = Failing::new(10, false);
         assert_eq!(finish(&Report::default(), &mut err), 1);
@@ -899,7 +943,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(err).unwrap(),
-            "Stillwatch: candidate tree complete: 1 candidates, 0 gaps.\n"
+            "Stillwatch: candidate tree complete: 1 candidate, 0 gaps.\n"
         );
     }
 
@@ -1196,10 +1240,28 @@ mod tests {
         let report = tree(&scope_of(&dir.path("missing")), &mut out, &LIMITS);
         assert_eq!(report.stop, Some(Stop::Write));
         assert_eq!(report.gaps, 0);
-        // A failed notice stops before anything is opened or written.
-        let mut stdout = Vec::new();
-        let mut err = Failing::new(10, false);
-        assert_eq!(run(&dir.scope(), &mut stdout, &mut err), 1);
-        assert!(stdout.is_empty());
+        // A gap already written is kept in the summary of a failed flush.
+        let mut out = Failing::new(1000, true);
+        let report = tree(&scope_of(&dir.path("missing")), &mut out, &LIMITS);
+        assert_eq!((report.gaps, report.first), (1, Some(NOT_FOUND)));
+        assert_eq!(
+            summary(report),
+            (
+                1,
+                "Stillwatch: could not write the candidate tree: 0 candidates, 1 gap, first \
+                 gap: folder open failed (status 0xC0000034, not found).\n"
+                    .into()
+            )
+        );
+        // A failed notice, or a failed flush of it, stops before anything
+        // is opened or written.
+        for mut err in [
+            Failing::new(10, false),
+            Failing::new(NOTICE.len() + 1000, true),
+        ] {
+            let mut stdout = Vec::new();
+            assert_eq!(run(&dir.scope(), &mut stdout, &mut err), 1);
+            assert!(stdout.is_empty());
+        }
     }
 }

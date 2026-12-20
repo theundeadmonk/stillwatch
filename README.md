@@ -913,31 +913,38 @@ ordinary terminal with the rights of the account running it, never asks for
 elevation and starts no ETW session. `--candidates` itself is unchanged and
 never enters a subfolder.
 
-No file is opened, read, checked or run, as with `--candidates`, so a name
-proves neither a valid executable nor an installed program. Folders are
-opened and listed, which reaches more of the disk, and possibly more
-storage providers, than `--candidates` does: use it only on a folder tree
-you know is local. Relative names of software and folders can be private;
-share the output with care.
+Entries listed as files are never opened to identify them, read, checked
+or run, as with `--candidates`, so a name proves neither a valid
+executable nor an installed program. Two opens can still touch a file, as
+described below: a file given by mistake as the selected folder, and a
+folder replaced by a file before it is opened. Folders are opened and
+listed, which reaches more of the disk, and possibly more storage
+providers or remote storage, than `--candidates` does: use it only on a
+folder tree you know is local. Relative names of software and folders can
+be private; share the output with care.
 
 ### The selected folder and the folders below it
 
 The folder argument is checked exactly as in [The folder](#the-folder),
 with the same limits of 1,024 UTF-16 units, 64 names and 255 units per
-name, and refused with the usage message and exit code 1 before anything
-is opened. The same drive and volume checks apply, and the selected folder
-is reached and checked as for `--candidates`.
+name. An argument that fails these checks is refused with the usage
+message and exit code 1 before anything is opened; only such invalid
+arguments are refused this way. The same drive and volume checks apply,
+and the selected folder is reached and checked as for `--candidates`: if
+it names a file, that file can be opened with the access that also allows
+reading its data, then refused by its attributes before anything is read,
+as a `skipped_folder` row at `.`.
 
 Before the drive is looked up, Stillwatch writes and flushes this notice to
 stderr, and stops with exit code 1 if it cannot:
 
-    Stillwatch: candidate tree. The folder and the folders below it are opened and listed, and the relative paths of candidate names and of gaps are printed; they can be sensitive. No file is opened, read or run, so a name proves neither a valid executable nor an installed program. Opening and listing folders can still reach a storage provider or remote storage behind a local-looking path. Use only a folder tree you know is local.
+    Stillwatch: candidate tree. The folder and the folders below it are opened and listed, and the relative paths of candidate names and of gaps are printed; they can be sensitive. Listed files are not opened, read or run, so a name proves neither a valid executable nor an installed program. Opening and listing folders can still reach a link, storage provider or remote storage behind a local-looking path. Use only a folder tree you know is local.
 
 Each folder below the selected one is opened by its single checked name
-relative to its already open parent, never by a full path, and never
-through a link: the same requests not to follow links or recall cloud
-content apply. It is checked more strictly than the selected folder, in
-two steps:
+relative to its already open parent, never by a full path, with the same
+requests not to follow links or recall cloud content. Such requests cannot
+guarantee that no link is involved. It is checked more strictly than the
+selected folder, in two steps:
 
 1. It is opened for its attributes only, and must be a plain folder, not
    marked as linked, offline, recalled on open or data access, a device or
@@ -950,8 +957,9 @@ two steps:
    with an empty relative name, to list it. The listing handle must pass
    the same checks and report the same volume serial number and file ID.
 
-A name replaced by a file between listing and opening is refused by its
-attributes before any listing access is asked for. A folder renamed or
+A folder replaced by a file between listing and opening is opened, for
+its attributes only, then refused by them before any listing access is
+asked for; its data is not read. A folder renamed or
 replaced after the first check is still the one listed. No other way to
 list a folder is tried: if the second open is refused, unsupported by a
 file system filter or a Windows version, or any check fails, the folder is
@@ -1002,7 +1010,7 @@ is printed. `kind` is one of:
 There is one row per skipped entry; nothing below a skipped folder is
 estimated. Other names, `.` and `..` are ignored. Rows come in listing
 order, depth first: a folder's rows come where it is listed. Nothing is
-sorted or merged: hard links and nested selections are separate names.
+sorted or merged: each hard link is a separate name.
 The walk is live, not a snapshot: names and folders added, removed, moved
 or renamed during it can be missed, repeated or stale, and a moved folder
 can take part of the tree outside the selection while it is listed. Treat
@@ -1034,12 +1042,13 @@ a hexadecimal status code when one is available; never a path. For example:
     Stillwatch: candidate tree complete: 12 candidates, 0 gaps.
     Stillwatch: incomplete candidate tree: 3 candidates, 2 gaps, first gap: folder reopen failed (status 0xC0000043), stopped: record limit reached.
 
-The exit code is 0 only when the whole tree was listed with no gap. It is
+Counts are singular for one, as in `1 candidate, 1 gap`. The exit code is
+0 only when the whole tree was listed with no gap. It is
 2 for any gap, a refused selected folder or a limit. It is 1 for a usage
 error, a setup failure, or when stdout or stderr cannot be written or
 flushed, which takes priority: a stdout failure stops the pass at once and
 is summarized as `Stillwatch: could not write the candidate tree` with the
-counts. Stopping, Ctrl+C and stalled output behave as in
+counts and the reason for the first gap already found, if any. Stopping, Ctrl+C and stalled output behave as in
 [Candidate names](#candidate-names). While a pass is stalled, its open
 folders stay open, which can delay renaming or deleting them.
 

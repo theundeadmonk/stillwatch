@@ -53,7 +53,8 @@ const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      backslash.\n  \
                      --candidate-tree \"C:\\folder\"\n                      \
                      As --candidates, also in the folders below it, by relative path, then \
-                     exit. Subfolders are opened and listed too.\n";
+                     exit. Subfolders are opened and listed too, which can reach more storage \
+                     providers or remote storage.\n";
 
 const PATHS_ONLY_NOTICE: &str = "Stillwatch: paths-only mode. Executable files are not opened, \
                                  so file inspection and change detection are off.\n";
