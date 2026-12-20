@@ -9,10 +9,15 @@
 //! A file is reached from its disk volume's root one checked name at a time,
 //! and the walk stops at a linked folder or a folder marked as cloud or
 //! offline content before looking inside it.
+//!
+//! In file-permissions mode the data handle of a file on a local disk also
+//! asks to read the file's permissions, which are assessed through it after
+//! the file was read. Nothing else is opened for them.
 
 use crate::{
     native::{self, Exposure, Open},
     pe,
+    permissions::{self, Permissions},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -27,8 +32,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            HANDLE, NTSTATUS, RtlNtStatusToDosError, STATUS_FILE_IS_A_DIRECTORY,
-            STATUS_REPARSE_POINT_ENCOUNTERED,
+            HANDLE, NTSTATUS, RtlNtStatusToDosError, STATUS_ACCESS_DENIED,
+            STATUS_FILE_IS_A_DIRECTORY, STATUS_REPARSE_POINT_ENCOUNTERED,
         },
         Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -348,7 +353,7 @@ impl Folder {
     /// Opens the file `name` in this folder.
     fn file(&self, name: &str, kind: Open) -> Result<File, Reason> {
         let op = match kind {
-            Open::Data => Op::DataOpen,
+            Open::Data | Open::DataAndPermissions => Op::DataOpen,
             Open::Probe | Open::Folder => Op::AttributeOpen,
         };
         native::open(Some(self.0.as_handle()), name, kind)
@@ -371,6 +376,48 @@ impl Folder {
         drop(self);
         observe(&file, |file| Stamp::read(file))
     }
+
+    /// Checks the file `name` like `inspect`. If `eligible`, its data handle
+    /// also asks to read the file's permissions, which are then assessed
+    /// through that handle once the file was read; otherwise, or if only an
+    /// ordinary data open was allowed, they are unknown.
+    fn inspect_permissions(
+        self,
+        name: &str,
+        eligible: bool,
+    ) -> Result<(Observation, Permissions), Reason> {
+        let (handle, readable) = open_data(eligible, |kind| {
+            native::open(Some(self.0.as_handle()), name, kind)
+        })
+        .map_err(|status| status_reason(status, Op::DataOpen))?;
+        drop(self);
+        let file = File::from(handle);
+        let found = observe(&file, |file| Stamp::read(file))?;
+        let assessed = if readable {
+            permissions::assess(&file)
+        } else {
+            Permissions::Unknown
+        };
+        Ok((found, assessed))
+    }
+}
+
+/// Opens a file's data through `open`, also asking to read its permissions
+/// if `eligible`. Only a refusal of that request is retried, once, as an
+/// ordinary data open; any other failure is returned as it is. Returns the
+/// handle and whether it may read the permissions.
+fn open_data<H>(
+    eligible: bool,
+    mut open: impl FnMut(Open) -> Result<H, NTSTATUS>,
+) -> Result<(H, bool), NTSTATUS> {
+    if eligible {
+        match open(Open::DataAndPermissions) {
+            Ok(handle) => return Ok((handle, true)),
+            Err(STATUS_ACCESS_DENIED) => {}
+            Err(status) => return Err(status),
+        }
+    }
+    open(Open::Data).map(|handle| (handle, false))
 }
 
 /// Classifies a failed native open.
@@ -564,6 +611,9 @@ pub struct Launch {
     pub change: Change,
     /// The version details could not be read completely and are left out.
     pub incomplete: bool,
+    /// What the file's permissions show, in file-permissions mode only.
+    /// Read when the file was inspected and never stored.
+    pub permissions: Option<Permissions>,
 }
 
 /// Identifies one version of a file; any difference in any part, including a
@@ -834,6 +884,8 @@ pub struct Failure {
 pub enum Mode {
     /// Inspect each new or changed executable and keep its file stamp.
     Full,
+    /// As `Full`, also assessing the permissions of each file inspected.
+    FilePermissions,
     /// Report each resolved path once without opening anything on it.
     PathsOnly,
 }
@@ -841,14 +893,18 @@ pub enum Mode {
 /// What a session remembers of the paths it reported. Only the full
 /// variant holds a file inventory, so only it can reach `check`.
 enum Tracking {
-    Full(Inventory),
+    /// `permissions` is set in file-permissions mode.
+    Full {
+        inventory: Inventory,
+        permissions: bool,
+    },
     PathsOnly(Paths),
 }
 
 /// Something to report for an image name.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sighting {
-    /// A new or changed local executable, inspected in full mode.
+    /// A new or changed local executable, inspected unless in paths-only mode.
     Launch(Launch),
     /// A resolved path first seen in paths-only mode, or seen again after the
     /// path set filled (`cached` false). Nothing on the path was opened.
@@ -872,7 +928,10 @@ impl Inspector {
             refreshed: Instant::now(),
             stale: false,
             tracking: match mode {
-                Mode::Full => Tracking::Full(Inventory::default()),
+                Mode::Full | Mode::FilePermissions => Tracking::Full {
+                    inventory: Inventory::default(),
+                    permissions: mode == Mode::FilePermissions,
+                },
                 Mode::PathsOnly => Tracking::PathsOnly(Paths::default()),
             },
         }
@@ -880,8 +939,8 @@ impl Inspector {
 
     /// Returns a sighting to report, `Ok(None)` for unchanged or tracked
     /// repeats and for images that are not on a local disk, or why a local
-    /// image name could not be checked. Both modes apply the same name and
-    /// drive checks; only full mode then opens anything on the path.
+    /// image name could not be checked. Every mode applies the same name and
+    /// drive checks; only paths-only mode then opens nothing on the path.
     pub fn lookup(&mut self, native: &str) -> Result<Option<Sighting>, Failure> {
         let mut resolved = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, and a moved one on a
@@ -913,8 +972,11 @@ impl Inspector {
                 reason: Reason::UnsafePath,
             });
         }
-        let inventory = match &mut self.tracking {
-            Tracking::Full(inventory) => inventory,
+        let (inventory, with_permissions) = match &mut self.tracking {
+            Tracking::Full {
+                inventory,
+                permissions,
+            } => (inventory, *permissions),
             Tracking::PathsOnly(paths) => {
                 let found = paths.sight(target.path);
                 if found.as_ref().is_some_and(|found| paths.filled_by(found)) {
@@ -923,7 +985,7 @@ impl Inspector {
                 return Ok(found);
             }
         };
-        let checked = check(&target, inventory);
+        let checked = check(&target, inventory, with_permissions);
         let path = target.path;
         let (
             Observation {
@@ -932,6 +994,7 @@ impl Inspector {
                 ..
             },
             change,
+            permissions,
         ) = match checked {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
@@ -945,6 +1008,7 @@ impl Inspector {
             metadata,
             change,
             incomplete,
+            permissions,
         })))
     }
 }
@@ -955,21 +1019,44 @@ thread_local! {
     pub static CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// A new or changed file, how it changed, and in file-permissions mode what
+/// its permissions show.
+type Checked = (Observation, Change, Option<Permissions>);
+
 /// Probes a local file and, if it is new or changed, inspects and records
-/// it. Every open, from the volume root to the last stamp, happens with
-/// cloud placeholders exposed, and the thread's mode is restored before
-/// returning.
+/// it, also assessing its permissions if `with_permissions`. Every open,
+/// from the volume root to the last stamp, happens with cloud placeholders
+/// exposed, and the thread's mode is restored before returning.
 fn check(
     target: &Target,
     inventory: &mut Inventory,
-) -> Result<Option<(Observation, Change)>, Reason> {
+    with_permissions: bool,
+) -> Result<Option<Checked>, Reason> {
     #[cfg(test)]
     CHECKS.set(CHECKS.get() + 1);
     let _exposed = Exposure::new().ok_or(Reason::UnsafePath)?;
     let parent = target.parent()?;
     let name = target.file_name();
-    let probe = parent.probe(name)?;
-    inventory.record(&target.path, probe, || parent.inspect(name))
+    if !with_permissions {
+        let probe = parent.probe(name)?;
+        let found = inventory.record(&target.path, probe, || parent.inspect(name))?;
+        return Ok(found.map(|(found, change)| (found, change, None)));
+    }
+    // The probe handle stays open until its stamp misses the inventory, so
+    // that only then its volume is checked, and is closed before the data
+    // open. A probe hit reads no permissions; after a miss they can be read
+    // even if the final stamp comparison then finds the file unchanged.
+    let probe = parent.file(name, Open::Probe)?;
+    let stamp = Stamp::read(&probe)?;
+    let mut assessed = None;
+    let found = inventory.record(&target.path, stamp, || {
+        let eligible = permissions::local_disk(probe.as_handle());
+        drop(probe);
+        let (found, permissions) = parent.inspect_permissions(name, eligible)?;
+        assessed = Some(permissions);
+        Ok(found)
+    })?;
+    Ok(found.map(|(found, change)| (found, change, assessed)))
 }
 
 #[cfg(test)]
@@ -1004,7 +1091,7 @@ mod tests {
 
     fn inventory(inspector: &Inspector) -> &Inventory {
         match &inspector.tracking {
-            Tracking::Full(inventory) => inventory,
+            Tracking::Full { inventory, .. } => inventory,
             Tracking::PathsOnly(_) => panic!("paths-only inspector"),
         }
     }
@@ -1509,6 +1596,90 @@ mod tests {
         assert_eq!(inspector.lookup(link.to_str().unwrap()), Ok(None));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&link).unwrap();
+    }
+
+    #[test]
+    fn data_opens_ask_for_permissions_only_when_eligible_and_retry_only_denials() {
+        let run = |eligible, results: &[Result<u8, NTSTATUS>]| {
+            let mut kinds = Vec::new();
+            let mut results = results.iter().copied();
+            let opened = open_data(eligible, |kind| {
+                kinds.push(kind);
+                results.next().unwrap()
+            });
+            (opened, kinds)
+        };
+        use Open::{Data, DataAndPermissions as Both};
+        let denied = Err(STATUS_ACCESS_DENIED);
+        // Ineligible files get exactly the ordinary open, success or failure.
+        assert_eq!(run(false, &[Ok(1)]), (Ok((1, false)), vec![Data]));
+        assert_eq!(
+            run(false, &[denied]),
+            (denied.map(|h| (h, false)), vec![Data])
+        );
+        // Eligible files ask for both; only a denial is retried, once.
+        assert_eq!(run(true, &[Ok(1)]), (Ok((1, true)), vec![Both]));
+        assert_eq!(
+            run(true, &[denied, Ok(2)]),
+            (Ok((2, false)), vec![Both, Data])
+        );
+        assert_eq!(
+            run(true, &[denied, denied]),
+            (denied.map(|h| (h, false)), vec![Both, Data])
+        );
+        for status in [
+            STATUS_SHARING_VIOLATION,
+            STATUS_OBJECT_NAME_NOT_FOUND,
+            STATUS_REPARSE_POINT_ENCOUNTERED,
+            STATUS_FILE_IS_A_DIRECTORY,
+        ] {
+            assert_eq!(run(true, &[Err(status)]), (Err(status), vec![Both]));
+        }
+    }
+
+    #[test]
+    fn file_permissions_mode_assesses_new_and_changed_files_only() {
+        let path = scratch("permissions.exe");
+        std::fs::write(&path, pe(0x8664, 0x80)).unwrap();
+        let name = path.to_str().unwrap();
+        let mut inspector = Inspector::new(Mode::FilePermissions);
+        let reads = permissions::READS.get();
+        let launch = launched(inspector.lookup(name));
+        assert_eq!(launch.change, Change::New);
+        assert!(launch.permissions.is_some());
+        assert_eq!(permissions::READS.get(), reads + 1);
+        // Unchanged repeats read no permissions.
+        assert_eq!(inspector.lookup(name), Ok(None));
+        assert_eq!(permissions::READS.get(), reads + 1);
+        // A writer makes the check fail as in use, as in full mode, without
+        // a retry or a permissions read.
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+        let mut full = Inspector::new(Mode::Full);
+        assert_eq!(
+            full.lookup(name).map_err(|failure| failure.reason),
+            Err(Reason::InUse)
+        );
+        drop(writer);
+        let mut fresh = Inspector::new(Mode::FilePermissions);
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+        assert_eq!(
+            fresh.lookup(name).map_err(|failure| failure.reason),
+            Err(Reason::InUse)
+        );
+        assert_eq!(permissions::READS.get(), reads + 1);
+        drop(writer);
+        // A changed file is assessed again. A different length makes the
+        // change certain even when the write keeps the timestamp.
+        std::fs::write(&path, pe(0x14c, 0x84)).unwrap();
+        let launch = launched(inspector.lookup(name));
+        assert!(matches!(launch.change, Change::Changed { .. }));
+        assert!(launch.permissions.is_some());
+        assert_eq!(permissions::READS.get(), reads + 2);
+        // Full mode never assesses permissions.
+        let launch = launched(full.lookup(name));
+        assert_eq!(launch.permissions, None);
+        assert_eq!(permissions::READS.get(), reads + 2);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
