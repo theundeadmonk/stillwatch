@@ -256,10 +256,15 @@ pub struct Batch(pub [u8; BATCH]);
 pub struct Directory(OwnedHandle);
 
 impl Directory {
-    /// Opens `name` in `parent` as `Open::Listing`, or, if `name` is empty,
-    /// `parent` itself again.
+    /// Opens `name` in `parent` as `Open::Listing`.
     pub fn open(parent: BorrowedHandle<'_>, name: &str) -> Result<Self, NTSTATUS> {
         open(Some(parent), name, Open::Listing).map(Self)
+    }
+
+    /// Opens the folder `handle` names again, as `Open::Listing`. The empty
+    /// name is supplied here and never taken from input.
+    pub fn reopen(handle: BorrowedHandle<'_>) -> Result<Self, NTSTATUS> {
+        open(Some(handle), "", Open::Listing).map(Self)
     }
 
     pub fn handle(&self) -> BorrowedHandle<'_> {

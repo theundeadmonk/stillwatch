@@ -399,9 +399,7 @@ fn classify(record: &Record<'_>) -> Pick {
 /// same file on volume `volume`. No other way in is tried.
 fn enter(parent: BorrowedHandle<'_>, name: &str, volume: u32) -> Result<Directory, Reason> {
     let (probe, id) = probe(parent, name, volume)?;
-    let directory = reopen(probe.as_handle(), id, volume)?;
-    drop(probe);
-    Ok(directory)
+    reopen(probe.as_handle(), id, volume)
 }
 
 /// Opens `name` in `parent` for its attributes, and returns the handle and
@@ -417,11 +415,10 @@ fn probe(
     Ok((probe, id))
 }
 
-/// Opens the folder `probe` holds again, to list it. The empty name names
-/// the probe's own file and is never taken from input. The listing handle
+/// Opens the folder `probe` holds again, to list it. The listing handle
 /// must pass the same checks and name the same file, `id`.
 fn reopen(probe: BorrowedHandle<'_>, id: u64, volume: u32) -> Result<Directory, Reason> {
-    let directory = Directory::open(probe, "").map_err(Reason::Reopen)?;
+    let directory = Directory::reopen(probe).map_err(Reason::Reopen)?;
     verify(directory.handle(), volume, Some(id))?;
     Ok(directory)
 }
@@ -464,11 +461,11 @@ fn same(identity: &native::Identity, volume: u32, id: Option<u64>) -> Result<u64
 /// could not be written or flushed. A write failure keeps the first gap
 /// already recorded.
 fn finish(report: &Report, err: &mut impl Write) -> u8 {
-    let (code, state) = match report.stop {
-        Some(Stop::Write) => (1, "could not write the candidate tree"),
-        Some(_) => (2, "incomplete candidate tree"),
-        None if report.gaps > 0 => (2, "incomplete candidate tree"),
-        None => (0, "candidate tree complete"),
+    let (code, state, stop) = match report.stop {
+        Some(Stop::Write) => (1, "could not write the candidate tree", None),
+        Some(stop) => (2, "incomplete candidate tree", Some(stop)),
+        None if report.gaps > 0 => (2, "incomplete candidate tree", None),
+        None => (0, "candidate tree complete", None),
     };
     let mut line = format!(
         "Stillwatch: {state}: {}, {}",
@@ -479,7 +476,7 @@ fn finish(report: &Report, err: &mut impl Write) -> u8 {
         line.push_str(", first gap: ");
         line.push_str(&describe(reason));
     }
-    if let Some(stop) = report.stop.filter(|&stop| stop != Stop::Write) {
+    if let Some(stop) = stop {
         line.push_str(", stopped: ");
         line.push_str(&candidates::describe(stop));
     }
@@ -515,7 +512,7 @@ mod tests {
             FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_HIDDEN,
             FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
             FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
-            FILE_ATTRIBUTE_VIRTUAL,
+            FILE_ATTRIBUTE_VIRTUAL, FILE_FLAG_BACKUP_SEMANTICS,
         },
     };
 
@@ -1072,7 +1069,7 @@ mod tests {
         let _locked = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
-            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS, to open a folder.
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
             .open(dir.path("held"))
             .unwrap();
         let rejected = reopen(held.as_handle(), id, volume).err();
@@ -1099,7 +1096,7 @@ mod tests {
         let _held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
-            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS, to open a folder.
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
             .open(dir.path("f200"))
             .unwrap();
         let (out, report) = walked(&dir.scope(), &LIMITS);

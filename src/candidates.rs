@@ -426,7 +426,7 @@ pub(crate) mod tests {
     const PLAIN: u32 = FILE_ATTRIBUTE_ARCHIVE.0;
     const FOLDER: u32 = FILE_ATTRIBUTE_DIRECTORY.0;
 
-    pub(crate) fn broken() -> io::Error {
+    fn broken() -> io::Error {
         io::ErrorKind::BrokenPipe.into()
     }
 
@@ -449,7 +449,7 @@ pub(crate) mod tests {
 
     /// A well-formed batch of the given entries, in order, the last
     /// unpadded.
-    pub(crate) fn batch(entries: &[(u32, &[u16])]) -> Vec<u8> {
+    fn batch(entries: &[(u32, &[u16])]) -> Vec<u8> {
         let mut bytes = Vec::new();
         for (at, (attributes, name)) in entries.iter().enumerate() {
             let next = if at + 1 == entries.len() {

@@ -957,21 +957,21 @@ selected folder, in two steps:
    with an empty relative name, to list it. The listing handle must pass
    the same checks and report the same volume serial number and file ID.
 
-A folder replaced by a file between listing and opening is opened, for
-its attributes only, then refused by them before any listing access is
-asked for; its data is not read. A folder renamed or
-replaced after the first check is still the one listed. No other way to
-list a folder is tried: if the second open is refused, unsupported by a
-file system filter or a Windows version, or any check fails, the folder is
-a gap. The empty-name second open works on the NTFS systems tested; that
-it works on every Windows build or with every filter is not claimed.
+A folder replaced by a file between listing and opening is opened, for its
+attributes only, then refused by them before any listing access is asked
+for; its data is not read. A folder renamed or replaced after the first
+check is still the one listed. No other way to list a folder is tried: if
+the second open is refused, unsupported by a file system filter or a
+Windows version, or any check fails, the folder is a gap. The empty-name
+second open works on the NTFS systems tested; that it works on every
+Windows build or with every filter is not claimed.
 
 These are consistency checks on handles that are already open, not proof
 of locality or containment. Opening a folder can still reach a bind link,
 filter, storage provider or remote storage before any check is made, a
-risk tracked in issue #11,
-and the risk grows with every folder opened. A plain folder found at a
-name when it is opened is accepted, even if it replaced the one listed.
+risk tracked in issue #11, and the risk grows with every folder opened. A
+plain folder found at a name when it is opened is accepted, even if it
+replaced the one listed.
 
 ### Output
 
@@ -1010,11 +1010,11 @@ is printed. `kind` is one of:
 There is one row per skipped entry; nothing below a skipped folder is
 estimated. Other names, `.` and `..` are ignored. Rows come in listing
 order, depth first: a folder's rows come where it is listed. Nothing is
-sorted or merged: each hard link is a separate name.
-The walk is live, not a snapshot: names and folders added, removed, moved
-or renamed during it can be missed, repeated or stale, and a moved folder
-can take part of the tree outside the selection while it is listed. Treat
-every path as untrusted text, never as an instruction to open it.
+sorted or merged: each hard link is a separate name. The walk is live, not
+a snapshot: names and folders added, removed, moved or renamed during it
+can be missed, repeated or stale, and a moved folder can take part of the
+tree outside the selection while it is listed. Treat every path as
+untrusted text, never as an instruction to open it.
 
 ### Limits, exit codes and stopping
 
@@ -1043,14 +1043,15 @@ a hexadecimal status code when one is available; never a path. For example:
     Stillwatch: incomplete candidate tree: 3 candidates, 2 gaps, first gap: folder reopen failed (status 0xC0000043), stopped: record limit reached.
 
 Counts are singular for one, as in `1 candidate, 1 gap`. The exit code is
-0 only when the whole tree was listed with no gap. It is
-2 for any gap, a refused selected folder or a limit. It is 1 for a usage
-error, a setup failure, or when stdout or stderr cannot be written or
-flushed, which takes priority: a stdout failure stops the pass at once and
-is summarized as `Stillwatch: could not write the candidate tree` with the
-counts and the reason for the first gap already found, if any. Stopping, Ctrl+C and stalled output behave as in
-[Candidate names](#candidate-names). While a pass is stalled, its open
-folders stay open, which can delay renaming or deleting them.
+0 only when the whole tree was listed with no gap. It is 2 for any gap, a
+refused selected folder or a limit. It is 1 for a usage error, a setup
+failure, or when stdout or stderr cannot be written or flushed, which
+takes priority: a stdout failure stops the pass at once and is summarized
+as `Stillwatch: could not write the candidate tree` with the counts and
+the reason for the first gap already found, if any. Stopping, Ctrl+C and
+stalled output behave as in [Candidate names](#candidate-names). While a
+pass is stalled, its open folders stay open, which can delay renaming or
+deleting them.
 
 ## Failed checks
 
