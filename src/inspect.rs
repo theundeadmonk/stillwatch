@@ -1171,6 +1171,11 @@ fn check(
     Ok(found.map(|(found, change)| (found, change, direct, replaced)))
 }
 
+/// A reader of one previously listed file, kept test-only until a consumer
+/// is approved.
+#[cfg(test)]
+mod listed_file;
+
 #[cfg(test)]
 mod tests {
     use super::*;

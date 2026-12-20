@@ -13,7 +13,11 @@ use std::{
 
 /// A header screen kept test-only until a consumer is approved.
 #[cfg(test)]
-mod classifier;
+pub(crate) mod classifier;
+
+/// The generated control the test-only listed-file reader inspects.
+#[cfg(test)]
+pub(crate) use tests::listed_fixture;
 
 /// Largest accepted offset of the PE header. It permits a seek, not a read.
 const MAX_PE_OFFSET: u32 = 1 << 20;
@@ -910,6 +914,25 @@ mod tests {
                 translation(&[(0x0409, 0x04b0)]),
             ],
         )
+    }
+
+    /// A program-like x64 GUI image with the typical version resource: its
+    /// executable image flag, alignments, image and header sizes are set,
+    /// and its entry point lies in the file data of its executable section.
+    pub(crate) fn listed_fixture() -> Vec<u8> {
+        let rsrc = versions(&[(1033, typical())]);
+        let mut b = x64(&rsrc);
+        let optional = PE_AT + 24;
+        let image_size = (SECTION_RVA + rsrc.len() as u32).next_multiple_of(0x1000);
+        put16(&mut b, PE_AT + 22, 0x0002);
+        put32(&mut b, optional + 16, SECTION_RVA);
+        put32(&mut b, optional + 32, 0x1000);
+        put32(&mut b, optional + 36, 0x200);
+        put32(&mut b, optional + 56, image_size);
+        put32(&mut b, optional + 60, RAW as u32);
+        put16(&mut b, optional + 68, 2);
+        put32(&mut b, optional + 240 + 36, 0x6000_0060);
+        b
     }
 
     fn read_bytes(bytes: &[u8]) -> Result<Image, Fault> {

@@ -4,6 +4,12 @@
 //! the optional header and the section table, and nothing else. The answer
 //! describes header declarations only: it never claims that an image is
 //! valid, loadable, trusted or meant for the CPU it runs on.
+//!
+//! Test-only. Removal: at the next #12 consumer decision, or before closing
+//! #12 if sooner, if a safe consumer is declined or abandoned, the producer
+//! cannot supply trustworthy matching IDs, or locality rules a consumer out,
+//! propose removing this module and its now-unused helpers, subject to
+//! owner approval.
 
 use super::{
     Fault, MAX_PE_OFFSET, MAX_SECTIONS, SECTION_SIZE, Source, Step, Stop, incomplete, le16, le32,
@@ -25,7 +31,7 @@ const CLR_HEADER: u64 = 72;
 
 /// What screened headers resemble.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HeaderKind {
+pub(crate) enum HeaderKind {
     /// GUI or console headers whose native entry point, or with none a CLR
     /// header, lies in a section's file data.
     ProgramLike,
@@ -41,7 +47,7 @@ pub(super) enum HeaderKind {
 
 /// Screens the headers of the image in `reader`, whose recorded length is
 /// `len`. Failed seeks and reads, and an end of file before `len`, are faults.
-pub(super) fn classify(reader: impl Read + Seek, len: u64) -> Result<HeaderKind, Fault> {
+pub(crate) fn classify(reader: impl Read + Seek, len: u64) -> Result<HeaderKind, Fault> {
     let mut source = Source {
         reader,
         len,
