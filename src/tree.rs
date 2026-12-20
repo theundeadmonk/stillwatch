@@ -1467,12 +1467,9 @@ mod tests {
         for folder in ["tree\\sub", "locked", "empty"] {
             mkdir(&dir.path(folder));
         }
-        for file in [
-            "tree\\a.exe",
-            "tree\\sub\\b.exe",
-            "tree\\notes.txt",
-            "file.exe",
-        ] {
+        // Root 1 holds one nested candidate and one other name, so its rows
+        // do not depend on listing order.
+        for file in ["tree\\sub\\b.exe", "tree\\notes.txt", "file.exe"] {
             touch(&dir.path(file));
         }
         let _locked = std::fs::OpenOptions::new()
@@ -1494,12 +1491,10 @@ mod tests {
         .map(|path| scope_of(&dir.path(path)))
         .collect();
         let expected = [
-            "1\tcandidate\ta.exe",
             "1\tcandidate\tsub\\\\b.exe",
             "2\tskipped_folder\t.",
             "3\tskipped_folder\t.",
             "5\tcandidate\tb.exe",
-            "6\tcandidate\ta.exe",
             "6\tcandidate\tsub\\\\b.exe",
             "7\tskipped_folder\t.",
         ];
@@ -1508,7 +1503,7 @@ mod tests {
         assert_eq!(
             report,
             Report {
-                candidates: 5,
+                candidates: 3,
                 gaps: 3,
                 first: Some((2, NOT_FOUND)),
                 stop: None,
@@ -1524,7 +1519,7 @@ mod tests {
         let err = String::from_utf8(err).unwrap();
         assert_eq!(
             err.strip_prefix(&notice(7)).unwrap(),
-            "Stillwatch: incomplete candidate tree: 5 candidates, 3 gaps, roots attempted: 7 of \
+            "Stillwatch: incomplete candidate tree: 3 candidates, 3 gaps, roots attempted: 7 of \
              7, first gap at root 2: folder open failed (status 0xC0000034, not found).\n"
         );
         let name = dir.0.file_name().unwrap().to_str().unwrap();

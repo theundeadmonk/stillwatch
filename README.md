@@ -71,8 +71,8 @@ exactly `--paths-only`, exactly `--file-permissions`, exactly
 `--permissions`, exactly `--registered`, exactly `--packages`, exactly
 `--candidates` followed by one folder, or exactly `--candidate-tree`
 followed by 1 to 16 folders. Earlier versions ignored arguments; any other
-argument, a repeat, a combination or a typo now prints a usage message and
-exits with an error before any work starts.
+argument, a repeated switch, a combination or a typo now prints a usage
+message and exits with an error before any work starts.
 
 ## Stopping and restarting
 
@@ -976,11 +976,12 @@ folder was on the same drive, and walked with its own stack, depth and
 relative path; all its folders are closed before the next one is opened.
 Only the output, the shared limits and the counts for the summary carry
 over. Duplicate, case-variant, nested and overlapping selections are each
-walked in full: nothing is merged, sorted, canonicalized or removed, so the
-same file can be listed more than once. A folder selected inside another
-is checked as a selected folder, under the rules for one, which can differ
-from how it is checked as a folder below another. Each further folder,
-repeats included, opens and lists more of the disk.
+walked on their own when reached, within the shared limits: nothing is
+merged, sorted, canonicalized or removed, so the same file can be listed
+more than once. A folder selected inside another is checked as a selected
+folder, under the rules for one, which can differ from how it is checked
+as a folder below another. Each further folder, repeats included, can open
+and list more of the disk.
 
 Each folder below the selected one is opened by its single checked name
 relative to its already open parent, never by a full path, with the same
