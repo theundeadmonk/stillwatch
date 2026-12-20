@@ -914,23 +914,35 @@ mod tests {
         assert!(row(1, &launch("C:\\a.exe", Change::Uncached)).ends_with("\tuncached"));
     }
 
+    /// A launch row as permission modes report it; `replacement` is only
+    /// set in permissions mode.
+    fn assessed(
+        path: &str,
+        version: &str,
+        change: Change,
+        permissions: Permissions,
+        replacement: Option<Replacement>,
+    ) -> Sighting {
+        Sighting::Launch(Launch {
+            path: path.into(),
+            metadata: Metadata {
+                arch: Some("x64".into()),
+                product: Some(format!("P{version}")),
+                company: None,
+                product_version: Some(version.into()),
+                file_version: Some(version.into()),
+            },
+            change,
+            incomplete: false,
+            permissions: Some(permissions),
+            replacement,
+        })
+    }
+
     #[test]
     fn file_permissions_rows_have_ten_fields_and_no_hidden_characters() {
         let launch = |path: &str, version: &str, change, permissions| {
-            Sighting::Launch(Launch {
-                path: path.into(),
-                metadata: Metadata {
-                    arch: Some("x64".into()),
-                    product: Some(format!("P{version}")),
-                    company: None,
-                    product_version: Some(version.into()),
-                    file_version: Some(version.into()),
-                },
-                change,
-                incomplete: false,
-                permissions: Some(permissions),
-                replacement: None,
-            })
+            assessed(path, version, change, permissions, None)
         };
         assert_eq!(
             row(
@@ -1038,20 +1050,7 @@ mod tests {
     #[test]
     fn permissions_rows_have_eleven_fields_and_no_hidden_characters() {
         let launch = |path: &str, version: &str, change, permissions, replacement| {
-            Sighting::Launch(Launch {
-                path: path.into(),
-                metadata: Metadata {
-                    arch: Some("x64".into()),
-                    product: Some(format!("P{version}")),
-                    company: None,
-                    product_version: Some(version.into()),
-                    file_version: Some(version.into()),
-                },
-                change,
-                incomplete: false,
-                permissions: Some(permissions),
-                replacement: Some(replacement),
-            })
+            assessed(path, version, change, permissions, Some(replacement))
         };
         assert_eq!(
             row(
@@ -1071,6 +1070,8 @@ mod tests {
         // eleventh field.
         for (permissions, direct) in [
             (Permissions::Write, "warning: broad file write grant"),
+            (Permissions::Append, "warning: broad append grant"),
+            (Permissions::Unrestricted, "warning: unrestricted file DACL"),
             (Permissions::Unknown, "file permissions unknown"),
             (Permissions::NoMatch, "no matching broad file grant"),
         ] {

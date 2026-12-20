@@ -170,23 +170,14 @@ thread_local! {
     pub static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Assesses the DACL of `file`, which must have been opened with
-/// READ_CONTROL. The handle's volume is checked again first, and the
-/// descriptor is read once into fixed storage, never retried or resized.
-pub fn assess(file: &File) -> Permissions {
-    let handle = file.as_handle();
-    if !acl_disk(handle) {
-        return Permissions::Unknown;
-    }
-    read(handle).map_or(Permissions::Unknown, |rules| rules.direct())
-}
-
-/// Assesses `file` like `assess`, and the broad replacement grants of it and
-/// `folder`, the folder it was opened through. Both are unknown unless the
-/// file's handle is on a local disk with persistent ACLs. The file's DACL is
-/// read only if `readable`, its handle having READ_CONTROL; the folder's
-/// only if given, which needs READ_CONTROL and synchronous I/O, and its own
-/// volume checks pass. Each is read at most once, the file's first.
+/// Assesses the direct write grants on `file`, and the broad replacement
+/// grants of it and `folder`, the folder it was opened through. Both are
+/// unknown unless the file's handle is on a local disk with persistent ACLs,
+/// checked again first. The file's DACL is read only if `readable`, its
+/// handle having READ_CONTROL; the folder's only if given, which needs
+/// READ_CONTROL and synchronous I/O, and its own volume checks pass. Each
+/// descriptor is read at most once, the file's first, into fixed storage,
+/// never retried or resized.
 pub fn assess_both(
     file: &File,
     readable: bool,
@@ -989,7 +980,7 @@ mod tests {
         assert!(persistent_acls(handle));
         // A handle without READ_CONTROL cannot read the DACL.
         let reads = READS.get();
-        assert_eq!(assess(&exe), Permissions::Unknown);
+        assert_eq!(assess_both(&exe, true, None).0, Permissions::Unknown);
         assert_eq!(READS.get(), reads + 1);
         // Without a readable file or folder nothing is read for both.
         let unknown = (Permissions::Unknown, Replacement::Unknown);

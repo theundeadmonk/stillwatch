@@ -539,8 +539,11 @@ How permissions are read:
   same name in the same parent folder; its permissions are then not read
   and the column shows `replacement permissions unknown`.
 - When a file is inspected, it is probed and opened as in file-permissions
-  mode, and the folder handle stays open until both assessments are done,
-  so at most two handles are held: the folder and the file. Only if the
+  mode. If the probe handle's volume reports a local disk and the folder's
+  open was allowed to read its permissions, the folder handle stays open
+  until both assessments are done, so at most two handles are held: the
+  folder and the file. Otherwise it is closed once the file is open, as in
+  file-permissions mode. Only if the
   probe handle's volume reports a local disk, and after the file was read
   and its stamp checked, the file handle's volume reports a local disk
   with persistent ACLs, are any permissions read; otherwise both columns
@@ -560,9 +563,10 @@ How permissions are read:
   no DACL (a null DACL) allows all three groups every right; an empty DACL
   allows nothing.
 
-Limits: the folder's permissions are those of the folder the file was
-opened through, at that time; the folder and file are read one after the
-other, not at once, and either can be moved, renamed or changed at any time.
+Limits: the folder's permissions are read after the file was inspected,
+through the handle of the folder the file was opened through, not the folder
+now at that path; the folder and file are read one after the other, not at
+once, and either can be moved, renamed or changed at any time.
 The file that was launched, and what a later process sees at the path, may
 differ. Holding the folder handle a little longer than file-permissions
 mode can briefly delay an updater that renames or deletes that folder.
