@@ -2,7 +2,8 @@
 //!
 //! Each open names either an absolute volume root or exactly one child of an
 //! open parent folder. No open follows a reparse point, and no name is parsed
-//! by Win32. Callers validate names and attributes; this module only opens.
+//! by Win32. Callers validate names and attributes; this module only opens,
+//! and lists a folder opened for that alone.
 //!
 //! Needs Windows 10 version 1709 or later: the thread placeholder mode
 //! functions are imported from ntdll when the program starts.
@@ -10,26 +11,27 @@
 use std::{
     io,
     marker::PhantomData,
-    os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
 };
 use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
-            RtlSetThreadPlaceholderCompatibilityMode,
+            FILE_SYNCHRONOUS_IO_NONALERT, FileDirectoryInformation, NTCREATEFILE_CREATE_OPTIONS,
+            NtCreateFile, NtQueryDirectoryFile, RtlSetThreadPlaceholderCompatibilityMode,
         },
     },
     Win32::{
         Foundation::{
             HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, STATUS_INVALID_HANDLE,
-            STATUS_OBJECT_NAME_INVALID, STATUS_SUCCESS, UNICODE_STRING,
+            STATUS_OBJECT_NAME_INVALID, STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            FILE_ACCESS_RIGHTS, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES,
-            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FileBasicInfo, GetFileInformationByHandleEx, READ_CONTROL, SYNCHRONIZE,
+            FILE_ACCESS_RIGHTS, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_LIST_DIRECTORY,
+            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+            GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -84,6 +86,13 @@ pub enum Open {
     Data,
     /// As `Data`, also allowed to read the file's permissions.
     DataAndPermissions,
+    /// A volume root or folder on the way to a listed folder, for its
+    /// attributes only, for synchronous I/O.
+    SyncFolder,
+    /// As `SyncFolder`, also allowed to list the folder. A file opens too,
+    /// as the access bit is shared with reading data: callers check the
+    /// attributes before listing anything.
+    Listing,
 }
 
 /// Opens `name` relative to `parent`, or as an absolute native name without
@@ -112,6 +121,7 @@ pub fn open(
     let file = unfollowed | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
     let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let data = SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA;
+    let sync = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
     let (access, share, options): (
         FILE_ACCESS_RIGHTS,
         FILE_SHARE_MODE,
@@ -129,6 +139,14 @@ pub fn open(
             data | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_DELETE,
             file,
+        ),
+        // FILE_DIRECTORY_FILE is left out: it cannot be combined with
+        // FILE_OPEN_NO_RECALL.
+        Open::SyncFolder => (sync, all, unfollowed | FILE_SYNCHRONOUS_IO_NONALERT),
+        Open::Listing => (
+            sync | FILE_LIST_DIRECTORY,
+            all,
+            unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
         ),
     };
     let mut handle = HANDLE::default();
@@ -175,6 +193,80 @@ pub fn attributes(handle: BorrowedHandle<'_>) -> io::Result<u32> {
         )?;
     }
     Ok(info.FileAttributes)
+}
+
+/// True if the open file's volume reports the NTFS file system. False if
+/// it reports any other or cannot be read.
+pub fn ntfs(handle: BorrowedHandle<'_>) -> bool {
+    // MAX_PATH + 1 units, the documented size of the name buffer.
+    let mut name = [0u16; 261];
+    // Only the file system name is requested, into a local buffer of the
+    // length passed. The handle is open.
+    let read = unsafe {
+        GetVolumeInformationByHandleW(
+            HANDLE(handle.as_raw_handle()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut name),
+        )
+    };
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    read.is_ok() && name[..end] == b"NTFS".map(u16::from)
+}
+
+/// Bytes of one directory listing batch.
+pub const BATCH: usize = 32 << 10;
+
+/// Storage for one directory listing batch, aligned for its records.
+#[repr(C, align(8))]
+pub struct Batch(pub [u8; BATCH]);
+
+/// A folder opened as `Open::Listing`, for synchronous I/O, so a listing
+/// call returns only once the batch is complete.
+pub struct Directory(OwnedHandle);
+
+impl Directory {
+    /// Opens `name` in `parent` as `Open::Listing`.
+    pub fn open(parent: BorrowedHandle<'_>, name: &str) -> Result<Self, NTSTATUS> {
+        open(Some(parent), name, Open::Listing).map(Self)
+    }
+
+    pub fn handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+
+    /// Asks for the next batch of names in this folder, with their
+    /// FILE_DIRECTORY_INFORMATION, into `batch`. Returns the status and the
+    /// byte count reported, neither checked here.
+    pub fn list(&self, batch: &mut Batch) -> (NTSTATUS, usize) {
+        let mut io_status = IO_STATUS_BLOCK::default();
+        // The handle is open for synchronous, nonalertable I/O, with no
+        // event or APC, so the call completes before returning: the buffer,
+        // of the length passed, and the status block outlive it.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                HANDLE(self.0.as_raw_handle()),
+                None,
+                None,
+                None,
+                &mut io_status,
+                batch.0.as_mut_ptr().cast(),
+                BATCH as u32,
+                FileDirectoryInformation,
+                0,
+                None,
+                0,
+            )
+        };
+        // Pending I/O could still write to the batch or status block after
+        // they are released, so stop the process instead.
+        if status == STATUS_PENDING {
+            std::process::abort();
+        }
+        (status, io_status.Information)
+    }
 }
 
 #[cfg(test)]
