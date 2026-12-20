@@ -75,6 +75,9 @@ impl Drop for Exposure {
 pub enum Open {
     /// A volume root or folder, for its attributes only.
     Folder,
+    /// As `Folder`, for synchronous I/O, also allowed to read the folder's
+    /// permissions.
+    FolderAndPermissions,
     /// A file, for its attributes only.
     Probe,
     /// A file, to read its data. Others may not write it meanwhile.
@@ -115,6 +118,11 @@ pub fn open(
         NTCREATEFILE_CREATE_OPTIONS,
     ) = match kind {
         Open::Folder => (FILE_READ_ATTRIBUTES, all, unfollowed),
+        Open::FolderAndPermissions => (
+            SYNCHRONIZE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            all,
+            unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
+        ),
         Open::Probe => (SYNCHRONIZE | FILE_READ_ATTRIBUTES, all, file),
         Open::Data => (data, FILE_SHARE_READ | FILE_SHARE_DELETE, file),
         Open::DataAndPermissions => (

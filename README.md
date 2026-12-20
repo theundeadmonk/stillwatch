@@ -34,7 +34,13 @@ grants in the permissions of each executable inspected, run:
 
     .\target\release\stillwatch.exe --file-permissions
 
-See [File-permissions mode](#file-permissions-mode). To list desktop app
+See [File-permissions mode](#file-permissions-mode). To also look for broad
+grants on each executable's folder and file that could together replace it,
+run:
+
+    .\target\release\stillwatch.exe --permissions
+
+See [Permissions mode](#permissions-mode). To list desktop app
 registrations once and exit, without monitoring, from an ordinary terminal,
 run:
 
@@ -46,8 +52,8 @@ of your own account once and exit, also without monitoring, run:
     .\target\release\stillwatch.exe --packages
 
 See [App packages](#app-packages). Stillwatch accepts no arguments, exactly
-`--paths-only`, exactly `--file-permissions`, exactly `--registered` or
-exactly `--packages`. Earlier
+`--paths-only`, exactly `--file-permissions`, exactly `--permissions`,
+exactly `--registered` or exactly `--packages`. Earlier
 versions ignored arguments; any other argument, a repeat, a combination or a
 typo now prints a usage message and exits with an error before any work
 starts.
@@ -101,7 +107,9 @@ local executable prints one tab-separated line to stdout (see
 nothing there. Diagnostics, including sampled
 [failed checks](#failed-checks), go to stderr only. In
 [file-permissions mode](#file-permissions-mode), each line on stdout also
-has a tenth column, which can hold a warning. The nine columns are:
+has a tenth column, which can hold a warning, and in
+[permissions mode](#permissions-mode) also an eleventh. The nine columns
+are:
 
     PID  name  path  architecture  product  company  product-version  file-version  inventory
 
@@ -474,8 +482,95 @@ can still affect the opens, as in the default mode. The permissions are
 those of the file read through that handle when it was read, which may not
 be the file that was launched, and they can change at any time afterwards.
 The containing folder is not checked, so a file that cannot be overwritten
-may still be replaceable through its folder. Opening each executable is
-needed, as in the default mode.
+may still be replaceable through its folder; see
+[permissions mode](#permissions-mode). Opening each executable is needed,
+as in the default mode.
+
+## Permissions mode
+
+With `--permissions`, Stillwatch does everything `--file-permissions` does,
+with the same tenth column, and adds an eleventh: what the permissions of
+the executable's folder and of the file itself show about broad grants that
+could together replace the file. The folder is the one the file was opened
+through, the last folder of the checked walk from the volume root, or the
+volume root itself for a file directly in it. `--file-permissions` and the
+other modes are unchanged. At startup it prints a notice to stderr that
+summarizes the limits below.
+
+    PID  name  path  architecture  product  company  product-version  file-version  inventory  file-permissions  replacement
+
+The last column is one of:
+
+| Value | Meaning |
+|---|---|
+| `warning: broad replacement grants` | the same one of Everyone, Authenticated Users or BUILTIN\Users is allowed to add a file to the folder (`FILE_ADD_FILE`) and to delete the file, either through the folder (`FILE_DELETE_CHILD`) or through the file's own `DELETE` right, with no conflicting rule for those rights |
+| `no matching broad replacement grants` | none of those three groups may add a file to the folder, or none may delete the file by either route |
+| `replacement permissions unknown` | the evidence could not be read, was not supported, or did not settle it |
+
+Both warnings can appear on one line. Rules are compared only within one
+group: if one group may add a file and only another may delete it, the
+result is unknown, because Stillwatch does not know whether one user is in
+both. For the same reason a real overlap of groups can be missed. Adding
+a file alone, deleting alone, reading and writing the file's data alone
+never produce this warning; writing is the tenth column's. Hidden
+characters are shown as spaces in every column, as in file-permissions
+mode.
+
+Like the tenth column, this is evidence of broad rules, not of malware,
+not that the file was or will be replaced, and not that a particular account
+can replace it. Only the immediate folder is considered; its parent
+folders, the owner, `CREATOR OWNER`, `WRITE_DAC` and `WRITE_OWNER`,
+read-only attributes, sharing and locks, tokens, integrity levels,
+administrator rights, traversal and other policy are not. No replacement is
+ever attempted.
+
+How permissions are read:
+
+- On every check of a path, including unchanged repeats, the walk opens
+  that last folder asking also for `READ_CONTROL` and for synchronous I/O
+  (`SYNCHRONIZE`), with the same sharing and flags otherwise. Folders
+  above it are opened as in the default mode. Requesting that access
+  happens before the probe and so before Stillwatch knows whether the file
+  changed; it can produce audit events, break opportunistic locks or wait
+  on other programs, and some file systems or filters can refuse it with
+  an error other than access denied, which then fails the check where
+  file-permissions mode would succeed. If Windows refuses it as access
+  denied, the folder is opened once more with the ordinary access, by the
+  same name in the same parent folder; its permissions are then not read
+  and the column shows `replacement permissions unknown`.
+- When a file is inspected, it is probed and opened as in file-permissions
+  mode. If the probe handle's volume reports a local disk and the folder's
+  open was allowed to read its permissions, the folder handle stays open
+  until both assessments are done, so at most two handles are held: the
+  folder and the file. Otherwise it is closed once the file is open, as in
+  file-permissions mode. Only if the
+  probe handle's volume reports a local disk, and after the file was read
+  and its stamp checked, the file handle's volume reports a local disk
+  with persistent ACLs, are any permissions read; otherwise both columns
+  are unknown. The file's DACL is read first, if its open was allowed to,
+  then the folder's, if its open was allowed to and its own volume checks
+  pass. Each is requested once into the same kind of fixed 4,096-byte
+  buffer, and decoded by the same reader, with the same limits, as in
+  file-permissions mode. Nothing is opened again by name for them.
+- An unreadable or undecodable file DACL leaves the file's delete route
+  unknown, but a folder that alone allows the same group to add and delete
+  still warns. An unreadable folder always gives unknown.
+- For each of the three rights, a broad grant together with an applicable
+  deny rule for anyone, or a conditional allow rule touching that right,
+  makes that right unknown; the other route can still decide. A deny rule
+  with no broad grant of that right counts as no grant. A conditional rule
+  touching only `DELETE` does not change the tenth column. A folder with
+  no DACL (a null DACL) allows all three groups every right; an empty DACL
+  allows nothing.
+
+Limits: the folder's permissions are read after the file was inspected,
+through the handle of the folder the file was opened through, not the folder
+now at that path; the folder and file are read one after the other, not at
+once, and either can be moved, renamed or changed at any time.
+The file that was launched, and what a later process sees at the path, may
+differ. Holding the folder handle a little longer than file-permissions
+mode can briefly delay an updater that renames or deletes that folder.
+Permission changes alone may not be noticed, as in file-permissions mode.
 
 ## Registered software
 

@@ -1,21 +1,24 @@
 //! Reads one executable's own permissions (DACL) in `--file-permissions` mode
-//! and looks only for broad write or append grants.
+//! and looks only for broad write or append grants. In `--permissions` mode
+//! the DACL of the folder it was opened through is also read, and the two are
+//! checked for broad grants that could together replace the file.
 //!
-//! The descriptor comes from one `GetKernelObjectSecurity` call on the data
-//! handle that was inspected, after both disk-device and persistent ACL
-//! checks on that handle. It is then decoded as bytes by a narrow reader of
+//! Each descriptor comes from one `GetKernelObjectSecurity` call on the
+//! handle that was inspected or the folder handle it was opened through,
+//! after both disk-device and persistent ACL checks on that handle. It is then decoded as bytes by a narrow reader of
 //! the self-relative layout in Microsoft's MS-DTYP sections 2.4.2 (SID),
 //! 2.4.4 (ACE), 2.4.5 (ACL) and 2.4.6 (security descriptor). Anything outside
 //! the supported subset is reported as unknown, never as a partial result.
 //!
 //! The result is evidence about rules in the ACL, not about who can actually
-//! write the file: tokens, group membership, integrity levels, the owner,
-//! the folder and other policy are not considered.
+//! write or replace the file: tokens, group membership, integrity levels,
+//! the owner, ancestor folders, attributes, locks and other policy are not
+//! considered.
 
 use crate::pe::{le16, le32};
 use std::{
     fs::File,
-    os::windows::io::{AsRawHandle, BorrowedHandle},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle},
 };
 use windows::{
     Wdk::Storage::FileSystem::{FileFsDeviceInformation, NtQueryVolumeInformationFile},
@@ -54,6 +57,33 @@ impl Permissions {
             Self::Unrestricted => "warning: unrestricted file DACL",
             Self::Unknown => "file permissions unknown",
             Self::NoMatch => "no matching broad file grant",
+        }
+    }
+}
+
+/// What a folder's and its file's DACLs show about broad grants that could
+/// together replace the file: adding a file to the folder, and deleting the
+/// file through the folder or through the file's own DACL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replacement {
+    /// The same one of Everyone, Authenticated Users or BUILTIN\Users is
+    /// allowed to add files to the folder and, without a conflicting deny
+    /// or conditional rule, to delete the file by either route.
+    Grants,
+    /// No broad group is allowed to add files to the folder, or none is
+    /// allowed to delete the file by either route.
+    NoMatch,
+    /// The evidence was unavailable, unsupported or not conclusive.
+    Unknown,
+}
+
+impl Replacement {
+    /// Fixed printable ASCII text for the output cell.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grants => "warning: broad replacement grants",
+            Self::NoMatch => "no matching broad replacement grants",
+            Self::Unknown => "replacement permissions unknown",
         }
     }
 }
@@ -101,6 +131,12 @@ pub fn local_disk(handle: BorrowedHandle<'_>) -> bool {
     disk_reply(status == STATUS_SUCCESS, io_status.Information, &info)
 }
 
+/// True if the handle's volume reports a local disk that keeps persistent
+/// ACLs. The handle must be open for synchronous I/O.
+fn acl_disk(handle: BorrowedHandle<'_>) -> bool {
+    local_disk(handle) && persistent_acls(handle)
+}
+
 /// True if the open file's volume reports persistent ACLs. Only the flags
 /// are requested.
 fn persistent_acls(handle: BorrowedHandle<'_>) -> bool {
@@ -134,14 +170,32 @@ thread_local! {
     pub static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Assesses the DACL of `file`, which must have been opened with
-/// READ_CONTROL. The handle's volume is checked again first, and the
-/// descriptor is read once into fixed storage, never retried or resized.
-pub fn assess(file: &File) -> Permissions {
-    let handle = std::os::windows::io::AsHandle::as_handle(file);
-    if !local_disk(handle) || !persistent_acls(handle) {
-        return Permissions::Unknown;
+/// Assesses the direct write grants on `file`, and the broad replacement
+/// grants of it and `folder`, the folder it was opened through. Both are
+/// unknown unless the file's handle is on a local disk with persistent ACLs,
+/// checked again first. The file's DACL is read only if `readable`, its
+/// handle having READ_CONTROL; the folder's only if given, which needs
+/// READ_CONTROL and synchronous I/O, and its own volume checks pass. Each
+/// descriptor is read at most once, the file's first, into fixed storage,
+/// never retried or resized.
+pub fn assess_both(
+    file: &File,
+    readable: bool,
+    folder: Option<BorrowedHandle<'_>>,
+) -> (Permissions, Replacement) {
+    let handle = file.as_handle();
+    if !acl_disk(handle) {
+        return (Permissions::Unknown, Replacement::Unknown);
     }
+    let file = if readable { read(handle) } else { None };
+    let folder = folder.filter(|&folder| acl_disk(folder)).and_then(read);
+    let direct = file.map_or(Permissions::Unknown, |rules| rules.direct());
+    (direct, replacement(folder, file))
+}
+
+/// Reads the DACL through `handle`, open with READ_CONTROL, once into fixed
+/// storage, and decodes it. `None` if it could not be read or decoded.
+fn read(handle: BorrowedHandle<'_>) -> Option<Rules> {
     #[cfg(test)]
     READS.set(READS.get() + 1);
     let mut buffer = Descriptor([0; MAX_DESCRIPTOR]);
@@ -157,10 +211,8 @@ pub fn assess(file: &File) -> Permissions {
             &mut needed,
         )
     };
-    match buffer.0.get(..needed as usize) {
-        Some(bytes) if read.is_ok() => classify(bytes),
-        _ => Permissions::Unknown,
-    }
+    read.ok()?;
+    decode(buffer.0.get(..needed as usize)?)
 }
 
 /// SE_DACL_PRESENT and SE_SELF_RELATIVE, both required.
@@ -176,9 +228,17 @@ const INHERIT_ONLY: u8 = 0x08;
 const ACCESS_ALLOWED: u8 = 0;
 const ACCESS_DENIED: u8 = 1;
 const ACCESS_ALLOWED_CALLBACK: u8 = 9;
-/// FILE_WRITE_DATA and FILE_APPEND_DATA.
+/// FILE_WRITE_DATA and FILE_APPEND_DATA on a file.
 const WRITE: u32 = 0x2;
 const APPEND: u32 = 0x4;
+/// FILE_ADD_FILE and FILE_DELETE_CHILD on a folder. Adding a file shares
+/// its bit with FILE_WRITE_DATA.
+const ADD_FILE: u32 = 0x2;
+const DELETE_CHILD: u32 = 0x40;
+/// The standard DELETE right, on the file.
+const DELETE: u32 = 0x1_0000;
+/// Every right whose rules are collected.
+const TRACKED: u32 = WRITE | APPEND | DELETE_CHILD | DELETE;
 /// GENERIC_ALL, GENERIC_EXECUTE, GENERIC_WRITE, GENERIC_READ and
 /// MAXIMUM_ALLOWED: bits whose file meaning is not fixed in a stored ACE.
 const AMBIGUOUS: u32 = 0xF000_0000 | 0x0200_0000;
@@ -203,11 +263,79 @@ fn sid(bytes: &[u8]) -> Option<&[u8]> {
 
 /// Classifies a self-relative security descriptor returned for a DACL-only
 /// query. Pure: reads only the given bytes.
-pub fn classify(descriptor: &[u8]) -> Permissions {
-    decode(descriptor).unwrap_or(Permissions::Unknown)
+#[cfg(test)]
+fn classify(descriptor: &[u8]) -> Permissions {
+    decode(descriptor).map_or(Permissions::Unknown, |rules| rules.direct())
 }
 
-fn decode(sd: &[u8]) -> Option<Permissions> {
+/// The applicable rules of one DACL for the tracked rights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rules {
+    /// Tracked rights allowed to each entry of `BROAD`, in order.
+    granted: [u32; 3],
+    /// Tracked rights in an applicable deny rule for any subject.
+    denied: u32,
+    /// Tracked rights in an applicable conditional allow rule for any
+    /// subject, whose condition is never evaluated.
+    conditional: u32,
+    /// The descriptor has no DACL, which allows everything to everyone.
+    null: bool,
+}
+
+impl Rules {
+    /// The file's own broad write or append grants.
+    fn direct(&self) -> Permissions {
+        let rights = WRITE | APPEND;
+        let granted = (self.granted[0] | self.granted[1] | self.granted[2]) & rights;
+        let remaining = granted & !self.denied;
+        if self.null {
+            Permissions::Unrestricted
+        } else if self.conditional & rights != 0 {
+            Permissions::Unknown
+        } else if remaining & WRITE != 0 {
+            Permissions::Write
+        } else if remaining & APPEND != 0 {
+            Permissions::Append
+        } else if granted != 0 {
+            Permissions::Unknown
+        } else {
+            Permissions::NoMatch
+        }
+    }
+
+    /// The broad subjects allowed `right`, one bit per entry of `BROAD`, or
+    /// `None` if a conditional rule touches it or a deny rule for any
+    /// subject overlaps a broad grant of it.
+    fn allowed(&self, right: u32) -> Option<u8> {
+        let subjects = (0..BROAD.len())
+            .filter(|&at| self.granted[at] & right != 0)
+            .fold(0, |set, at| set | 1 << at);
+        let unclear = self.conditional & right != 0 || (subjects != 0 && self.denied & right != 0);
+        (!unclear).then_some(subjects)
+    }
+}
+
+/// Whether the same broad subject may add a file to `folder` and delete the
+/// file through `folder` or through its own DACL, `file`. `None` is a DACL
+/// that could not be read or decoded. Pure.
+fn replacement(folder: Option<Rules>, file: Option<Rules>) -> Replacement {
+    let Some(add) = folder.and_then(|rules| rules.allowed(ADD_FILE)) else {
+        return Replacement::Unknown;
+    };
+    let child = folder.and_then(|rules| rules.allowed(DELETE_CHILD));
+    let delete = file.and_then(|rules| rules.allowed(DELETE));
+    if add == 0 {
+        Replacement::NoMatch
+    } else if add & (child.unwrap_or(0) | delete.unwrap_or(0)) != 0 {
+        Replacement::Grants
+    } else if child == Some(0) && delete == Some(0) {
+        Replacement::NoMatch
+    } else {
+        Replacement::Unknown
+    }
+}
+
+fn decode(sd: &[u8]) -> Option<Rules> {
     let control = le16(sd, 2)?;
     if sd.len() < HEADER
         || sd[0] != 1
@@ -222,7 +350,12 @@ fn decode(sd: &[u8]) -> Option<Permissions> {
     }
     let offset = le32(sd, 16)? as usize;
     if offset == 0 {
-        return Some(Permissions::Unrestricted);
+        return Some(Rules {
+            granted: [TRACKED; 3],
+            denied: 0,
+            conditional: 0,
+            null: true,
+        });
     }
     if offset < HEADER || !offset.is_multiple_of(4) {
         return None;
@@ -240,7 +373,12 @@ fn decode(sd: &[u8]) -> Option<Permissions> {
         return None;
     }
     let acl = acl.get(..size)?;
-    let (mut granted, mut denied) = (0, 0);
+    let mut rules = Rules {
+        granted: [0; 3],
+        denied: 0,
+        conditional: 0,
+        null: false,
+    };
     let mut at = 8;
     for _ in 0..count {
         let ace = acl.get(at..)?;
@@ -266,26 +404,19 @@ fn decode(sd: &[u8]) -> Option<Permissions> {
         if mask & AMBIGUOUS != 0 {
             return None;
         }
-        let tracked = mask & (WRITE | APPEND);
+        let tracked = mask & TRACKED;
         match kind {
-            ACCESS_ALLOWED if BROAD.contains(&subject) => granted |= tracked,
-            ACCESS_ALLOWED => {}
-            ACCESS_DENIED => denied |= tracked,
-            // A conditional rule that could grant a tracked bit is unknown.
-            _ if tracked != 0 => return None,
-            _ => {}
+            ACCESS_ALLOWED => {
+                if let Some(at) = BROAD.iter().position(|&broad| broad == subject) {
+                    rules.granted[at] |= tracked;
+                }
+            }
+            ACCESS_DENIED => rules.denied |= tracked,
+            // A conditional rule that could grant a tracked bit makes it unknown.
+            _ => rules.conditional |= tracked,
         }
     }
-    let remaining = granted & !denied;
-    Some(if remaining & WRITE != 0 {
-        Permissions::Write
-    } else if remaining & APPEND != 0 {
-        Permissions::Append
-    } else if granted != 0 {
-        Permissions::Unknown
-    } else {
-        Permissions::NoMatch
-    })
+    Some(rules)
 }
 
 #[cfg(test)]
@@ -617,6 +748,198 @@ mod tests {
         assert_eq!(of(&[short]), Unknown);
     }
 
+    fn rules(aces: &[Vec<u8>]) -> Option<Rules> {
+        decode(&descriptor(0x8004, Some(&acl(aces))))
+    }
+
+    /// The replacement result of a folder's and a file's ACEs.
+    fn pair(folder: &[Vec<u8>], file: &[Vec<u8>]) -> Replacement {
+        replacement(rules(folder), rules(file))
+    }
+
+    #[test]
+    fn replacement_labels_are_fixed_ascii_without_clean_or_safe_claims() {
+        for r in [
+            Replacement::Grants,
+            Replacement::NoMatch,
+            Replacement::Unknown,
+        ] {
+            let label = r.label();
+            assert!(label.is_ascii() && !label.contains(['\t', '\n']));
+            assert!(!label.contains("safe") && !label.contains("clean"));
+        }
+    }
+
+    #[test]
+    fn replacement_needs_the_same_broad_group_to_add_and_delete() {
+        use Replacement::*;
+        let read = || vec![allow(READ_EXECUTE, USERS), allow(FULL, ADMINS)];
+        for subject in [EVERYONE, AUTHENTICATED, USERS] {
+            // Through the folder alone, in one rule or two.
+            let both = allow(ADD_FILE | DELETE_CHILD, subject);
+            assert_eq!(pair(&[both], &read()), Grants);
+            let split = [allow(ADD_FILE, subject), allow(DELETE_CHILD, subject)];
+            assert_eq!(pair(&split, &read()), Grants);
+            assert_eq!(pair(&[allow(FULL, subject)], &read()), Grants);
+            // Adding to the folder and deleting through the file's own DACL.
+            let add = || vec![allow(ADD_FILE, subject)];
+            assert_eq!(pair(&add(), &[allow(DELETE, subject)]), Grants);
+            assert_eq!(pair(&add(), &[allow(FULL, subject)]), Grants);
+            // Creating alone, deleting alone and reading never warn.
+            assert_eq!(pair(&add(), &read()), NoMatch);
+            assert_eq!(pair(&[allow(DELETE_CHILD, subject)], &read()), NoMatch);
+            assert_eq!(pair(&read(), &[allow(DELETE, subject)]), NoMatch);
+            assert_eq!(pair(&read(), &[allow(FULL, subject)]), NoMatch);
+            assert_eq!(pair(&[allow(READ_EXECUTE, subject)], &read()), NoMatch);
+            // A file write alone is the direct result's, not this one's.
+            assert_eq!(pair(&read(), &[allow(WRITE | APPEND, subject)]), NoMatch);
+        }
+        // Other principals do not count, however broad.
+        let admins = [allow(FULL, ADMINS), allow(FULL, SYSTEM)];
+        assert_eq!(pair(&admins, &admins), NoMatch);
+        // Adding a subfolder or deleting the folder itself is not a route,
+        // and folder rights on the file are not either.
+        let other = [allow(ADD_FILE | APPEND | DELETE, USERS)];
+        assert_eq!(pair(&other, &[allow(DELETE_CHILD, USERS)]), NoMatch);
+        assert_eq!(
+            pair(&[allow(APPEND | DELETE_CHILD, USERS)], &read()),
+            NoMatch
+        );
+    }
+
+    #[test]
+    fn replacement_split_between_groups_is_unknown() {
+        use Replacement::*;
+        let add = [allow(ADD_FILE, EVERYONE)];
+        assert_eq!(pair(&add, &[allow(DELETE, USERS)]), Unknown);
+        let split = [
+            allow(ADD_FILE, EVERYONE),
+            allow(DELETE_CHILD, AUTHENTICATED),
+        ];
+        assert_eq!(pair(&split, &[]), Unknown);
+        // A matching pair still warns beside a split one.
+        assert_eq!(
+            pair(&split, &[allow(DELETE, USERS), allow(DELETE, EVERYONE)]),
+            Grants
+        );
+    }
+
+    #[test]
+    fn replacement_routes_are_judged_independently() {
+        use Replacement::*;
+        let folder = [allow(ADD_FILE | DELETE_CHILD, USERS)];
+        let file = [allow(DELETE, USERS)];
+        // A deny for any subject on a broad grant makes that right unknown,
+        // in any position; the other route still decides.
+        for denied in [USERS, SYSTEM] {
+            let child_denied = [folder[0].clone(), deny(DELETE_CHILD, denied)];
+            assert_eq!(pair(&child_denied, &file), Grants);
+            assert_eq!(pair(&child_denied, &[]), Unknown);
+            let delete_denied = [deny(DELETE, denied), file[0].clone()];
+            assert_eq!(pair(&folder, &delete_denied), Grants);
+            assert_eq!(pair(&[allow(ADD_FILE, USERS)], &delete_denied), Unknown);
+            let add_denied = [deny(ADD_FILE, denied), folder[0].clone()];
+            assert_eq!(pair(&add_denied, &file), Unknown);
+        }
+        // A deny without a broad grant of that right grants nothing.
+        let denied = [allow(DELETE_CHILD, USERS), deny(ADD_FILE, USERS)];
+        assert_eq!(pair(&denied, &file), NoMatch);
+        let no_delete = [allow(ADD_FILE, USERS), deny(DELETE_CHILD, SYSTEM)];
+        assert_eq!(pair(&no_delete, &[deny(DELETE, SYSTEM)]), NoMatch);
+        // An unreadable or invalid file leaves only the folder route.
+        assert_eq!(replacement(rules(&folder), None), Grants);
+        assert_eq!(replacement(rules(&[allow(ADD_FILE, USERS)]), None), Unknown);
+        assert_eq!(
+            replacement(rules(&[allow(READ_EXECUTE, USERS)]), None),
+            NoMatch
+        );
+        assert_eq!(replacement(None, rules(&file)), Unknown);
+        assert_eq!(replacement(None, None), Unknown);
+    }
+
+    #[test]
+    fn replacement_conditions_affect_only_their_rights() {
+        use Replacement::*;
+        let file = [allow(DELETE, USERS)];
+        let add = || allow(ADD_FILE, USERS);
+        // A conditional delete-child leaves the file's route deciding.
+        let conditional = [add(), callback(DELETE_CHILD, SYSTEM)];
+        assert_eq!(pair(&conditional, &file), Grants);
+        assert_eq!(pair(&conditional, &[]), Unknown);
+        // A conditional add makes the result unknown, even beside a grant.
+        let conditional = [
+            allow(ADD_FILE | DELETE_CHILD, USERS),
+            callback(ADD_FILE, SYSTEM),
+        ];
+        assert_eq!(pair(&conditional, &file), Unknown);
+        // A conditional delete on the file never hides its write warning,
+        // and is unknown only for replacement.
+        let conditional = [allow(WRITE, EVERYONE), callback(DELETE, SYSTEM)];
+        assert_eq!(of(&conditional), Permissions::Write);
+        assert_eq!(pair(&[add()], &conditional), Unknown);
+        assert_eq!(
+            pair(&[allow(ADD_FILE | DELETE_CHILD, USERS)], &conditional),
+            Grants
+        );
+        // A conditional write still makes the direct result unknown.
+        let conditional = [allow(WRITE, EVERYONE), callback(APPEND, SYSTEM)];
+        assert_eq!(of(&conditional), Permissions::Unknown);
+        assert_eq!(pair(&[add()], &conditional), NoMatch);
+        // Delete grants and denies never change the direct result.
+        assert_eq!(
+            of(&[allow(WRITE | DELETE, EVERYONE), deny(DELETE, SYSTEM)]),
+            Permissions::Write
+        );
+    }
+
+    #[test]
+    fn replacement_counts_inherited_rules_and_skips_inherit_only_ones() {
+        use Replacement::*;
+        let file = [allow(READ_EXECUTE, USERS)];
+        for flags in [0x10, 0x01, 0x02, 0x13] {
+            let folder = [ace(0, flags, ADD_FILE | DELETE_CHILD, USERS)];
+            assert_eq!(pair(&folder, &file), Grants, "{flags:#x}");
+        }
+        for flags in [0x08, 0x09, 0x0B, 0x1B] {
+            let folder = [ace(0, flags, ADD_FILE | DELETE_CHILD, USERS)];
+            assert_eq!(pair(&folder, &file), NoMatch, "{flags:#x}");
+            let denied = [allow(FULL, USERS), ace(1, flags, FULL, SYSTEM)];
+            assert_eq!(pair(&denied, &file), Grants, "{flags:#x}");
+            let conditional = [allow(FULL, USERS), callback(FULL, SYSTEM)];
+            let mut inherit_only = conditional.clone();
+            inherit_only[1][1] = flags;
+            assert_eq!(pair(&inherit_only, &file), Grants, "{flags:#x}");
+            assert_eq!(pair(&conditional, &file), Unknown);
+        }
+    }
+
+    #[test]
+    fn replacement_null_empty_and_invalid_dacls() {
+        use Replacement::*;
+        let null = decode(&descriptor(0x8004, None));
+        let empty = rules(&[]);
+        let add = rules(&[allow(ADD_FILE, USERS)]);
+        // No DACL allows every right to every broad group.
+        assert_eq!(replacement(null, empty), Grants);
+        assert_eq!(replacement(add, null), Grants);
+        // An empty DACL allows nothing.
+        assert_eq!(replacement(empty, null), NoMatch);
+        assert_eq!(replacement(add, empty), NoMatch);
+        // Invalid, unsupported or oversized descriptors give no facts.
+        let mut invalid = descriptor(0x8004, Some(&acl(&[allow(FULL, USERS)])));
+        invalid[0] = 2;
+        assert_eq!(decode(&invalid), None);
+        let generic = rules(&[allow(FULL, USERS), allow(0x1000_0000, ADMINS)]);
+        assert_eq!(generic, None);
+        let many = rules(&vec![allow(FULL, USERS); MAX_ACES + 1]);
+        assert_eq!(many, None);
+        assert_eq!(
+            replacement(generic, rules(&[allow(DELETE, USERS)])),
+            Unknown
+        );
+        assert_eq!(replacement(add, many), Unknown);
+    }
+
     #[test]
     fn ace_count_is_bounded() {
         let aces = vec![allow(READ_EXECUTE, SYSTEM); MAX_ACES];
@@ -657,7 +980,11 @@ mod tests {
         assert!(persistent_acls(handle));
         // A handle without READ_CONTROL cannot read the DACL.
         let reads = READS.get();
-        assert_eq!(assess(&exe), Permissions::Unknown);
+        assert_eq!(assess_both(&exe, true, None).0, Permissions::Unknown);
+        assert_eq!(READS.get(), reads + 1);
+        // Without a readable file or folder nothing is read for both.
+        let unknown = (Permissions::Unknown, Replacement::Unknown);
+        assert_eq!(assess_both(&exe, false, None), unknown);
         assert_eq!(READS.get(), reads + 1);
     }
 }

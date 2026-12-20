@@ -12,6 +12,7 @@ mod registry;
 use failures::Failures;
 use inspect::{Change, Failure, Inspector, Launch, Metadata, Mode, Reason, Sighting};
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
+use permissions::{Permissions, Replacement};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -35,10 +36,11 @@ const PROCESS: u64 = 0x10;
 static LIFECYCLE: Lifecycle<Etw> = Lifecycle::new(Etw);
 
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
-                     Usage: stillwatch.exe [--paths-only | --file-permissions | --registered | \
-                     --packages]\n  \
+                     Usage: stillwatch.exe [--paths-only | --file-permissions | --permissions | \
+                     --registered | --packages]\n  \
                      --paths-only        Report executable paths without opening the files.\n  \
                      --file-permissions  Also look for broad write grants on each executable.\n  \
+                     --permissions       Also look for broad write and replacement grants.\n  \
                      --registered        List desktop app registrations once, then exit.\n  \
                      --packages          List this account's app packages once, then exit.\n";
 
@@ -51,6 +53,17 @@ const FILE_PERMISSIONS_NOTICE: &str = "Stillwatch: file-permissions mode. Each i
     Authenticated Users or BUILTIN\\Users, when it is inspected; permission changes alone may \
     not be noticed. The result is not effective access or a malware verdict, its folder is not \
     checked, and the file can change after it is read.\n";
+
+const PERMISSIONS_NOTICE: &str = "Stillwatch: permissions mode. Executables are checked as in \
+    file-permissions mode. In addition, on every check, unchanged repeats included, the folder \
+    each executable is opened through is opened for synchronous I/O and asking to read its \
+    permissions, which may be audited, slow checks or delay other programs. When a file is \
+    inspected, that folder's rules are checked for add-file and delete-child grants and the \
+    file's for delete grants to Everyone, Authenticated Users or BUILTIN\\Users. A replacement \
+    warning needs the same group allowed to add a file and to delete the file by either route. \
+    Other folders, owners, attributes, locks and policy are not checked. The result is not \
+    effective access or a malware verdict, permission changes alone may not be noticed, and \
+    the folder and file can change after they are read.\n";
 
 thread_local! {
     // The startup snapshot and ProcessTrace both run on the thread that calls
@@ -211,8 +224,8 @@ fn deliver<C: Cleanup>(lifecycle: &Lifecycle<C>, out: &mut impl Write, pid: u32,
     }
 }
 
-/// One tab-separated output line of nine fields, or ten in file-permissions
-/// mode, without a line break.
+/// One tab-separated output line of nine fields, ten in file-permissions
+/// mode or eleven in permissions mode, without a line break.
 fn row(pid: u32, sighting: &Sighting) -> String {
     let launch = match sighting {
         Sighting::Launch(launch) => launch,
@@ -238,6 +251,7 @@ fn row(pid: u32, sighting: &Sighting) -> String {
             },
         change,
         permissions,
+        replacement,
         ..
     } = launch;
     let name = path.rsplit('\\').next().unwrap_or_default();
@@ -256,8 +270,9 @@ fn row(pid: u32, sighting: &Sighting) -> String {
             format!("changed {} -> {}", optional(old), optional(new))
         }
     };
-    // A file-permissions row also hides line separators and bidirectional
-    // controls in every untrusted field; other rows borrow them unchanged.
+    // A file-permissions or permissions row also hides line separators and
+    // bidirectional controls in every untrusted field; other rows borrow
+    // them unchanged.
     let hide = permissions.is_some();
     let path_text =
         |value: &str| value.replace(|c: char| if hide { hidden(c) } else { c.is_control() }, " ");
@@ -268,12 +283,8 @@ fn row(pid: u32, sighting: &Sighting) -> String {
             Cow::Borrowed(value)
         }
     }
-    let (tab, label) = match permissions {
-        Some(permissions) => ("\t", permissions.label()),
-        None => ("", ""),
-    };
-    format!(
-        "{pid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{tab}{label}",
+    let mut line = format!(
+        "{pid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         path_text(name),
         path_text(path),
         text(optional(arch), hide),
@@ -282,17 +293,26 @@ fn row(pid: u32, sighting: &Sighting) -> String {
         text(optional(product_version), hide),
         text(optional(file_version), hide),
         text(&change, hide),
-    )
+    );
+    let labels = [
+        permissions.map(Permissions::label),
+        replacement.map(Replacement::label),
+    ];
+    for label in labels.into_iter().flatten() {
+        line.push('\t');
+        line.push_str(label);
+    }
+    line
 }
 
-/// A path shown in paths-only mode, or a field in file-permissions mode,
+/// A path shown in paths-only mode, or a field in a permission mode,
 /// with each control character, line or paragraph separator and
 /// bidirectional control replaced by a space.
 fn shown(text: &str) -> String {
     text.replace(hidden, " ")
 }
 
-/// True for a character never shown in a paths-only or file-permissions
+/// True for a character never shown in a paths-only or permission mode
 /// row: a control character, U+2028, U+2029 or a Unicode `Bidi_Control`
 /// character.
 fn hidden(c: char) -> bool {
@@ -419,7 +439,8 @@ enum Command {
 }
 
 /// Reads the command line: no arguments for full monitoring, or exactly one
-/// of `--paths-only`, `--file-permissions`, `--registered` or `--packages`.
+/// of `--paths-only`, `--file-permissions`, `--permissions`, `--registered`
+/// or `--packages`.
 /// Anything else, including a repeat or a combination, is refused.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
@@ -427,6 +448,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
         None => Command::Watch(Mode::Full),
         Some(arg) if arg == "--paths-only" => Command::Watch(Mode::PathsOnly),
         Some(arg) if arg == "--file-permissions" => Command::Watch(Mode::FilePermissions),
+        Some(arg) if arg == "--permissions" => Command::Watch(Mode::Permissions),
         Some(arg) if arg == "--registered" => Command::Registered,
         Some(arg) if arg == "--packages" => Command::Packages,
         Some(_) => return None,
@@ -475,6 +497,7 @@ fn main() -> std::process::ExitCode {
     let notice = match mode {
         Mode::PathsOnly => PATHS_ONLY_NOTICE,
         Mode::FilePermissions => FILE_PERMISSIONS_NOTICE,
+        Mode::Permissions => PERMISSIONS_NOTICE,
         Mode::Full => "",
     };
     let _ = io::stderr().write_all(notice.as_bytes());
@@ -581,6 +604,10 @@ mod tests {
             args(&["--paths-only"]),
             Some(Command::Watch(Mode::PathsOnly))
         );
+        assert_eq!(
+            args(&["--permissions"]),
+            Some(Command::Watch(Mode::Permissions))
+        );
         assert_eq!(args(&["--registered"]), Some(Command::Registered));
         assert_eq!(args(&["--packages"]), Some(Command::Packages));
         for refused in [
@@ -624,7 +651,21 @@ mod tests {
             &["--file-permissions="],
             &["--file-permissions "],
             &["--file-permission"],
-            &["--permissions"],
+            &["--permissions", "--permissions"],
+            &["--permissions", "--file-permissions"],
+            &["--file-permissions", "--permissions"],
+            &["--permissions", "--paths-only"],
+            &["--paths-only", "--permissions"],
+            &["--permissions", "--registered"],
+            &["--packages", "--permissions"],
+            &["--permissions", "x"],
+            &["x", "--permissions"],
+            &["--Permissions"],
+            &["--permissions="],
+            &["--permissions "],
+            &["--permission"],
+            &["-permissions"],
+            &["permissions"],
             &["-file-permissions"],
             &["file-permissions"],
             &["--PATHS-ONLY"],
@@ -648,8 +689,12 @@ mod tests {
         let mut units: Vec<u16> = "--packages".encode_utf16().collect();
         units.push(0xd800);
         assert_eq!(parse([OsString::from_wide(&units)]), None);
-        assert!(USAGE.contains("[--paths-only | --file-permissions | --registered | --packages]"));
-        assert!(FILE_PERMISSIONS_NOTICE.is_ascii() && FILE_PERMISSIONS_NOTICE.ends_with(".\n"));
+        assert!(USAGE.contains(
+            "[--paths-only | --file-permissions | --permissions | --registered | --packages]"
+        ));
+        for notice in [FILE_PERMISSIONS_NOTICE, PERMISSIONS_NOTICE] {
+            assert!(notice.is_ascii() && notice.ends_with(".\n"));
+        }
     }
 
     #[test]
@@ -845,6 +890,7 @@ mod tests {
                 change,
                 incomplete: false,
                 permissions: None,
+                replacement: None,
             })
         };
         assert_eq!(
@@ -868,23 +914,35 @@ mod tests {
         assert!(row(1, &launch("C:\\a.exe", Change::Uncached)).ends_with("\tuncached"));
     }
 
+    /// A launch row as permission modes report it; `replacement` is only
+    /// set in permissions mode.
+    fn assessed(
+        path: &str,
+        version: &str,
+        change: Change,
+        permissions: Permissions,
+        replacement: Option<Replacement>,
+    ) -> Sighting {
+        Sighting::Launch(Launch {
+            path: path.into(),
+            metadata: Metadata {
+                arch: Some("x64".into()),
+                product: Some(format!("P{version}")),
+                company: None,
+                product_version: Some(version.into()),
+                file_version: Some(version.into()),
+            },
+            change,
+            incomplete: false,
+            permissions: Some(permissions),
+            replacement,
+        })
+    }
+
     #[test]
     fn file_permissions_rows_have_ten_fields_and_no_hidden_characters() {
-        use permissions::Permissions;
         let launch = |path: &str, version: &str, change, permissions| {
-            Sighting::Launch(Launch {
-                path: path.into(),
-                metadata: Metadata {
-                    arch: Some("x64".into()),
-                    product: Some(format!("P{version}")),
-                    company: None,
-                    product_version: Some(version.into()),
-                    file_version: Some(version.into()),
-                },
-                change,
-                incomplete: false,
-                permissions: Some(permissions),
-            })
+            assessed(path, version, change, permissions, None)
         };
         assert_eq!(
             row(
@@ -926,6 +984,7 @@ mod tests {
             change: Change::New,
             incomplete: true,
             permissions: Some(Permissions::Unknown),
+            replacement: None,
         });
         assert_eq!(
             row(7, &incomplete),
@@ -982,6 +1041,99 @@ mod tests {
             assert_eq!(permissions::READS.get(), reads + 1);
             assert_eq!(CHECKS.get(), checks + 2);
             // A missing file is the same failed check as in full mode.
+            deliver(&lifecycle, &mut out, 5, &missing().0);
+            assert!(out.is_empty());
+            assert!(summary().unwrap().contains("File or path not found = 1"));
+        });
+    }
+
+    #[test]
+    fn permissions_rows_have_eleven_fields_and_no_hidden_characters() {
+        let launch = |path: &str, version: &str, change, permissions, replacement| {
+            assessed(path, version, change, permissions, Some(replacement))
+        };
+        assert_eq!(
+            row(
+                7,
+                &launch(
+                    "C:\\T\\a.exe",
+                    "1",
+                    Change::New,
+                    Permissions::Write,
+                    Replacement::Grants
+                )
+            ),
+            "7\ta.exe\tC:\\T\\a.exe\tx64\tP1\t-\t1\t1\tnew\t\
+             warning: broad file write grant\twarning: broad replacement grants"
+        );
+        // Every pair of outcomes, both warnings included, is the tenth and
+        // eleventh field.
+        for (permissions, direct) in [
+            (Permissions::Write, "warning: broad file write grant"),
+            (Permissions::Append, "warning: broad append grant"),
+            (Permissions::Unrestricted, "warning: unrestricted file DACL"),
+            (Permissions::Unknown, "file permissions unknown"),
+            (Permissions::NoMatch, "no matching broad file grant"),
+        ] {
+            for (replacement, label) in [
+                (Replacement::Grants, "warning: broad replacement grants"),
+                (Replacement::NoMatch, "no matching broad replacement grants"),
+                (Replacement::Unknown, "replacement permissions unknown"),
+            ] {
+                let line = row(
+                    7,
+                    &launch("C:\\a.exe", "1", Change::Uncached, permissions, replacement),
+                );
+                let fields: Vec<&str> = line.split('\t').collect();
+                assert_eq!(fields.len(), 11, "{line}");
+                assert_eq!(fields[9..], [direct, label]);
+            }
+        }
+        // Hidden characters in untrusted fields are replaced as in
+        // file-permissions mode.
+        for c in ['\u{202e}', '\u{2028}', '\t', '\n'] {
+            let changed = Change::Changed {
+                old: Some(format!("1{c}")),
+                new: None,
+            };
+            let line = row(
+                1,
+                &launch(
+                    &format!("C:\\a{c}b.exe"),
+                    &format!("2{c}"),
+                    changed,
+                    Permissions::NoMatch,
+                    Replacement::Unknown,
+                ),
+            );
+            assert_eq!(
+                line,
+                "1\ta b.exe\tC:\\a b.exe\tx64\tP2 \t-\t2 \t2 \tchanged 1  -> -\t\
+                 no matching broad file grant\treplacement permissions unknown",
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permissions_mode_reports_both_assessments_once_per_inspection() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Permissions)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let reads = permissions::READS.get();
+            let exe = std::env::current_exe().unwrap();
+            let exe = exe.to_str().unwrap();
+            let mut out = Vec::new();
+            deliver(&lifecycle, &mut out, 3, exe);
+            let line = String::from_utf8(std::mem::take(&mut out)).unwrap();
+            let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split('\t').collect();
+            assert_eq!(fields.len(), 11, "{line}");
+            assert_eq!(fields[8], "new");
+            // Expects the test executable on a local ACL-capable disk.
+            assert_eq!(permissions::READS.get(), reads + 2);
+            deliver(&lifecycle, &mut out, 4, exe);
+            assert!(out.is_empty());
+            assert_eq!(permissions::READS.get(), reads + 2);
             deliver(&lifecycle, &mut out, 5, &missing().0);
             assert!(out.is_empty());
             assert!(summary().unwrap().contains("File or path not found = 1"));
