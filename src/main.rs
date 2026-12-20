@@ -40,7 +40,7 @@ static LIFECYCLE: Lifecycle<Etw> = Lifecycle::new(Etw);
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      Usage: stillwatch.exe [--paths-only | --file-permissions | --permissions | \
                      --registered | --packages | --candidates \"C:\\folder\" | \
-                     --candidate-tree \"C:\\folder\"]\n  \
+                     --candidate-tree \"C:\\folder\" ...]\n  \
                      --paths-only        Report executable paths without opening the files.\n  \
                      --file-permissions  Also look for broad write grants on each executable.\n  \
                      --permissions       Also look for broad write and replacement grants.\n  \
@@ -51,9 +51,11 @@ const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      opening them, then exit. Opening and listing the folder can still reach a \
                      storage provider or remote storage. Give the folder without a final \
                      backslash.\n  \
-                     --candidate-tree \"C:\\folder\"\n                      \
-                     As --candidates, also in the folders below it, by relative path, then \
-                     exit. Subfolders are opened and listed too, which can reach more storage \
+                     --candidate-tree \"C:\\folder\" [\"D:\\folder\" ...]\n                      \
+                     As --candidates, also in the folders below it, by root number and \
+                     relative path, then exit. Give 1 to 16 folders, each quoted separately \
+                     without a final backslash; they are listed in argument order with shared \
+                     limits. Subfolders are opened and listed too, which can reach more storage \
                      providers or remote storage.\n";
 
 const PATHS_ONLY_NOTICE: &str = "Stillwatch: paths-only mode. Executable files are not opened, \
@@ -450,15 +452,16 @@ enum Command {
     Packages,
     /// List the candidate executable names in one folder once, then exit.
     Candidates(Scope),
-    /// List them in one folder and the folders below it once, then exit.
-    CandidateTree(Scope),
+    /// List them in 1 to 16 folders, in order, and the folders below each
+    /// once, then exit.
+    CandidateTree(Vec<Scope>),
 }
 
 /// Reads the command line: no arguments for full monitoring, exactly one
 /// of `--paths-only`, `--file-permissions`, `--permissions`, `--registered`
-/// or `--packages`, or `--candidates` or `--candidate-tree` and one folder
-/// that passes the path checks as text. Anything else, including a repeat or a combination, is
-/// refused.
+/// or `--packages`, `--candidates` and one folder, or `--candidate-tree`
+/// and 1 to 16 folders, each passing the path checks as text. Anything
+/// else, including a repeat or a combination, is refused.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
     let command = match args.next() {
@@ -472,7 +475,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
             Command::Candidates(Scope::parse(&args.next()?.into_string().ok()?)?)
         }
         Some(arg) if arg == "--candidate-tree" => {
-            Command::CandidateTree(Scope::parse(&args.next()?.into_string().ok()?)?)
+            let mut scopes = Vec::new();
+            for arg in args {
+                if scopes.len() == tree::ROOTS {
+                    return None;
+                }
+                scopes.push(Scope::parse(&arg.into_string().ok()?)?);
+            }
+            return (!scopes.is_empty()).then_some(Command::CandidateTree(scopes));
         }
         Some(_) => return None,
     };
@@ -511,8 +521,8 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(code);
         }
         // Nor does the candidate tree.
-        Some(Command::CandidateTree(scope)) => {
-            let code = tree::run(&scope, &mut io::stdout().lock(), &mut io::stderr().lock());
+        Some(Command::CandidateTree(scopes)) => {
+            let code = tree::run(&scopes, &mut io::stdout().lock(), &mut io::stderr().lock());
             return std::process::ExitCode::from(code);
         }
         None => {
@@ -724,7 +734,7 @@ mod tests {
         assert_eq!(parse([OsString::from_wide(&units)]), None);
         assert!(USAGE.contains(
             "[--paths-only | --file-permissions | --permissions | --registered | --packages | \
-             --candidates \"C:\\folder\" | --candidate-tree \"C:\\folder\"]"
+             --candidates \"C:\\folder\" | --candidate-tree \"C:\\folder\" ...]"
         ));
         for notice in [FILE_PERMISSIONS_NOTICE, PERMISSIONS_NOTICE] {
             assert!(notice.is_ascii() && notice.ends_with(".\n"));
@@ -818,14 +828,14 @@ mod tests {
     }
 
     #[test]
-    fn candidate_tree_takes_exactly_one_checked_folder() {
+    fn candidate_tree_takes_1_to_16_checked_folders() {
         let args = |args: &[&str]| parse(args.iter().map(OsString::from));
-        let tree = |letter, names: &[&str]| {
-            Some(Command::CandidateTree(Scope {
-                letter,
-                names: names.iter().map(|&name| name.into()).collect(),
-            }))
+        let scope = |letter, names: &[&str]| Scope {
+            letter,
+            names: names.iter().map(|&name| name.into()).collect(),
         };
+        let tree =
+            |letter, names: &[&str]| Some(Command::CandidateTree(vec![scope(letter, names)]));
         assert_eq!(
             args(&["--candidate-tree", "C:\\Tools"]),
             tree('C', &["Tools"])
@@ -850,10 +860,54 @@ mod tests {
         );
         assert!(args(&["--candidate-tree", &longest]).is_some());
         assert!(args(&["--candidate-tree", &format!("{longest}\\")]).is_none());
+        // Several folders, kept in argument order as given: repeats,
+        // case variants and nested folders included.
+        assert_eq!(
+            args(&[
+                "--candidate-tree",
+                "C:\\Tools",
+                "d:\\Portable Apps\\",
+                "c:\\tools",
+                "C:\\Tools\\bin",
+                "C:\\Tools",
+            ]),
+            Some(Command::CandidateTree(vec![
+                scope('C', &["Tools"]),
+                scope('D', &["Portable Apps"]),
+                scope('C', &["tools"]),
+                scope('C', &["Tools", "bin"]),
+                scope('C', &["Tools"]),
+            ]))
+        );
+        let many = |n| {
+            let mut all = vec!["--candidate-tree".to_string()];
+            all.extend((1..=n).map(|i| format!("C:\\R{i}")));
+            parse(all.into_iter().map(OsString::from))
+        };
+        let Some(Command::CandidateTree(sixteen)) = many(16) else {
+            panic!("16 folders are accepted");
+        };
+        assert_eq!(sixteen.len(), 16);
+        assert_eq!(sixteen[15], scope('C', &["R16"]));
+        assert_eq!(many(17), None);
+        // The --candidates command still takes exactly one.
+        assert_eq!(args(&["--candidates", "C:\\Tools", "C:\\Other"]), None);
         for refused in [
             &["--candidate-tree"][..],
-            &["--candidate-tree", "C:\\Tools", "C:\\Other"],
+            // A switch after a folder, or a path split at a space.
             &["--candidate-tree", "C:\\Tools", "--candidates"],
+            &[
+                "--candidate-tree",
+                "C:\\Tools",
+                "--candidate-tree",
+                "C:\\Other",
+            ],
+            &["--candidate-tree", "C:\\Tools", "--paths-only"],
+            &["--candidate-tree", "C:\\Program", "Files\\Tools"],
+            // Any invalid folder refuses them all, the last one included.
+            &["--candidate-tree", "C:\\Tools", "C:\\Other", ""],
+            &["--candidate-tree", "C:\\Tools", "C:\\Other", "C:\\Tools\""],
+            &["--candidate-tree", "C:\\Tools", "C:\\Other", "C:/Other"],
             &["--candidates", "C:\\Tools", "--candidate-tree", "C:\\Tools"],
             &["--candidate-tree", "--candidates", "C:\\Tools"],
             &["--candidates", "--candidate-tree", "C:\\Tools"],
@@ -878,8 +932,11 @@ mod tests {
         let mut units: Vec<u16> = "C:\\Tools".encode_utf16().collect();
         units.push(0xdc00);
         let folder = OsString::from_wide(&units);
-        assert_eq!(parse([OsString::from("--candidate-tree"), folder]), None);
-        assert!(USAGE.contains("--candidate-tree \"C:\\folder\"\n"));
+        let tree = OsString::from("--candidate-tree");
+        assert_eq!(parse([tree.clone(), folder.clone()]), None);
+        let other = OsString::from("C:\\Other");
+        assert_eq!(parse([tree, other, folder]), None);
+        assert!(USAGE.contains("--candidate-tree \"C:\\folder\" [\"D:\\folder\" ...]\n"));
     }
 
     #[test]

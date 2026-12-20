@@ -1,8 +1,9 @@
 //! The standalone `--candidate-tree` command: one depth-first pass that
-//! lists the names ending in `.exe` in one folder on a local NTFS disk and
-//! in the folders below it, by relative path.
+//! lists the names ending in `.exe` in up to 16 selected folders on a local
+//! NTFS disk, in argument order, and in the folders below each, by root
+//! number and relative path, with limits shared by the whole pass.
 //!
-//! The selected folder is reached and checked as in `--candidates`; a file
+//! Each selected folder is reached and checked as in `--candidates`; a file
 //! given by mistake there can be opened with read access before it is
 //! refused. Each folder below it is opened by its single checked name
 //! relative to its open parent, first for its attributes only, checked,
@@ -32,16 +33,33 @@ use windows::Win32::{
 
 const HEADER: &str = "root_number\tkind\trelative_path\n";
 
-/// The ordinal of the one selected folder.
-const ROOT: &str = "1";
+/// Most selected folders in one pass.
+pub const ROOTS: usize = 16;
 
-/// Written and flushed before the drive is looked up.
+/// Written and flushed before the drive is looked up, for one selected
+/// folder.
 const NOTICE: &str = "Stillwatch: candidate tree. The folder and the folders below it are \
     opened and listed, and the relative paths of candidate names and of gaps are printed; they \
     can be sensitive. Listed files are not opened, read or run, so a name proves neither a \
     valid executable nor an installed program. Opening and listing folders can still reach a \
     link, storage provider or remote storage behind a local-looking path. Use only a folder \
     tree you know is local.\n";
+
+/// The notice for `roots` selected folders.
+fn notice(roots: usize) -> String {
+    if roots == 1 {
+        return NOTICE.into();
+    }
+    format!(
+        "Stillwatch: candidate tree. The {roots} starting folders and their subfolders will be \
+         opened and listed in argument order, with shared limits. Earlier folders take priority. \
+         Overlapping selections can repeat results. Relative paths of candidates and gaps can be \
+         sensitive. Listed files are not opened, read or run. Names alone do not confirm valid \
+         executables or installed programs. Opening and listing folders can reach links, storage \
+         providers or remote storage behind local-looking paths. Choose only trees you know are \
+         local.\n"
+    )
+}
 
 /// Most folders open for listing at once, the selected folder included.
 const DEPTH: usize = 32;
@@ -97,20 +115,37 @@ fn describe(reason: Reason) -> String {
     }
 }
 
-/// What one pass listed and why it stopped early, if it did. Holds counts
-/// and codes only, never names.
+/// What one pass listed and why it stopped early, if it did. Holds counts,
+/// root numbers and codes only, never names.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Report {
     candidates: u64,
     gaps: u64,
-    first: Option<Reason>,
-    stop: Option<Stop>,
+    /// The first gap and the number of its selected folder.
+    first: Option<(usize, Reason)>,
+    /// The limit that stopped the pass, if one did.
+    stop: Option<Cap>,
+    /// Selected folders attempted, the one being walked included: also
+    /// the number of that folder.
+    roots: usize,
+    /// Whether stdout could not be written or flushed.
+    failed: bool,
 }
 
-/// Lists the candidates in and below `scope` to `out` and summarizes on
-/// `err`. Returns the exit code: 0 complete, 2 incomplete or refused, 1
-/// setup or output failure. Nothing is opened unless the notice was written.
-pub fn run(scope: &Scope, out: &mut impl Write, err: &mut impl Write) -> u8 {
+/// Where a limit stopped the pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cap {
+    /// During the last selected folder attempted.
+    During(Stop),
+    /// Before the next selected folder, at the record limit exactly.
+    Before,
+}
+
+/// Lists the candidates in and below each of `scopes`, in order, to `out`
+/// and summarizes on `err`. Returns the exit code: 0 complete, 2 incomplete
+/// or refused, 1 setup or output failure. Nothing is opened unless the
+/// notice was written.
+pub fn run(scopes: &[Scope], out: &mut impl Write, err: &mut impl Write) -> u8 {
     // Restores default Ctrl+C handling, which ends the process, in case the
     // parent left it ignored, before any write can block. Only a process
     // flag changes.
@@ -119,29 +154,30 @@ pub fn run(scope: &Scope, out: &mut impl Write, err: &mut impl Write) -> u8 {
         return 1;
     }
     if err
-        .write_all(NOTICE.as_bytes())
+        .write_all(notice(scopes.len()).as_bytes())
         .and_then(|()| err.flush())
         .is_err()
     {
         return 1;
     }
-    pass(scope, out, err)
+    pass(scopes, out, err)
 }
 
-/// Walks the tree with cloud placeholders exposed as reparse points, then
+/// Walks the trees with cloud placeholders exposed as reparse points, then
 /// summarizes.
-fn pass(scope: &Scope, out: &mut impl Write, err: &mut impl Write) -> u8 {
+fn pass(scopes: &[Scope], out: &mut impl Write, err: &mut impl Write) -> u8 {
     let Some(_exposed) = Exposure::new() else {
         let _ = err.write_all(b"Stillwatch: could not set up the candidate tree.\n");
         return 1;
     };
-    let report = tree(scope, out, &LIMITS);
-    finish(&report, err)
+    let report = tree(scopes, out, &LIMITS);
+    finish(&report, scopes.len(), err)
 }
 
-/// Writes the header, then the rows of the walk from `scope`, then flushes.
-/// A write or flush failure is reported over any other stop.
-fn tree<W: Write>(scope: &Scope, out: &mut W, limits: &Limits) -> Report {
+/// Writes the header, then the rows of the walk from each of `scopes` in
+/// turn, sharing `limits`, then flushes. Only the output, its budgets and
+/// the report carry over from one selected folder to the next.
+fn tree<W: Write>(scopes: &[Scope], out: &mut W, limits: &Limits) -> Report {
     let mut walk = Walk {
         out,
         limits,
@@ -150,15 +186,20 @@ fn tree<W: Write>(scope: &Scope, out: &mut W, limits: &Limits) -> Report {
         path: String::new(),
         report: Report::default(),
     };
-    let walked = walk.start(scope);
+    let walked = walk.all(scopes);
     let mut report = walk.report;
-    // A failed flush is a write failure; a failed write already is one.
-    report.stop = out.flush().err().map(|_| Stop::Write).or(walked.err());
+    match walked {
+        Ok(()) => {}
+        Err(Stop::Write) => report.failed = true,
+        Err(stop) => report.stop = Some(Cap::During(stop)),
+    }
+    // A failed flush is a write failure too.
+    report.failed |= out.flush().is_err();
     report
 }
 
 /// One pass in progress: the output, its budgets and the relative path of
-/// the folder being listed, empty for the selected folder.
+/// the folder being listed, empty for a selected folder.
 struct Walk<'a, W> {
     out: &'a mut W,
     limits: &'a Limits,
@@ -177,13 +218,29 @@ struct Frame {
 }
 
 impl<W: Write> Walk<'_, W> {
-    /// Writes the header, opens the selected folder and walks it. A folder
-    /// that cannot be opened or checked is a gap at `.`; an `Err` is a stop
-    /// for the whole pass.
-    fn start(&mut self, scope: &Scope) -> Result<(), Stop> {
+    /// Writes the header, then walks each selected folder in turn, afresh.
+    /// At the record limit exactly, the pass stops before the next one, as
+    /// no record of it could be read; an `Err` is a stop for the whole pass.
+    fn all(&mut self, scopes: &[Scope]) -> Result<(), Stop> {
         self.out
             .write_all(HEADER.as_bytes())
             .map_err(|_| Stop::Write)?;
+        for scope in scopes {
+            if self.report.roots > 0 && self.records == self.limits.records {
+                self.report.stop = Some(Cap::Before);
+                break;
+            }
+            self.report.roots += 1;
+            self.path.clear();
+            self.start(scope)?;
+        }
+        Ok(())
+    }
+
+    /// Opens the selected folder and walks it. A folder that cannot be
+    /// opened or checked is a gap at `.`; an `Err` is a stop for the whole
+    /// pass.
+    fn start(&mut self, scope: &Scope) -> Result<(), Stop> {
         let root = match candidates::open(scope, inspect::dos_device) {
             Ok(root) => root,
             Err(stop) => return self.gap(Kind::SkippedFolder, None, Reason::Folder(stop)),
@@ -272,7 +329,8 @@ impl<W: Write> Walk<'_, W> {
     /// itself, if it fits the output budget.
     fn row(&mut self, kind: Kind, child: Option<&str>) -> Result<(), Stop> {
         let line = format!(
-            "{ROOT}\t{}\t{}\n",
+            "{}\t{}\t{}\n",
+            self.report.roots,
             kind.label(),
             escape(&relative(&self.path, child))
         );
@@ -290,7 +348,7 @@ impl<W: Write> Walk<'_, W> {
     fn gap(&mut self, kind: Kind, child: Option<&str>, reason: Reason) -> Result<(), Stop> {
         self.row(kind, child)?;
         self.report.gaps += 1;
-        self.report.first.get_or_insert(reason);
+        self.report.first.get_or_insert((self.report.roots, reason));
         Ok(())
     }
 }
@@ -457,28 +515,52 @@ fn same(identity: &native::Identity, volume: u32, id: Option<u64>) -> Result<u64
     usable.then_some(identity.id).ok_or(Reason::Identity)
 }
 
-/// Writes the summary line and returns the exit code, 1 if the summary
-/// could not be written or flushed. A write failure keeps the first gap
-/// already recorded.
-fn finish(report: &Report, err: &mut impl Write) -> u8 {
-    let (code, state, stop) = match report.stop {
-        Some(Stop::Write) => (1, "could not write the candidate tree", None),
-        Some(stop) => (2, "incomplete candidate tree", Some(stop)),
-        None if report.gaps > 0 => (2, "incomplete candidate tree", None),
-        None => (0, "candidate tree complete", None),
+/// Writes the summary line for a pass over `roots` selected folders and
+/// returns the exit code, 1 if the summary could not be written or flushed.
+/// A write failure keeps the first gap already recorded. For more than one
+/// folder, the line also counts the folders attempted, places the first gap
+/// and any stop by root number, and keeps a stop over a write failure.
+fn finish(report: &Report, roots: usize, err: &mut impl Write) -> u8 {
+    let (code, state) = if report.failed {
+        (1, "could not write the candidate tree")
+    } else if report.stop.is_some() || report.gaps > 0 {
+        (2, "incomplete candidate tree")
+    } else {
+        (0, "candidate tree complete")
     };
+    let several = roots > 1;
     let mut line = format!(
         "Stillwatch: {state}: {}, {}",
         count(report.candidates, "candidate"),
         count(report.gaps, "gap")
     );
-    if let Some(reason) = report.first {
-        line.push_str(", first gap: ");
+    if several {
+        line.push_str(&format!(", roots attempted: {} of {roots}", report.roots));
+    }
+    if let Some((root, reason)) = report.first {
+        if several {
+            line.push_str(&format!(", first gap at root {root}: "));
+        } else {
+            line.push_str(", first gap: ");
+        }
         line.push_str(&describe(reason));
     }
-    if let Some(stop) = stop {
-        line.push_str(", stopped: ");
-        line.push_str(&candidates::describe(stop));
+    match report.stop {
+        // For one folder, a write failure replaces the stop, as before.
+        Some(_) if !several && report.failed => {}
+        Some(Cap::During(stop)) => {
+            if several {
+                line.push_str(&format!(", stopped during root {}: ", report.roots));
+            } else {
+                line.push_str(", stopped: ");
+            }
+            line.push_str(&candidates::describe(stop));
+        }
+        Some(Cap::Before) => {
+            line.push_str(&format!(", stopped before root {}: ", report.roots + 1));
+            line.push_str(&candidates::describe(Stop::Records));
+        }
+        None => {}
     }
     line.push_str(".\n");
     match err.write_all(line.as_bytes()).and_then(|()| err.flush()) {
@@ -707,7 +789,7 @@ mod tests {
         assert_eq!(longest.encode_utf16().count(), 8191);
         // Escaping takes at most 10 bytes per character, so one row stays
         // far below the output budget.
-        let row = format!("{ROOT}\tskipped_folder\t{}\n", "\\u{10ffff}".repeat(8191));
+        let row = format!("{ROOTS}\tskipped_folder\t{}\n", "\\u{10ffff}".repeat(8191));
         assert!(row.len() < LIMITS.bytes / 64);
     }
 
@@ -720,18 +802,24 @@ mod tests {
     }
 
     fn summary(report: Report) -> (u8, String) {
+        summarized(report, 1)
+    }
+
+    fn summarized(report: Report, roots: usize) -> (u8, String) {
         let mut err = Vec::new();
-        let code = finish(&report, &mut err);
+        let code = finish(&report, roots, &mut err);
         (code, String::from_utf8(err).unwrap())
     }
 
     #[test]
     fn summaries_hold_counts_and_reasons_only() {
-        let report = |candidates, gaps, first, stop| Report {
+        let report = |candidates, gaps, first: Option<Reason>, stop: Option<Stop>| Report {
             candidates,
             gaps,
-            first,
-            stop,
+            first: first.map(|reason| (1, reason)),
+            stop: stop.filter(|&stop| stop != Stop::Write).map(Cap::During),
+            roots: 1,
+            failed: stop == Some(Stop::Write),
         };
         assert_eq!(
             summary(report(0, 0, None, None)),
@@ -806,15 +894,20 @@ mod tests {
         assert_eq!(HEADER, "root_number\tkind\trelative_path\n");
         // A summary that cannot be written exits with 1.
         let mut err = Failing::new(10, false);
-        assert_eq!(finish(&Report::default(), &mut err), 1);
+        assert_eq!(finish(&Report::default(), 1, &mut err), 1);
     }
 
     /// The rows of a pass from `scope` with `limits`, the header checked
     /// and removed.
     fn walked(scope: &Scope, limits: &Limits) -> (Vec<String>, Report) {
+        listed(std::slice::from_ref(scope), limits)
+    }
+
+    /// The rows of a pass over `scopes`, the header checked and removed.
+    fn listed(scopes: &[Scope], limits: &Limits) -> (Vec<String>, Report) {
         let mut out = Vec::new();
         let _exposed = Exposure::new().unwrap();
-        let report = tree(scope, &mut out, limits);
+        let report = tree(scopes, &mut out, limits);
         let out = String::from_utf8(out).unwrap();
         assert!(out.is_ascii());
         let rest = out.strip_prefix(HEADER).expect("header first");
@@ -904,7 +997,9 @@ mod tests {
                 candidates: 8,
                 gaps: 3,
                 first: report.first,
-                stop: None
+                stop: None,
+                roots: 1,
+                failed: false,
             }
         );
         // Depth first, in listing order: a folder's rows come where it is
@@ -920,7 +1015,7 @@ mod tests {
         assert!(order.windows(2).all(|pair| at(pair[0]) < at(pair[1])));
         // Through run, with the notice and summary.
         let (mut stdout, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(run(&dir.scope(), &mut stdout, &mut err), 2);
+        assert_eq!(run(&[dir.scope()], &mut stdout, &mut err), 2);
         let err = String::from_utf8(err).unwrap();
         assert_eq!(err.strip_prefix(NOTICE).unwrap().lines().count(), 1);
         assert!(err.contains(": 8 candidates, 3 gaps, first gap: "), "{err}");
@@ -933,7 +1028,7 @@ mod tests {
         mkdir(&dir.path("sub"));
         touch(&dir.path("sub\\a.exe"));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(pass(&dir.scope(), &mut out, &mut err), 0);
+        assert_eq!(pass(&[dir.scope()], &mut out, &mut err), 0);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             format!("{HEADER}1\tcandidate\tsub\\\\a.exe\n")
@@ -959,8 +1054,10 @@ mod tests {
                 Report {
                     candidates: 0,
                     gaps: 1,
-                    first: Some(reason),
-                    stop: None
+                    first: Some((1, reason)),
+                    stop: None,
+                    roots: 1,
+                    failed: false,
                 }
             );
         }
@@ -1125,7 +1222,10 @@ mod tests {
         assert_eq!(report.candidates, 302);
         assert_eq!(report.gaps, 1);
         // The attribute probe opens; the listing access is refused.
-        assert_eq!(report.first, Some(Reason::Reopen(STATUS_SHARING_VIOLATION)));
+        assert_eq!(
+            report.first,
+            Some((1, Reason::Reopen(STATUS_SHARING_VIOLATION)))
+        );
     }
 
     #[test]
@@ -1154,7 +1254,7 @@ mod tests {
             .collect();
         assert_eq!(sorted(out), rows(&expected));
         assert_eq!(report.candidates, DEPTH as u64);
-        assert_eq!(report.first, Some(Reason::Depth));
+        assert_eq!(report.first, Some((1, Reason::Depth)));
         assert_eq!(report.stop, None);
     }
 
@@ -1197,11 +1297,11 @@ mod tests {
         assert_eq!(report.stop, None);
         let (out, report) = walked(&dir.scope(), &limits(6, 1 << 20));
         assert_eq!(out, all[..1]);
-        assert_eq!(report.stop, Some(Stop::Records));
+        assert_eq!(report.stop, Some(Cap::During(Stop::Records)));
         // Stopped as it enters a folder, which is not reported as a gap.
         let (out, report) = walked(&dir.scope(), &limits(3, 1 << 20));
         assert!(out.is_empty());
-        assert_eq!(report.stop, Some(Stop::Records));
+        assert_eq!(report.stop, Some(Cap::During(Stop::Records)));
         assert_eq!(report.gaps, 0);
         // Output: each row counts its ordinal, tabs and line break.
         let bytes = all.iter().map(|row| row.len() + 1).sum::<usize>();
@@ -1209,7 +1309,7 @@ mod tests {
         assert_eq!((out, report.stop), (all.to_vec(), None));
         let (out, report) = walked(&dir.scope(), &limits(100, bytes - 1));
         assert_eq!(out, all[..1]);
-        assert_eq!(report.stop, Some(Stop::Output));
+        assert_eq!(report.stop, Some(Cap::During(Stop::Output)));
         assert_eq!(report.candidates, 1);
     }
 
@@ -1227,20 +1327,20 @@ mod tests {
             (1000, true, 2),
         ] {
             let mut out = Failing::new(room, flush_fails);
-            let report = tree(&dir.scope(), &mut out, &LIMITS);
-            assert_eq!(report.stop, Some(Stop::Write), "{room}");
+            let report = tree(&[dir.scope()], &mut out, &LIMITS);
+            assert!(report.failed, "{room}");
             assert_eq!(report.candidates, candidates, "{room}");
-            assert_eq!(finish(&report, &mut Vec::new()), 1);
+            assert_eq!(finish(&report, 1, &mut Vec::new()), 1);
         }
         // Over a refused folder too.
         let mut out = Failing::new(HEADER.len(), false);
-        let report = tree(&scope_of(&dir.path("missing")), &mut out, &LIMITS);
-        assert_eq!(report.stop, Some(Stop::Write));
+        let report = tree(&[scope_of(&dir.path("missing"))], &mut out, &LIMITS);
+        assert!(report.failed);
         assert_eq!(report.gaps, 0);
         // A gap already written is kept in the summary of a failed flush.
         let mut out = Failing::new(1000, true);
-        let report = tree(&scope_of(&dir.path("missing")), &mut out, &LIMITS);
-        assert_eq!((report.gaps, report.first), (1, Some(NOT_FOUND)));
+        let report = tree(&[scope_of(&dir.path("missing"))], &mut out, &LIMITS);
+        assert_eq!((report.gaps, report.first), (1, Some((1, NOT_FOUND))));
         assert_eq!(
             summary(report),
             (
@@ -1257,7 +1357,296 @@ mod tests {
             Failing::new(NOTICE.len() + 1000, true),
         ] {
             let mut stdout = Vec::new();
-            assert_eq!(run(&dir.scope(), &mut stdout, &mut err), 1);
+            assert_eq!(run(&[dir.scope()], &mut stdout, &mut err), 1);
+            assert!(stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn several_roots_summarize_by_root_number() {
+        let report = |candidates, gaps, first, stop, roots, failed| Report {
+            candidates,
+            gaps,
+            first,
+            stop,
+            roots,
+            failed,
+        };
+        let records = Some(Cap::During(Stop::Records));
+        for (report, roots, code, expected) in [
+            (
+                report(3, 0, None, None, 2, false),
+                2,
+                0,
+                "candidate tree complete: 3 candidates, 0 gaps, roots attempted: 2 of 2",
+            ),
+            (
+                report(1, 1, Some((2, NOT_FOUND)), None, 3, false),
+                3,
+                2,
+                "incomplete candidate tree: 1 candidate, 1 gap, roots attempted: 3 of 3, first \
+                 gap at root 2: folder open failed (status 0xC0000034, not found)",
+            ),
+            (
+                report(2, 0, None, Some(Cap::Before), 1, false),
+                3,
+                2,
+                "incomplete candidate tree: 2 candidates, 0 gaps, roots attempted: 1 of 3, \
+                 stopped before root 2: record limit reached",
+            ),
+            (
+                report(1, 1, Some((1, Reason::Marked)), records, 3, false),
+                4,
+                2,
+                "incomplete candidate tree: 1 candidate, 1 gap, roots attempted: 3 of 4, first \
+                 gap at root 1: linked or marked entry, stopped during root 3: record limit \
+                 reached",
+            ),
+            (
+                report(2, 0, None, Some(Cap::During(Stop::Output)), 2, false),
+                2,
+                2,
+                "incomplete candidate tree: 2 candidates, 0 gaps, roots attempted: 2 of 2, \
+                 stopped during root 2: output limit reached",
+            ),
+            (
+                report(0, 0, None, None, 0, true),
+                2,
+                1,
+                "could not write the candidate tree: 0 candidates, 0 gaps, roots attempted: 0 \
+                 of 2",
+            ),
+            (
+                report(2, 1, Some((1, Reason::Marked)), None, 2, true),
+                3,
+                1,
+                "could not write the candidate tree: 2 candidates, 1 gap, roots attempted: 2 of \
+                 3, first gap at root 1: linked or marked entry",
+            ),
+            // A limit reached before a failed final flush is kept.
+            (
+                report(2, 0, None, Some(Cap::Before), 1, true),
+                3,
+                1,
+                "could not write the candidate tree: 2 candidates, 0 gaps, roots attempted: 1 of \
+                 3, stopped before root 2: record limit reached",
+            ),
+        ] {
+            assert_eq!(
+                summarized(report, roots),
+                (code, format!("Stillwatch: {expected}.\n"))
+            );
+        }
+        // One folder keeps its wording, and a write failure still replaces
+        // the stop.
+        assert_eq!(
+            summary(report(1, 0, None, records, 1, true)),
+            (
+                1,
+                "Stillwatch: could not write the candidate tree: 1 candidate, 0 gaps.\n".into()
+            )
+        );
+        assert_eq!(notice(1), NOTICE);
+        assert_eq!(
+            notice(16),
+            "Stillwatch: candidate tree. The 16 starting folders and their subfolders will be \
+             opened and listed in argument order, with shared limits. Earlier folders take \
+             priority. Overlapping selections can repeat results. Relative paths of candidates \
+             and gaps can be sensitive. Listed files are not opened, read or run. Names alone do \
+             not confirm valid executables or installed programs. Opening and listing folders \
+             can reach links, storage providers or remote storage behind local-looking paths. \
+             Choose only trees you know are local.\n"
+        );
+        assert!(notice(2).is_ascii() && notice(2).contains(" The 2 starting folders "));
+    }
+
+    /// Expects the temp folder on a local NTFS disk.
+    #[test]
+    fn several_roots_are_walked_afresh_in_argument_order() {
+        let dir = Fixture::new("tree-roots");
+        for folder in ["tree\\sub", "locked", "empty"] {
+            mkdir(&dir.path(folder));
+        }
+        for file in [
+            "tree\\a.exe",
+            "tree\\sub\\b.exe",
+            "tree\\notes.txt",
+            "file.exe",
+        ] {
+            touch(&dir.path(file));
+        }
+        let _locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(dir.path("locked"))
+            .unwrap();
+        let scopes: Vec<Scope> = [
+            "tree",
+            "missing",
+            "locked",
+            "empty",
+            "tree\\sub",
+            "tree",
+            "file.exe",
+        ]
+        .iter()
+        .map(|path| scope_of(&dir.path(path)))
+        .collect();
+        let expected = [
+            "1\tcandidate\ta.exe",
+            "1\tcandidate\tsub\\\\b.exe",
+            "2\tskipped_folder\t.",
+            "3\tskipped_folder\t.",
+            "5\tcandidate\tb.exe",
+            "6\tcandidate\ta.exe",
+            "6\tcandidate\tsub\\\\b.exe",
+            "7\tskipped_folder\t.",
+        ];
+        let (out, report) = listed(&scopes, &LIMITS);
+        assert_eq!(out, expected);
+        assert_eq!(
+            report,
+            Report {
+                candidates: 5,
+                gaps: 3,
+                first: Some((2, NOT_FOUND)),
+                stop: None,
+                roots: 7,
+                failed: false,
+            }
+        );
+        // Through run: one notice, one header, one summary, no path.
+        let (mut stdout, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&scopes, &mut stdout, &mut err), 2);
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert_eq!(stdout, format!("{HEADER}{}\n", expected.join("\n")));
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(
+            err.strip_prefix(&notice(7)).unwrap(),
+            "Stillwatch: incomplete candidate tree: 5 candidates, 3 gaps, roots attempted: 7 of \
+             7, first gap at root 2: folder open failed (status 0xC0000034, not found).\n"
+        );
+        let name = dir.0.file_name().unwrap().to_str().unwrap();
+        assert!(!stdout.contains(name) && !err.contains(name));
+    }
+
+    #[test]
+    fn several_roots_share_one_set_of_limits() {
+        let dir = Fixture::new("tree-shared");
+        for folder in ["one", "empty", "decoy"] {
+            mkdir(&dir.path(folder));
+        }
+        touch(&dir.path("one\\x.exe"));
+        touch(&dir.path("decoy\\notes.txt"));
+        let at = |path: &str| scope_of(&dir.path(path));
+        let limits = |records, bytes| Limits { records, bytes };
+        // Records: ., .. and x.exe in `one`, none in a missing folder.
+        let row = |root: usize| format!("{root}\tcandidate\tx.exe");
+        // Exactly at the record limit on the last folder: complete.
+        let (out, report) = listed(&[at("one"), at("one")], &limits(6, 1 << 20));
+        assert_eq!(out, [row(1), row(2)]);
+        assert_eq!((report.stop, report.roots), (None, 2));
+        // Exactly at it with a folder left: that folder is not attempted,
+        // even one that would only be a gap.
+        let (out, report) = listed(&[at("one"), at("missing")], &limits(3, 1 << 20));
+        assert_eq!(out, [row(1)]);
+        assert_eq!(
+            (report.stop, report.roots, report.gaps),
+            (Some(Cap::Before), 1, 0)
+        );
+        // With one record to spare, it is, and uses none.
+        let (out, report) = listed(&[at("one"), at("missing")], &limits(4, 1 << 20));
+        assert_eq!(out, [row(1), "2\tskipped_folder\t.".into()]);
+        assert_eq!((report.stop, report.roots, report.gaps), (None, 2, 1));
+        // Used up within a later folder.
+        let (out, report) = listed(&[at("one"), at("one")], &limits(5, 1 << 20));
+        assert_eq!(out, [row(1)]);
+        assert_eq!(
+            (report.stop, report.roots),
+            (Some(Cap::During(Stop::Records)), 2)
+        );
+        // Exactly at the output limit, later folders are still walked and
+        // complete if they need no row.
+        let bytes = row(1).len() + 1;
+        let scopes = [at("one"), at("empty"), at("decoy")];
+        let (out, report) = listed(&scopes, &limits(100, bytes));
+        assert_eq!(out, [row(1)]);
+        assert_eq!((report.stop, report.roots, report.gaps), (None, 3, 0));
+        // A gap that does not fit stops the pass, uncounted.
+        let scopes = [at("one"), at("empty"), at("missing")];
+        let (out, report) = listed(&scopes, &limits(100, bytes));
+        assert_eq!(out, [row(1)]);
+        assert_eq!(
+            (report.stop, report.roots, report.gaps, report.first),
+            (Some(Cap::During(Stop::Output)), 3, 0, None)
+        );
+        // The root number's digits count: the tenth row is one byte longer.
+        let ten = vec![at("one"); 10];
+        let all: Vec<String> = (1..=10).map(row).collect();
+        let bytes = all.iter().map(|row| row.len() + 1).sum::<usize>();
+        assert_eq!(bytes, 9 * all[0].len() + all[9].len() + 10);
+        assert_eq!(all[9].len(), all[0].len() + 1);
+        let (out, report) = listed(&ten, &limits(100, bytes));
+        assert_eq!((out, report.stop), (all.clone(), None));
+        let (out, report) = listed(&ten, &limits(100, bytes - 1));
+        assert_eq!(out, all[..9]);
+        assert_eq!(
+            (report.stop, report.roots),
+            (Some(Cap::During(Stop::Output)), 10)
+        );
+    }
+
+    #[test]
+    fn several_roots_report_output_failures() {
+        let dir = Fixture::new("tree-roots-output");
+        mkdir(&dir.path("one"));
+        touch(&dir.path("one\\x.exe"));
+        let one = scope_of(&dir.path("one"));
+        let missing = scope_of(&dir.path("missing"));
+        let _exposed = Exposure::new().unwrap();
+        // A write failure in a later folder keeps the count of folders
+        // attempted and the first gap.
+        let room = HEADER.len() + "1\tskipped_folder\t.\n".len();
+        let scopes = [missing.clone(), one.clone(), one.clone()];
+        let report = tree(&scopes, &mut Failing::new(room, false), &LIMITS);
+        assert_eq!(
+            summarized(report, 3),
+            (
+                1,
+                "Stillwatch: could not write the candidate tree: 0 candidates, 1 gap, roots \
+                 attempted: 2 of 3, first gap at root 1: folder open failed (status 0xC0000034, \
+                 not found).\n"
+                    .into()
+            )
+        );
+        // A limit, then a failed final flush: both are kept.
+        let scopes = [one.clone(), missing.clone()];
+        let limits = Limits {
+            records: 3,
+            bytes: 1 << 20,
+        };
+        let report = tree(&scopes, &mut Failing::new(1000, true), &limits);
+        assert_eq!(
+            summarized(report, 2),
+            (
+                1,
+                "Stillwatch: could not write the candidate tree: 1 candidate, 0 gaps, roots \
+                 attempted: 1 of 2, stopped before root 2: record limit reached.\n"
+                    .into()
+            )
+        );
+        // A failed notice, or a failed flush of it, stops before anything
+        // is opened or written.
+        for mut err in [
+            Failing::new(10, false),
+            Failing::new(notice(2).len() + 1000, true),
+        ] {
+            let mut stdout = Vec::new();
+            assert_eq!(
+                run(&[one.clone(), missing.clone()], &mut stdout, &mut err),
+                1
+            );
             assert!(stdout.is_empty());
         }
     }
