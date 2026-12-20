@@ -11,6 +11,10 @@ use std::{
     ops::Range,
 };
 
+/// A header screen kept test-only until a consumer is approved.
+#[cfg(test)]
+mod classifier;
+
 /// Largest accepted offset of the PE header. It permits a seek, not a read.
 const MAX_PE_OFFSET: u32 = 1 << 20;
 /// Most file bytes read in one check.
@@ -1665,5 +1669,394 @@ mod tests {
         assert_eq!(clean("a\tb\u{1b}[31mc\n"), Some("a b [31mc".into()));
         assert_eq!(clean(" \0 "), None);
         assert_eq!(clean(&"x".repeat(1000)).unwrap().len(), MAX_TEXT);
+    }
+
+    mod classifier_tests {
+        use super::*;
+        use crate::pe::classifier::{
+            HeaderKind::{self, *},
+            classify,
+        };
+
+        const OPT: usize = PE_AT + 24;
+        /// The section table of a 64-bit `program`.
+        const TABLE: usize = OPT + 240;
+        const FLAGS: usize = PE_AT + 22;
+        const ENTRY: usize = OPT + 16;
+        const IMAGE_SIZE: usize = OPT + 56;
+        const HEADERS: usize = OPT + 60;
+        const SUBSYSTEM: usize = OPT + 68;
+        /// The CLR directory of a 64-bit optional header.
+        const CLR: usize = OPT + 112 + 14 * 8;
+        const EXEC: u32 = 0x6000_0020;
+        const DATA: u32 = 0x4000_0040;
+
+        /// Virtual size, RVA, raw size, raw pointer and characteristics.
+        type Spec = [u32; 5];
+        const CODE: Spec = [0x100, 0x1000, 0x200, 0x200, EXEC];
+        const RDATA: Spec = [0x100, 0x2000, 0x200, 0x400, DATA];
+
+        /// A console image with its entry point at 0x1000, an optional
+        /// header of `optional_size` bytes declaring `directories`, and
+        /// `sections`. Headers end at the next 0x200 after the section table
+        /// and the file ends with the last section's file data.
+        fn build(
+            machine: u16,
+            optional_size: usize,
+            directories: u32,
+            sections: &[Spec],
+        ) -> Vec<u8> {
+            let (magic, prefix) = if machine == 0x14c {
+                (0x10b, 96)
+            } else {
+                (0x20b, 112)
+            };
+            let table = OPT + optional_size;
+            let headers = (table + SECTION_SIZE * sections.len()).next_multiple_of(0x200);
+            let raw_end = sections.iter().map(|s| s[3] + s[2]).max().unwrap_or(0);
+            let mapped_end = sections.iter().map(|s| s[1] + s[0].max(s[2])).max();
+            let mut b = vec![0u8; headers.max(raw_end as usize)];
+            b[..2].copy_from_slice(b"MZ");
+            put32(&mut b, 0x3c, PE_AT as u32);
+            b[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
+            put16(&mut b, PE_AT + 4, machine);
+            put16(&mut b, PE_AT + 6, sections.len() as u16);
+            put16(&mut b, PE_AT + 20, optional_size as u16);
+            put16(&mut b, FLAGS, 0x0002);
+            put16(&mut b, OPT, magic);
+            put32(&mut b, ENTRY, 0x1000);
+            put32(&mut b, OPT + 32, 0x1000);
+            put32(&mut b, OPT + 36, 0x200);
+            put32(
+                &mut b,
+                IMAGE_SIZE,
+                mapped_end.unwrap_or(0).next_multiple_of(0x1000),
+            );
+            put32(&mut b, HEADERS, headers as u32);
+            put16(&mut b, SUBSYSTEM, 3);
+            put32(&mut b, OPT + prefix - 4, directories);
+            for (i, spec) in sections.iter().enumerate() {
+                for (at, value) in [8, 12, 16, 20, 36].into_iter().zip(spec) {
+                    put32(&mut b, table + SECTION_SIZE * i + at, *value);
+                }
+            }
+            b
+        }
+
+        /// A console image with 16 data directories.
+        fn program(machine: u16, sections: &[Spec]) -> Vec<u8> {
+            let size = if machine == 0x14c { 224 } else { 240 };
+            build(machine, size, 16, sections)
+        }
+
+        /// Moves the entry point to a 72-byte CLR header at 0x2000.
+        fn managed(mut b: Vec<u8>) -> Vec<u8> {
+            put32(&mut b, ENTRY, 0);
+            put32(&mut b, CLR, 0x2000);
+            put32(&mut b, CLR + 4, 72);
+            b
+        }
+
+        fn kind(bytes: &[u8]) -> HeaderKind {
+            classify(Cursor::new(bytes), bytes.len() as u64).unwrap()
+        }
+
+        /// An edit of a fixture and the kind it should screen as.
+        type Case = (fn(&mut Vec<u8>), HeaderKind);
+
+        /// Checks each edit of `base` alone.
+        fn check_edits(base: &[u8], cases: &[Case]) {
+            for (i, (edit, expected)) in cases.iter().enumerate() {
+                let mut bytes = base.to_vec();
+                edit(&mut bytes);
+                assert_eq!(kind(&bytes), *expected, "case {i}");
+            }
+        }
+
+        #[test]
+        fn labels_supported_machines_subsystems_and_flags() {
+            for machine in [0x14c, 0x8664, 0xaa64] {
+                let base = program(machine, &[CODE]);
+                assert_eq!(kind(&base), ProgramLike, "{machine:#x}");
+                check_edits(
+                    &base,
+                    &[
+                        (|b| put16(b, SUBSYSTEM, 2), ProgramLike),
+                        (|b| put16(b, SUBSYSTEM, 1), OtherImage),
+                        (|b| put16(b, SUBSYSTEM, 10), OtherImage),
+                        // The system flag alone does not decide.
+                        (|b| put16(b, FLAGS, 0x1002), ProgramLike),
+                        // Neither DLLs nor other subsystems need an entry point.
+                        (
+                            |b| {
+                                put16(b, SUBSYSTEM, 1);
+                                put32(b, ENTRY, 0);
+                            },
+                            OtherImage,
+                        ),
+                        (
+                            |b| {
+                                put16(b, FLAGS, 0x2002);
+                                put32(b, ENTRY, 0);
+                            },
+                            DllMarked,
+                        ),
+                        (
+                            |b| {
+                                put16(b, FLAGS, 0x2002);
+                                put16(b, SUBSYSTEM, 1);
+                            },
+                            DllMarked,
+                        ),
+                        // Swaps the PE32 and PE32+ magic.
+                        (|b| b[OPT + 1] ^= 3, Inconclusive),
+                    ],
+                );
+            }
+            // ARMNT, IA64, ARM64EC, ARM64X and an unknown machine, in
+            // either optional header.
+            for base in [0x14c, 0x8664] {
+                for machine in [0x1c4, 0x200, 0xa641, 0xa64e, 0x1234] {
+                    let mut bytes = program(base, &[CODE]);
+                    put16(&mut bytes, PE_AT + 4, machine);
+                    assert_eq!(kind(&bytes), Inconclusive, "{machine:#x}");
+                }
+            }
+            // A DLL is screened like any image first: here its file data is
+            // cut short, or its headers fill its image.
+            let mut dll = program(0x8664, &[CODE]);
+            put16(&mut dll, FLAGS, 0x2002);
+            assert_eq!(kind(&dll[..dll.len() - 1]), Inconclusive);
+            let mut empty = program(0x8664, &[[0; 5]]);
+            put16(&mut empty, FLAGS, 0x2002);
+            for (image_size, expected) in [(0x201, DllMarked), (0x200, Inconclusive)] {
+                put32(&mut empty, IMAGE_SIZE, image_size);
+                assert_eq!(kind(&empty), expected, "{image_size:#x}");
+            }
+        }
+
+        #[test]
+        fn screens_header_fields() {
+            let base = program(0x8664, &[CODE]);
+            check_edits(
+                &base,
+                &[
+                    (|b| b[0] = b'X', SignatureMismatch),
+                    (|b| b[PE_AT + 2] = 1, SignatureMismatch),
+                    (|b| put32(b, 0x3c, 63), Inconclusive),
+                    (|b| put32(b, 0x3c, MAX_PE_OFFSET + 1), Inconclusive),
+                    (
+                        |b| {
+                            b.copy_within(PE_AT..0x200, 64);
+                            put32(b, 0x3c, 64);
+                        },
+                        ProgramLike,
+                    ),
+                    (|b| put16(b, PE_AT + 6, 0), Inconclusive),
+                    (|b| put16(b, PE_AT + 6, 97), Inconclusive),
+                    (|b| put16(b, FLAGS, 0), Inconclusive),
+                    (|b| put16(b, PE_AT + 20, 111), Inconclusive),
+                    (|b| put32(b, OPT + 108, 17), Inconclusive),
+                    (|b| put32(b, OPT + 108, 0), ProgramLike),
+                    // Zero alignments are missing, low ones are accepted.
+                    (|b| put32(b, OPT + 32, 0), Inconclusive),
+                    (|b| put32(b, OPT + 36, 0), Inconclusive),
+                    (
+                        |b| {
+                            put32(b, OPT + 32, 1);
+                            put32(b, OPT + 36, 1);
+                        },
+                        ProgramLike,
+                    ),
+                    // Headers hold the section table, fit the file and leave
+                    // room in the image.
+                    (|b| put32(b, HEADERS, TABLE as u32 + 40), ProgramLike),
+                    (|b| put32(b, HEADERS, TABLE as u32 + 39), Inconclusive),
+                    (|b| put32(b, HEADERS, 0x401), Inconclusive),
+                    (|b| put32(b, IMAGE_SIZE, 0x200), Inconclusive),
+                    (|b| b.resize(0x2000, 0xcc), ProgramLike),
+                ],
+            );
+        }
+
+        #[test]
+        fn screens_sections_and_entry_points() {
+            let base = program(0x8664, &[CODE]);
+            check_edits(
+                &base,
+                &[
+                    (|b| put32(b, IMAGE_SIZE, 0x1100), ProgramLike),
+                    (|b| put32(b, IMAGE_SIZE, 0x10ff), Inconclusive),
+                    (|b| put32(b, TABLE + 12, 0x1ff), Inconclusive),
+                    (|b| put32(b, TABLE + 12, 0xffff_f000), Inconclusive),
+                    (|b| put32(b, TABLE + 8, u32::MAX), Inconclusive),
+                    // File data must follow the headers and fit the file.
+                    (|b| put32(b, TABLE + 20, 0x1ff), Inconclusive),
+                    (|b| put32(b, TABLE + 20, 0), Inconclusive),
+                    (|b| put32(b, TABLE + 20, u32::MAX), Inconclusive),
+                    (|b| put32(b, TABLE + 16, 0x201), Inconclusive),
+                    (|b| put32(b, TABLE + 16, 0x1ff), ProgramLike),
+                    // A zero virtual size falls back to the raw size.
+                    (|b| put32(b, TABLE + 8, 0), ProgramLike),
+                    (
+                        |b| {
+                            put32(b, TABLE + 8, 0);
+                            put32(b, ENTRY, 0x11ff);
+                        },
+                        ProgramLike,
+                    ),
+                    // The entry point lies in an executable section's mapped
+                    // file data, not in raw padding or zero fill.
+                    (|b| put32(b, ENTRY, 0x10ff), ProgramLike),
+                    (|b| put32(b, ENTRY, 0xfff), Inconclusive),
+                    (|b| put32(b, ENTRY, 0x1100), Inconclusive),
+                    (|b| put32(b, ENTRY, 0), Inconclusive),
+                    (|b| put32(b, TABLE + 36, DATA), Inconclusive),
+                    (
+                        |b| {
+                            put32(b, TABLE + 8, 0x400);
+                            put32(b, ENTRY, 0x11ff);
+                        },
+                        ProgramLike,
+                    ),
+                    (
+                        |b| {
+                            put32(b, TABLE + 8, 0x400);
+                            put32(b, ENTRY, 0x1200);
+                        },
+                        Inconclusive,
+                    ),
+                ],
+            );
+            // Virtual ranges ascend without overlap; raw ones are free.
+            let section = |rva, pointer| [0x100, rva, 0x200, pointer, DATA];
+            for (sections, expected) in [
+                (vec![CODE, RDATA], ProgramLike),
+                (vec![CODE, section(0x1100, 0x400)], ProgramLike),
+                (vec![CODE, section(0x10ff, 0x400)], Inconclusive),
+                (vec![RDATA, CODE], Inconclusive),
+                (
+                    vec![[0x100, 0x1000, 0x200, 0x400, EXEC], section(0x2000, 0x200)],
+                    ProgramLike,
+                ),
+                (vec![CODE, section(0x2000, 0x200)], ProgramLike),
+                // Empty sections are ignored; zero-filled ones need no file data.
+                (vec![CODE, [0; 5], RDATA], ProgramLike),
+                (vec![CODE, [0x100, 0x2000, 0, 0, DATA]], ProgramLike),
+                // A later bad section overrides earlier evidence.
+                (vec![CODE, section(0x2000, 0)], Inconclusive),
+            ] {
+                assert_eq!(kind(&program(0x8664, &sections)), expected, "{sections:x?}");
+            }
+        }
+
+        #[test]
+        fn accepts_a_mapped_clr_header_only_without_native_entry() {
+            let base = managed(program(0x8664, &[CODE, RDATA]));
+            check_edits(
+                &base,
+                &[
+                    (|_| {}, ProgramLike),
+                    (|b| put32(b, CLR + 4, 71), Inconclusive),
+                    (|b| put32(b, OPT + 108, 14), Inconclusive),
+                    (|b| put32(b, CLR, 0x2100 - 72), ProgramLike),
+                    (|b| put32(b, CLR, 0x2100 - 71), Inconclusive),
+                    (|b| put32(b, CLR, 0x1000), ProgramLike),
+                    (|b| put32(b, CLR, 0x1ff0), Inconclusive),
+                    // No fallback from a bad native entry point.
+                    (|b| put32(b, ENTRY, 0x5000), Inconclusive),
+                ],
+            );
+            // Fifteen directories in a short optional header, and the
+            // section table at the declared end of a long one.
+            for (size, directories) in [(232, 15), (272, 16)] {
+                let bytes = managed(build(0x8664, size, directories, &[CODE, RDATA]));
+                assert_eq!(kind(&bytes), ProgramLike, "{size}");
+            }
+        }
+
+        #[test]
+        fn never_reads_section_contents() {
+            for bytes in [
+                program(0x8664, &[CODE, RDATA]),
+                managed(program(0x8664, &[CODE, RDATA])),
+            ] {
+                // The reader ends after the section table, unlike the file.
+                let mut probe = Probe::new(Cursor::new(&bytes[..TABLE + 80]));
+                assert_eq!(
+                    classify(&mut probe, bytes.len() as u64).unwrap(),
+                    ProgramLike
+                );
+                assert_eq!((probe.seeks, probe.reads, probe.bytes), (4, 4, 400));
+            }
+        }
+
+        #[test]
+        fn strict_prefixes_are_inconclusive() {
+            let bytes = program(0x8664, &[CODE]);
+            assert_eq!(kind(&bytes), ProgramLike);
+            for end in 0..bytes.len() {
+                assert_eq!(kind(&bytes[..end]), Inconclusive, "{end}");
+            }
+            // The launch reader still observes the machine of a stub.
+            let stub = read_bytes(&bytes[..PE_AT + 6]).unwrap();
+            assert_eq!((stub.machine, stub.version), (0x8664, None));
+            assert_eq!(kind(b"XX"), Inconclusive);
+        }
+
+        #[test]
+        fn reads_are_bounded_and_faults_propagate() {
+            // Headers end at 0x1200, and every section aliases the same file data.
+            let specs: Vec<Spec> = (0..97)
+                .map(|i| [0x100, 0x1000 * (i + 2), 0x200, 0x1200, EXEC])
+                .collect();
+            let mut most = program(0x8664, &specs[..96]);
+            put32(&mut most, ENTRY, 0x2000);
+            let mut probe = Probe::new(Cursor::new(&most));
+            assert_eq!(
+                classify(&mut probe, most.len() as u64).unwrap(),
+                ProgramLike
+            );
+            assert_eq!((probe.seeks, probe.reads, probe.bytes), (4, 4, 4160));
+            let over = program(0x8664, &specs);
+            let mut probe = Probe::new(Cursor::new(&over));
+            assert_eq!(
+                classify(&mut probe, over.len() as u64).unwrap(),
+                Inconclusive
+            );
+            assert_eq!((probe.seeks, probe.reads, probe.bytes), (2, 2, 88));
+
+            // Short and interrupted reads complete within 64 calls or end
+            // inconclusive.
+            let bytes = program(0x8664, &[CODE]);
+            let len = bytes.len() as u64;
+            for (chunk, interrupt, interrupt_first, expected, reads) in [
+                (16, true, 0, ProgramLike, 48),
+                (8, true, 0, Inconclusive, MAX_CALLS),
+                (1, false, 0, Inconclusive, MAX_CALLS),
+                (usize::MAX, false, MAX_CALLS, Inconclusive, MAX_CALLS),
+            ] {
+                let mut probe = Probe::new(Cursor::new(&bytes));
+                probe.chunk = chunk;
+                probe.interrupt = interrupt;
+                probe.interrupt_first = interrupt_first;
+                assert_eq!(classify(&mut probe, len).unwrap(), expected, "{chunk}");
+                assert_eq!(probe.reads, reads, "{chunk}");
+            }
+
+            for after in 0..4 {
+                let mut probe = Probe::new(Cursor::new(&bytes));
+                probe.fail_after = Some(after);
+                match classify(&mut probe, len) {
+                    Err(Fault::Read(error)) => assert_eq!(error.raw_os_error(), Some(23)),
+                    other => panic!("{after}: {other:?}"),
+                }
+            }
+            // A reader that ends before the recorded length has changed.
+            for end in [100, TABLE + 20] {
+                let result = classify(Cursor::new(&bytes[..end]), len);
+                assert!(matches!(result, Err(Fault::Ended)), "{end}");
+            }
+        }
     }
 }
