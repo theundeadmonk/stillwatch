@@ -46,7 +46,9 @@ const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      --packages          List this account's app packages once, then exit.\n  \
                      --candidates \"C:\\folder\"\n                      \
                      List names ending in .exe directly in one local NTFS folder once, without \
-                     opening them, then exit. Give the folder without a final backslash.\n";
+                     opening them, then exit. Opening and listing the folder can still reach a \
+                     storage provider or remote storage. Give the folder without a final \
+                     backslash.\n";
 
 const PATHS_ONLY_NOTICE: &str = "Stillwatch: paths-only mode. Executable files are not opened, \
                                  so file inspection and change detection are off.\n";

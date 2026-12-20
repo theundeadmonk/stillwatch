@@ -787,13 +787,13 @@ Give it in double quotes without a final backslash: in `"C:\Tools\"` the
 backslash escapes the closing quote, and the folder then arrives with a
 stray quote and is refused. One final backslash is otherwise accepted.
 Roots, relative names, UNC and device paths, forward slashes, empty, `.`
-or `..` names, streams, wildcards, quotes, control characters, names
-ending in a space or dot, and environment variables are refused, as are
-more than 1,024 UTF-16 units in the whole argument, more than 64 names or
-a name longer than 255 units. These checks are made on the text alone; a
-refused folder prints the usage message and exits with 1 before anything
-is opened. The current folder is never used and nothing is expanded or
-looked up by Win32.
+or `..` names, streams, wildcards, quotes, control characters and names
+ending in a space or dot are refused, as are more than 1,024 UTF-16 units
+in the whole argument, more than 64 names or a name longer than 255 units.
+These checks are made on the text alone; a refused folder prints the usage
+message and exits with 1 before anything is opened. The current folder is
+never used and nothing is looked up by Win32. Stillwatch does not expand
+environment variables, so `%TEMP%` that reaches it is a literal name.
 
 Before anything on the path is opened, Stillwatch writes and flushes this
 notice to stderr, and stops with exit code 1 if it cannot:
@@ -806,10 +806,12 @@ when stderr is not connected.
 The drive letter must map to a disk volume (`\Device\HarddiskVolume` and
 a number). Network drives, substituted drives and other mappings are
 refused. The folder is then reached as in [Path checks](#path-checks): from
-the volume root, one name at a time, never following a link or recalling
-cloud content, with each folder, the volume root and the folder itself
-required to be a plain folder: not a file, linked, mounted, offline or
-recalled on access. Every handle on the way must report a local disk, and
+the volume root, one name at a time, asking Windows not to follow links or
+recall cloud content, with each folder, the volume root and the folder
+itself required to be a plain folder: not a file, linked, mounted, offline
+or recalled on access. If the last name is a file, it can be opened with
+the access that for a file allows reading its data, then is refused by its
+attributes before anything is listed or read. Every handle on the way must report a local disk, and
 the volume root and the folder must report NTFS, removable NTFS disks
 included. ReFS, Dev Drives, exFAT and FAT32 are refused in this first
 version. The drive letter must still map to the same volume once the
@@ -817,8 +819,9 @@ folder is open. Only the folder itself is opened to list it; the folder
 handle is kept for the whole pass, so a folder renamed during it is still
 the one listed.
 
-These checks do not guarantee physical locality or that no network is
-used. Windows can redirect a local-looking path through a bind link,
+These checks and requests do not guarantee physical locality, that no
+network, storage provider or link is involved, or that nothing is
+recalled. Windows can redirect a local-looking path through a bind link,
 virtual disk or filter, which is not visible to these checks, and listing
 a folder can involve a storage provider. Device and file system checks are
 made on handles that are already open. Use the command only on a folder
@@ -851,8 +854,8 @@ output with care.
 - A `.exe` entry marked as a link, app execution alias, offline, a cloud
   placeholder or recalled on open or data access, a device or virtual is
   skipped and counted. In a directory listing the recall-on-open flag
-  shares its value with extended attributes, so an ordinary file with
-  extended attributes is skipped too. Skipping favours ordinary local
+  shares its value with a flag for extended attributes, so a file with
+  extended attributes may be skipped too. Skipping favours ordinary local
   files over listing every launchable name and cannot prove the other
   names are local.
 
@@ -861,15 +864,17 @@ during the pass can be missed, repeated or stale.
 
 ### Limits, exit codes and stopping
 
-One pass reads at most 100,000 directory entries, of every kind, and
+One pass processes at most 100,000 directory entries, of every kind, and
 writes at most 8 MiB of rows after the header, line breaks included.
-Reaching a limit exactly is not a gap: after the 100,000th entry
-Stillwatch only asks whether another follows, and a row that would pass
-8 MiB is not printed. These limits bound Stillwatch's own work, not the
+Windows returns entries in batches, so a pass can fetch more entries than
+it processes. Reaching a limit exactly is not a gap: after the 100,000th
+entry Stillwatch only asks whether another follows, and a row that would
+pass 8 MiB is not printed. These limits bound Stillwatch's own work, not the
 time Windows needs.
 
-Every pass ends with one stderr line of counts and, if it stopped early,
-why, with a status code in hexadecimal; never a name. For example:
+A pass that is not interrupted ends with one stderr line of counts and,
+if it stopped early, why, with a hexadecimal status code when one is
+available; never a name. For example:
 
     Stillwatch: candidate list complete: 12 listed, 0 skipped.
     Stillwatch: incomplete candidate list: 0 listed, 0 skipped, stopped: folder open failed (status 0xC0000022, access denied).
@@ -878,14 +883,16 @@ The exit code is 0 when the folder was listed to its end with nothing
 skipped, including an empty folder. It is 2 when an entry was skipped, the
 folder was refused or could not be opened or listed, a reply was malformed
 or a limit stopped the pass; rows already printed are kept. It is 1 for a
-usage error, a setup failure, or when stdout cannot be written or flushed,
-which stops the pass at once and prints `Stillwatch: could not write the
-candidate list` with the counts. Output is synchronous, so a stalled pipe
+usage error, a setup failure, or when stdout or stderr cannot be written
+or flushed. A stdout failure stops the pass at once and is summarized as
+`Stillwatch: could not write the candidate list` with the counts; a
+failed notice stops before anything is opened, and a failed summary turns
+any other code into 1. Output is synchronous, so a stalled pipe
 delays the exit, and the last row of a broken write may be incomplete.
 
 Ctrl+C and Ctrl+Break end the process through the Windows default
-handler. Stillwatch first re-enables Ctrl+C in case the program that
-started it disabled it, and exits with 1 if that fails. A stopped pass
+handler. Before writing the notice, Stillwatch re-enables Ctrl+C in case
+the program that started it disabled it, and exits with 1 if that fails. A stopped pass
 prints no summary, its last row may be incomplete and its exit code is
 not one of the above, so treat its output as incomplete. A process
 without a console, or with console input disabled, may have to be stopped

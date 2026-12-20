@@ -118,17 +118,18 @@ struct Report {
 /// Returns the exit code: 0 complete, 2 incomplete or refused, 1 setup or
 /// output failure. Nothing is opened unless the notice was written.
 pub fn run(scope: &Scope, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    // Restores default Ctrl+C handling, which ends the process, in case the
+    // parent left it ignored, before any write can block. Only a process
+    // flag changes.
+    if unsafe { SetConsoleCtrlHandler(None, false) }.is_err() {
+        let _ = err.write_all(b"Stillwatch: could not enable Ctrl+C for the candidate list.\n");
+        return 1;
+    }
     if err
         .write_all(NOTICE.as_bytes())
         .and_then(|()| err.flush())
         .is_err()
     {
-        return 1;
-    }
-    // Restores default Ctrl+C handling, which ends the process, in case the
-    // parent left it ignored. Only a process flag changes.
-    if unsafe { SetConsoleCtrlHandler(None, false) }.is_err() {
-        let _ = err.write_all(b"Stillwatch: could not enable Ctrl+C for the candidate list.\n");
         return 1;
     }
     pass(scope, out, err)
@@ -141,7 +142,7 @@ fn pass(scope: &Scope, out: &mut impl Write, err: &mut impl Write) -> u8 {
         let _ = err.write_all(b"Stillwatch: could not set up the candidate list.\n");
         return 1;
     };
-    let report = match open(scope) {
+    let report = match open(scope, inspect::dos_device) {
         Ok(directory) => list(out, &LIMITS, |batch| directory.list(batch)),
         Err(stop) => Report {
             stop: Some(stop),
@@ -151,17 +152,14 @@ fn pass(scope: &Scope, out: &mut impl Write, err: &mut impl Write) -> u8 {
     finish(&report, err)
 }
 
-/// The disk volume `letter` maps to now. Any other mapping is refused.
-fn volume(letter: char) -> Option<String> {
-    inspect::dos_device(letter).filter(|device| inspect::is_disk_volume(device))
-}
-
 /// Opens the folder from its volume root, one name at a time, each folder
 /// closed once the next is open, and checks every one. The root and the
-/// folder must also be on NTFS. The drive must map to the same volume
-/// before the walk and once the folder is open.
-fn open(scope: &Scope) -> Result<Directory, Stop> {
-    let device = volume(scope.letter).ok_or(Stop::Drive)?;
+/// folder must also be on NTFS. `map` gives the device the drive letter
+/// maps to now; it must be a disk volume before the walk, and the same one
+/// once the folder is open. Any other mapping is refused.
+fn open(scope: &Scope, map: impl Fn(char) -> Option<String>) -> Result<Directory, Stop> {
+    let volume = || map(scope.letter).filter(|device| inspect::is_disk_volume(device));
+    let device = volume().ok_or(Stop::Drive)?;
     let (name, folders) = scope.names.split_last().ok_or(Stop::NotFolder)?;
     let mut parent =
         native::open(None, &format!("{device}\\"), Open::SyncFolder).map_err(Stop::Open)?;
@@ -175,7 +173,7 @@ fn open(scope: &Scope) -> Result<Directory, Stop> {
     let directory = Directory::open(parent.as_handle(), name).map_err(Stop::Open)?;
     drop(parent);
     check(directory.handle(), true)?;
-    if volume(scope.letter).as_deref() != Some(device.as_str()) {
+    if volume().as_deref() != Some(device.as_str()) {
         return Err(Stop::Moved);
     }
     Ok(directory)
@@ -230,11 +228,15 @@ fn scan<W: Write>(
         let Some(len) = reply(status, information)? else {
             return Ok(());
         };
-        for record in Records(Some(&batch.0[..len])) {
-            let record = record?;
+        let mut rest = Some(&batch.0[..len]);
+        while let Some(remaining) = rest {
+            // Checked before decoding, so a record past the limit is never
+            // read, malformed or not.
             if records == limits.records {
                 return Err(Stop::Records);
             }
+            let (record, next) = record(remaining)?;
+            rest = next;
             records += 1;
             match select(&record) {
                 Pick::Ignore => {}
@@ -269,22 +271,6 @@ fn reply(status: NTSTATUS, information: usize) -> Result<Option<usize>, Stop> {
 struct Record<'a> {
     attributes: u32,
     name: &'a [u8],
-}
-
-/// The records of one batch, from its start. Ends after the last record or
-/// the first malformed one.
-struct Records<'a>(Option<&'a [u8]>);
-
-impl<'a> Iterator for Records<'a> {
-    type Item = Result<Record<'a>, Stop>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let bytes = self.0.take()?;
-        Some(record(bytes).map(|(record, rest)| {
-            self.0 = rest;
-            record
-        }))
-    }
 }
 
 /// A little-endian u32 at `at` in `bytes`, if it fits.
@@ -352,8 +338,10 @@ fn select(record: &Record<'_>) -> Pick {
     }
     let units = record
         .name
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair));
     let Ok(name) = char::decode_utf16(units).collect::<Result<String, _>>() else {
         return Pick::Skip;
     };
@@ -374,7 +362,8 @@ fn exe(name: &str) -> bool {
     name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe")
 }
 
-/// Writes the summary line and returns the exit code.
+/// Writes the summary line and returns the exit code, 1 if the summary
+/// could not be written or flushed.
 fn finish(report: &Report, err: &mut impl Write) -> u8 {
     let (code, state) = match report.stop {
         Some(Stop::Write) => (1, "could not write the candidate list"),
@@ -391,8 +380,10 @@ fn finish(report: &Report, err: &mut impl Write) -> u8 {
         line.push_str(&describe(stop));
     }
     line.push_str(".\n");
-    let _ = err.write_all(line.as_bytes()).and_then(|()| err.flush());
-    code
+    match err.write_all(line.as_bytes()).and_then(|()| err.flush()) {
+        Ok(()) => code,
+        Err(_) => 1,
+    }
 }
 
 fn describe(stop: Stop) -> String {
@@ -488,10 +479,23 @@ mod tests {
         batch(&borrowed)
     }
 
+    /// The records of one batch, up to and including the first malformed.
     fn decode(bytes: &[u8]) -> Vec<Result<(u32, Vec<u8>), Stop>> {
-        Records(Some(bytes))
-            .map(|record| record.map(|r| (r.attributes, r.name.to_vec())))
-            .collect()
+        let mut decoded = Vec::new();
+        let mut rest = Some(bytes);
+        while let Some(bytes) = rest {
+            match record(bytes) {
+                Ok((r, next)) => {
+                    decoded.push(Ok((r.attributes, r.name.to_vec())));
+                    rest = next;
+                }
+                Err(stop) => {
+                    decoded.push(Err(stop));
+                    break;
+                }
+            }
+        }
+        decoded
     }
 
     /// Answers listing calls with `batches` in turn, then the end.
@@ -755,7 +759,19 @@ mod tests {
             (PLAIN, "c.exe"),
         ]);
         let one = names(&[(PLAIN, "c.exe")]);
-        for batches in [vec![four], vec![three, one]] {
+        // A surplus record is not decoded, so a malformed one still stops
+        // at the limit.
+        let mut bad_four = four.clone();
+        let at = four.len() - raw(PLAIN, &utf16("c.exe"), 0).len();
+        bad_four[at + NAME_LENGTH] = 3;
+        let mut bad_one = one.clone();
+        bad_one[NAME_LENGTH] = 3;
+        for batches in [
+            vec![four],
+            vec![three.clone(), one],
+            vec![bad_four],
+            vec![three, bad_one],
+        ] {
             let (out, report) = listed(&limits, batches);
             assert_eq!(out, "candidate_name\na.exe\nb.exe\n");
             assert_eq!(report.stop, Some(Stop::Records));
@@ -917,6 +933,35 @@ mod tests {
             assert!(line.is_ascii() && line.ends_with(".\n"), "{line}");
         }
         assert!(NOTICE.is_ascii() && NOTICE.ends_with(".\n"));
+    }
+
+    #[test]
+    fn a_failed_summary_exits_with_1() {
+        let complete = Report::default();
+        let incomplete = Report {
+            stop: Some(Stop::Records),
+            ..Report::default()
+        };
+        for report in [&complete, &incomplete] {
+            for (room, flush_fails) in [(0, false), (10, false), (usize::MAX, true)] {
+                let mut err = Failing {
+                    room,
+                    flush_fails,
+                    flushed: false,
+                };
+                assert_eq!(finish(report, &mut err), 1, "{report:?} {room}");
+            }
+        }
+        // After a notice that was written, through a whole pass.
+        let dir = Fixture::new("summary");
+        let mut out = Vec::new();
+        let mut err = Failing {
+            room: NOTICE.len(),
+            flush_fails: false,
+            flushed: false,
+        };
+        assert_eq!(run(&dir.scope(), &mut out, &mut err), 1);
+        assert_eq!(out, HEADER.as_bytes());
     }
 
     #[test]
@@ -1116,7 +1161,7 @@ mod tests {
         std::fs::create_dir(dir.path("old")).unwrap();
         std::fs::write(dir.path("old").join("a.exe"), b"").unwrap();
         let _exposed = Exposure::new().unwrap();
-        let directory = open(&scope_of(&dir.path("old"))).unwrap();
+        let directory = open(&scope_of(&dir.path("old")), inspect::dos_device).unwrap();
         std::fs::rename(dir.path("old"), dir.path("new")).unwrap();
         std::fs::create_dir(dir.path("old")).unwrap();
         std::fs::write(dir.path("old").join("b.exe"), b"").unwrap();
@@ -1127,19 +1172,41 @@ mod tests {
     }
 
     #[test]
-    fn unmapped_drives_are_refused_without_opening() {
-        // A letter no drive uses, if there is one.
-        let present = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
-        let Some(free) = (0..26).rev().find(|at| present & (1 << at) == 0) else {
-            return;
-        };
-        let letter = char::from(b'A' + free as u8);
-        let scope = Scope::parse(&format!("{letter}:\\Tools")).unwrap();
-        let (code, out, err) = passed(&scope);
-        assert_eq!((code, out.as_str()), (2, ""));
-        assert!(
-            err.ends_with("stopped: drive not mapped to a disk volume.\n"),
-            "{err}"
-        );
+    fn unsupported_mappings_are_refused_without_opening() {
+        // A folder that would open under its real mapping.
+        let dir = Fixture::new("mapping");
+        let scope = dir.scope();
+        let _exposed = Exposure::new().unwrap();
+        for target in [
+            None,
+            Some("\\Device\\LanmanRedirector\\;Z:0000000000001234\\server\\share"),
+            Some("\\Device\\Mup\\;WebDavRedirector\\server"),
+            Some("\\??\\C:\\Tools"),
+            Some("\\Device\\CdRom0"),
+            Some("\\Device\\HarddiskVolume"),
+            Some("\\Device\\HarddiskVolume1\\Tools"),
+            Some("\\Device\\HarddiskVolumeShadowCopy1"),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let result = open(&scope, |_| {
+                calls.set(calls.get() + 1);
+                target.map(Into::into)
+            });
+            assert_eq!(result.err(), Some(Stop::Drive), "{target:?}");
+            assert_eq!(calls.get(), 1, "{target:?}");
+        }
+        // A mapping that changes while the folder is opened is refused.
+        let device = inspect::dos_device(scope.letter).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = open(&scope, |_| {
+            calls.set(calls.get() + 1);
+            Some(if calls.get() == 1 {
+                device.clone()
+            } else {
+                "\\Device\\HarddiskVolume999".into()
+            })
+        });
+        assert_eq!(result.err(), Some(Stop::Moved));
+        assert_eq!(calls.get(), 2);
     }
 }
