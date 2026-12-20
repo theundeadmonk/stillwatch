@@ -29,7 +29,7 @@ use windows::{
         Storage::FileSystem::{
             FILE_ACCESS_RIGHTS, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES,
             FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FileBasicInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+            FileBasicInfo, GetFileInformationByHandleEx, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -79,6 +79,8 @@ pub enum Open {
     Probe,
     /// A file, to read its data. Others may not write it meanwhile.
     Data,
+    /// As `Data`, also allowed to read the file's permissions.
+    DataAndPermissions,
 }
 
 /// Opens `name` relative to `parent`, or as an absolute native name without
@@ -106,6 +108,7 @@ pub fn open(
     let unfollowed = FILE_OPEN_REPARSE_POINT | FILE_OPEN_NO_RECALL;
     let file = unfollowed | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
     let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let data = SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA;
     let (access, share, options): (
         FILE_ACCESS_RIGHTS,
         FILE_SHARE_MODE,
@@ -113,8 +116,9 @@ pub fn open(
     ) = match kind {
         Open::Folder => (FILE_READ_ATTRIBUTES, all, unfollowed),
         Open::Probe => (SYNCHRONIZE | FILE_READ_ATTRIBUTES, all, file),
-        Open::Data => (
-            SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA,
+        Open::Data => (data, FILE_SHARE_READ | FILE_SHARE_DELETE, file),
+        Open::DataAndPermissions => (
+            data | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_DELETE,
             file,
         ),
