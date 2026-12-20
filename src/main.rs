@@ -1,7 +1,9 @@
+mod cell;
 mod failures;
 mod inspect;
 mod lifecycle;
 mod native;
+mod packages;
 mod pe;
 mod processes;
 mod registry;
@@ -31,9 +33,10 @@ const PROCESS: u64 = 0x10;
 static LIFECYCLE: Lifecycle<Etw> = Lifecycle::new(Etw);
 
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
-                     Usage: stillwatch.exe [--paths-only | --registered]\n  \
+                     Usage: stillwatch.exe [--paths-only | --registered | --packages]\n  \
                      --paths-only  Report executable paths without opening the files.\n  \
-                     --registered  List desktop app registrations once, then exit.\n";
+                     --registered  List desktop app registrations once, then exit.\n  \
+                     --packages    List this account's app packages once, then exit.\n";
 
 const PATHS_ONLY_NOTICE: &str = "Stillwatch: paths-only mode. Executable files are not opened, \
                                  so file inspection and change detection are off.\n";
@@ -380,17 +383,20 @@ enum Command {
     Watch(Mode),
     /// List desktop app registrations once, then exit.
     Registered,
+    /// List the calling user's app packages once, then exit.
+    Packages,
 }
 
 /// Reads the command line: no arguments for full monitoring, or exactly one
-/// of `--paths-only` or `--registered`. Anything else, including a repeat or
-/// a combination, is refused.
+/// of `--paths-only`, `--registered` or `--packages`. Anything else,
+/// including a repeat or a combination, is refused.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
     let command = match args.next() {
         None => Command::Watch(Mode::Full),
         Some(arg) if arg == "--paths-only" => Command::Watch(Mode::PathsOnly),
         Some(arg) if arg == "--registered" => Command::Registered,
+        Some(arg) if arg == "--packages" => Command::Packages,
         Some(_) => return None,
     };
     args.next().is_none().then_some(command)
@@ -415,6 +421,11 @@ fn main() -> std::process::ExitCode {
         // The registration list never starts monitoring.
         Some(Command::Registered) => {
             let code = registry::run(&mut io::stdout().lock(), &mut io::stderr());
+            return std::process::ExitCode::from(code);
+        }
+        // The package list never starts monitoring either.
+        Some(Command::Packages) => {
+            let code = packages::run(&mut io::stdout().lock(), &mut io::stderr());
             return std::process::ExitCode::from(code);
         }
         None => {
@@ -532,6 +543,7 @@ mod tests {
             Some(Command::Watch(Mode::PathsOnly))
         );
         assert_eq!(args(&["--registered"]), Some(Command::Registered));
+        assert_eq!(args(&["--packages"]), Some(Command::Packages));
         for refused in [
             &["--paths-only", "--paths-only"][..],
             &["--paths-only", "x"],
@@ -540,6 +552,20 @@ mod tests {
             &["--registered", "--paths-only"],
             &["--paths-only", "--registered"],
             &["--registered", "x"],
+            &["--packages", "--packages"],
+            &["--packages", "--registered"],
+            &["--registered", "--packages"],
+            &["--packages", "--paths-only"],
+            &["--paths-only", "--packages"],
+            &["--packages", "x"],
+            &["x", "--packages"],
+            &["--packages", "current-user"],
+            &["--Packages"],
+            &["--packages="],
+            &["--packages "],
+            &["--package"],
+            &["-packages"],
+            &["packages"],
             &["x", "--registered"],
             &["--Registered"],
             &["--registered="],
@@ -566,7 +592,10 @@ mod tests {
         units.push(0xdc00);
         assert_eq!(parse([OsString::from_wide(&units)]), None);
         assert!(USAGE.is_ascii() && !USAGE.contains("--path-only"));
-        assert!(USAGE.contains("[--paths-only | --registered]"));
+        let mut units: Vec<u16> = "--packages".encode_utf16().collect();
+        units.push(0xd800);
+        assert_eq!(parse([OsString::from_wide(&units)]), None);
+        assert!(USAGE.contains("[--paths-only | --registered | --packages]"));
     }
 
     #[test]

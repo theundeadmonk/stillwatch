@@ -34,8 +34,13 @@ once and exit, without monitoring, from an ordinary terminal, run:
 
     .\target\release\stillwatch.exe --registered
 
-See [Registered software](#registered-software). Stillwatch accepts no
-arguments, exactly `--paths-only` or exactly `--registered`. Earlier
+See [Registered software](#registered-software). To list the app packages
+of your own account once and exit, also without monitoring, run:
+
+    .\target\release\stillwatch.exe --packages
+
+See [App packages](#app-packages). Stillwatch accepts no arguments, exactly
+`--paths-only`, exactly `--registered` or exactly `--packages`. Earlier
 versions ignored arguments; any other argument, a repeat, a combination or a
 typo now prints a usage message and exits with an error before any work
 starts.
@@ -463,6 +468,104 @@ time. If stdout cannot be written, Stillwatch stops at once, prints
 `Stillwatch: could not write the registration list.` and exits with 1, as
 it does for a usage error. Output is synchronous, so a stalled pipe delays
 the exit.
+
+## App packages
+
+`stillwatch.exe --packages` asks Windows once, through the WinRT
+`PackageManager`, for the app packages registered to the account running
+the command, prints one line per package, then exits. It is meant for an
+ordinary terminal and uses only that account's own rights: it never asks
+for or drops elevation. Run from an administrator terminal that uses
+different administrator credentials, it lists the packages of that other
+account instead. It starts no ETW session, never lists other accounts, and
+never opens a package folder, manifest or file, looks up app names, or
+installs, removes or changes a package. It is a separate one-shot command:
+monitoring, the inventory, failed-check counts and `--registered` are
+untouched.
+
+A package line says what Windows reports for the account at that moment.
+It does not match any executable Stillwatch sees, and says nothing about
+trust, origin or whether an app can be launched. Several versions of one
+family, the same version for several architectures, and resource packages
+are all listed: nothing is filtered, merged or sorted. Several versions of
+a family do not mean several copies of one app are installed.
+
+The query asks for main, framework, bundle, resource and optional packages,
+named one by one. The Windows default omits some of these, and legacy
+Windows Phone XAP packages are not included. The output is tab-separated
+text with LF line breaks and a header line:
+
+    package_type  full_name  family_name  name  publisher  publisher_id  architecture  resource_id  package_version
+
+- `package_type` joins the package's type flags that are set, in the order
+  `framework`, `bundle`, `resource`, `optional`, with `+`, such as
+  `resource+optional`. A package with none of them set is `main`. `main`
+  does not mean the package holds an app that can be launched.
+- `full_name`, `family_name`, `name`, `publisher`, `publisher_id` and
+  `resource_id` are the package identity strings exactly as Windows reports
+  them, escaped as below. Stillwatch does not split or check their syntax.
+  `resource_id` is often blank.
+- `architecture` is `x86`, `x64`, `arm`, `arm64`, `neutral`, `x86a64` (x86
+  on Arm64) or `unknown`, or the value Windows reports in decimal for an
+  architecture added later.
+- `package_version` is the package identity version as
+  `Major.Minor.Build.Revision` in decimal. It is the version in the package
+  identity, not a file version and not the version an installer registered.
+
+Treat every cell as untrusted text. The text cells are escaped to printable
+ASCII exactly as in [Registered software](#registered-software), including
+the escape of a leading `=`, `+`, `-` or `@`. The output names the
+software of the account and its publishers, which can be private. Share it
+with care.
+
+- The identity strings are limited to the Windows SDK maximums in UTF-16
+  units: 127 for the full name, 64 for the family name, 50 for the name,
+  8,192 for the publisher, 13 for the publisher ID and 30 for the resource
+  ID. A string that is longer, contains a NUL or is not valid UTF-16, a
+  value that cannot be read, or an empty identity string other than the
+  resource ID is left blank and counted. The other cells of that package
+  are kept. A package whose identity or full name is unusable is skipped
+  and counted. A `resource_id` that Windows reports as empty is normal and
+  not a gap. A blank `resource_id` can also be an omission, but omissions
+  are only counted in total.
+- If any type flag cannot be read, `package_type` is left blank and counted,
+  never assumed to be `main`. On an older Windows build that lacks a flag,
+  every type is then blank and the pass reports gaps.
+- One pass reads at most 8,192 packages, including skipped ones, and writes
+  at most 8 MiB of rows after the header. Reaching a limit exactly is not a
+  gap: a list of exactly 8,192 packages, or rows that fill exactly 8 MiB, is
+  still complete. After the 8,192nd package, Stillwatch only asks Windows
+  whether another follows, without reading it, and reports the limit if one
+  does. The package whose row would pass 8 MiB is read but not printed, and
+  the pass stops there and reports the limit. Only complete rows within the
+  limit are printed, and only their blank values and the skipped packages
+  are counted. These limits bound Stillwatch's own work, not the memory or
+  time Windows needs to answer the query.
+- The list is read live, not as a snapshot. A package that is added,
+  removed or updated during the pass can be missed, listed twice or show
+  values from different moments.
+- Stillwatch itself makes no network request. Windows may start a package
+  or deployment service on demand to answer the query (unverified), and
+  Stillwatch cannot vouch for what Windows does internally.
+
+The header is always printed, even when Windows cannot be asked at all. A
+pass has a gap when a package or value is omitted because it could not be
+read or was invalid, when a package or row beyond a limit stops the pass,
+or when setup, activation, the query or reading the list fails. Only these
+last failures stop the pass at once, without retry, and the rows already
+printed are kept. A pass with gaps gets one stderr line with fixed labels, counts,
+where it stopped and Windows error codes in hexadecimal, never package text
+or Windows error messages. Access denied is named. Here is an example.
+
+    Stillwatch: incomplete package list: listing stopped at query (error 0x80070005, access denied).
+
+The exit code is 0 when the list was read in full, including an empty list
+and a list that reaches a limit exactly. It is 2 when the pass had any gap.
+A refused query is never shown as an empty list. If stdout cannot be
+written, Stillwatch stops at once, prints `Stillwatch: could not write the
+package list.` and exits with 1, as it does for a usage error. Output is
+synchronous, so a stalled pipe delays the exit. The proposed Windows 10
+version 1709 minimum has not been tested for this command.
 
 ## Failed checks
 
