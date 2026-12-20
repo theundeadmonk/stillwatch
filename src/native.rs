@@ -28,9 +28,10 @@ use windows::{
             STATUS_OBJECT_NAME_INVALID, STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            FILE_ACCESS_RIGHTS, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_LIST_DIRECTORY,
-            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_ACCESS_RIGHTS, FILE_BASIC_INFO,
+            FILE_FLAGS_AND_ATTRIBUTES, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+            GetFileInformationByHandle, GetFileInformationByHandleEx,
             GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
@@ -193,6 +194,31 @@ pub fn attributes(handle: BorrowedHandle<'_>) -> io::Result<u32> {
         )?;
     }
     Ok(info.FileAttributes)
+}
+
+/// Attributes and identity of an open file or folder, as one query reports
+/// them. The serial number and ID only identify a file while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub attributes: u32,
+    /// The volume's serial number.
+    pub volume: u32,
+    /// The file ID, high part first.
+    pub id: u64,
+}
+
+/// Returns the attributes, volume serial number and 64-bit file ID of an
+/// open file or folder.
+pub fn identity(handle: BorrowedHandle<'_>) -> io::Result<Identity> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The structure is local and of the type the call fills; the handle is
+    // open.
+    unsafe { GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut info)? };
+    Ok(Identity {
+        attributes: info.dwFileAttributes,
+        volume: info.dwVolumeSerialNumber,
+        id: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+    })
 }
 
 /// True if the open file's volume reports the NTFS file system. False if
