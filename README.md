@@ -809,15 +809,15 @@ refused. The folder is then reached as in [Path checks](#path-checks): from
 the volume root, one name at a time, asking Windows not to follow links or
 recall cloud content, with each folder, the volume root and the folder
 itself required to be a plain folder: not a file, linked, mounted, offline
-or recalled on access. If the last name is a file, it can be opened with
-the access that for a file allows reading its data, then is refused by its
-attributes before anything is listed or read. Every handle on the way must report a local disk, and
-the volume root and the folder must report NTFS, removable NTFS disks
-included. ReFS, Dev Drives, exFAT and FAT32 are refused in this first
-version. The drive letter must still map to the same volume once the
-folder is open. Only the folder itself is opened to list it; the folder
-handle is kept for the whole pass, so a folder renamed during it is still
-the one listed.
+or recalled on access. If the last name is a file, it can be opened, as
+the access to list a folder also allows reading a file's data, but it is
+then refused by its attributes before anything is listed or read. Every
+handle on the way must report a local disk, and the volume root and the
+folder must report NTFS, removable NTFS disks included. ReFS, Dev
+Drives, exFAT and FAT32 are refused in this first version. The drive
+letter must still map to the same volume once the folder is open. Only
+the folder itself is opened to list it; the folder handle is kept for the
+whole pass, so a folder renamed during it is still the one listed.
 
 These checks and requests do not guarantee physical locality, that no
 network, storage provider or link is involved, or that nothing is
@@ -892,12 +892,12 @@ delays the exit, and the last row of a broken write may be incomplete.
 
 Ctrl+C and Ctrl+Break end the process through the Windows default
 handler. Before writing the notice, Stillwatch re-enables Ctrl+C in case
-the program that started it disabled it, and exits with 1 if that fails. A stopped pass
-prints no summary, its last row may be incomplete and its exit code is
-not one of the above, so treat its output as incomplete. A process
-without a console, or with console input disabled, may have to be stopped
-by other means. The proposed Windows 10 version 1709 minimum has not been
-tested for this command.
+the program that started it disabled it, and exits with 1 if that fails.
+A stopped pass prints no summary, its last row may be incomplete and its
+exit code is not one of the above, so treat its output as incomplete. A
+process without a console, or with console input disabled, may have to be
+stopped by other means. The proposed Windows 10 version 1709 minimum has
+not been tested for this command.
 
 ## Failed checks
 

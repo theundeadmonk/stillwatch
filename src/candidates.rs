@@ -10,6 +10,7 @@ use crate::{
     cell::escape,
     inspect::{self, MAX_NAME_UNITS, Scope},
     native::{self, BATCH, Batch, Directory, Exposure, Open},
+    pe::le32,
     permissions,
 };
 use std::{
@@ -25,9 +26,8 @@ use windows::{
             STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS,
         },
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
-            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_VIRTUAL,
+            FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_VIRTUAL,
         },
         System::Console::SetConsoleCtrlHandler,
     },
@@ -59,10 +59,8 @@ const LIMITS: Limits = Limits {
 /// linked, offline, recalled on open or data access, a device or virtual.
 /// In a directory record the recall-on-open bit can also mean extended
 /// attributes; such entries are skipped too.
-const MARKED: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0
-    | FILE_ATTRIBUTE_OFFLINE.0
+const MARKED: u32 = inspect::MARKERS
     | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
-    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
     | FILE_ATTRIBUTE_DEVICE.0
     | FILE_ATTRIBUTE_VIRTUAL.0;
 
@@ -205,11 +203,8 @@ fn list<W: Write>(
 ) -> Report {
     let mut report = Report::default();
     let listed = scan(out, limits, next, &mut report);
-    let flushed = out.flush().map_err(|_| Stop::Write);
-    report.stop = match (listed, flushed) {
-        (Err(Stop::Write), _) | (_, Err(Stop::Write)) => Some(Stop::Write),
-        (listed, _) => listed.err(),
-    };
+    // A failed flush is a write failure; a failed write already is one.
+    report.stop = out.flush().err().map(|_| Stop::Write).or(listed.err());
     report
 }
 
@@ -273,12 +268,6 @@ struct Record<'a> {
     name: &'a [u8],
 }
 
-/// A little-endian u32 at `at` in `bytes`, if it fits.
-fn field(bytes: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    Some(u32::from_le_bytes(bytes.get(at..end)?.try_into().ok()?))
-}
-
 /// Reads the record at the start of `bytes` and finds the next one, if any.
 /// The record must have a whole fixed part and a nonempty name of whole
 /// UTF-16 units inside `bytes`. A next record must start 8-byte aligned at
@@ -287,13 +276,13 @@ fn field(bytes: &[u8], at: usize) -> Option<u32> {
 fn record(bytes: &[u8]) -> Result<(Record<'_>, Option<&[u8]>), Stop> {
     let fixed = bytes.get(..FIXED).ok_or(Stop::Malformed)?;
     let read = |at| {
-        field(fixed, at)
+        le32(fixed, at)
             .and_then(|value| usize::try_from(value).ok())
             .ok_or(Stop::Malformed)
     };
     let next = read(NEXT)?;
     let length = read(NAME_LENGTH)?;
-    let attributes = field(fixed, ATTRIBUTES).ok_or(Stop::Malformed)?;
+    let attributes = le32(fixed, ATTRIBUTES).ok_or(Stop::Malformed)?;
     if length == 0 || length % 2 != 0 {
         return Err(Stop::Malformed);
     }
@@ -365,17 +354,17 @@ fn exe(name: &str) -> bool {
 /// Writes the summary line and returns the exit code, 1 if the summary
 /// could not be written or flushed.
 fn finish(report: &Report, err: &mut impl Write) -> u8 {
-    let (code, state) = match report.stop {
-        Some(Stop::Write) => (1, "could not write the candidate list"),
-        Some(_) => (2, "incomplete candidate list"),
-        None if report.skipped > 0 => (2, "incomplete candidate list"),
-        None => (0, "candidate list complete"),
+    let (code, state, reason) = match report.stop {
+        Some(Stop::Write) => (1, "could not write the candidate list", None),
+        Some(stop) => (2, "incomplete candidate list", Some(stop)),
+        None if report.skipped > 0 => (2, "incomplete candidate list", None),
+        None => (0, "candidate list complete", None),
     };
     let mut line = format!(
         "Stillwatch: {state}: {} listed, {} skipped",
         report.listed, report.skipped
     );
-    if let Some(stop) = report.stop.filter(|&stop| stop != Stop::Write) {
+    if let Some(stop) = reason {
         line.push_str(", stopped: ");
         line.push_str(&describe(stop));
     }
@@ -422,18 +411,19 @@ mod tests {
             Foundation::{STATUS_BUFFER_OVERFLOW, STATUS_NO_SUCH_FILE},
             Storage::FileSystem::{
                 FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
-                FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW,
+                FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW,
             },
         },
         core::HSTRING,
     };
 
     const PLAIN: u32 = FILE_ATTRIBUTE_ARCHIVE.0;
+    const FOLDER: u32 = FILE_ATTRIBUTE_DIRECTORY.0;
 
     fn broken() -> io::Error {
         io::ErrorKind::BrokenPipe.into()
     }
-    const FOLDER: u32 = FILE_ATTRIBUTE_DIRECTORY.0;
 
     fn utf16(name: &str) -> Vec<u16> {
         name.encode_utf16().collect()
@@ -807,6 +797,16 @@ mod tests {
         flushed: bool,
     }
 
+    impl Failing {
+        fn new(room: usize, flush_fails: bool) -> Self {
+            Self {
+                room,
+                flush_fails,
+                flushed: false,
+            }
+        }
+    }
+
     impl Write for Failing {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if self.room == 0 {
@@ -841,11 +841,7 @@ mod tests {
             (HEADER.len() + 6, false, 1, 1),
             (1000, true, 3, 3),
         ] {
-            let mut out = Failing {
-                room,
-                flush_fails,
-                flushed: false,
-            };
+            let mut out = Failing::new(room, flush_fails);
             let mut calls = 0;
             let mut next = replies(batches());
             let report = list(&mut out, &ROOMY, |batch| {
@@ -859,11 +855,7 @@ mod tests {
             assert_eq!(finish(&report, &mut Vec::new()), 1);
         }
         // A write failure is reported over a listing stop.
-        let mut out = Failing {
-            room: HEADER.len(),
-            flush_fails: true,
-            flushed: false,
-        };
+        let mut out = Failing::new(HEADER.len(), true);
         let report = list(&mut out, &ROOMY, |_| (STATUS_ACCESS_DENIED, 0));
         assert_eq!(report.stop, Some(Stop::Write));
     }
@@ -944,22 +936,14 @@ mod tests {
         };
         for report in [&complete, &incomplete] {
             for (room, flush_fails) in [(0, false), (10, false), (usize::MAX, true)] {
-                let mut err = Failing {
-                    room,
-                    flush_fails,
-                    flushed: false,
-                };
+                let mut err = Failing::new(room, flush_fails);
                 assert_eq!(finish(report, &mut err), 1, "{report:?} {room}");
             }
         }
         // After a notice that was written, through a whole pass.
         let dir = Fixture::new("summary");
         let mut out = Vec::new();
-        let mut err = Failing {
-            room: NOTICE.len(),
-            flush_fails: false,
-            flushed: false,
-        };
+        let mut err = Failing::new(NOTICE.len(), false);
         assert_eq!(run(&dir.scope(), &mut out, &mut err), 1);
         assert_eq!(out, HEADER.as_bytes());
     }
@@ -971,11 +955,7 @@ mod tests {
         let scope = dir.scope();
         let mut out = Vec::new();
         for flush_fails in [false, true] {
-            let mut err = Failing {
-                room: if flush_fails { usize::MAX } else { 10 },
-                flush_fails,
-                flushed: false,
-            };
+            let mut err = Failing::new(if flush_fails { usize::MAX } else { 10 }, flush_fails);
             assert_eq!(run(&scope, &mut out, &mut err), 1);
         }
         assert!(out.is_empty());

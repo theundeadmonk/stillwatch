@@ -69,7 +69,7 @@ pub const MAX_NAME_UNITS: usize = 255;
 /// Attributes of a linked or mounted folder or file, or one whose content is
 /// marked offline or recalled on access. A walk never looks inside such a
 /// folder, and such a file is never read.
-const MARKERS: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0
+pub const MARKERS: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0
     | FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 /// Attributes of files whose content is never read: directories and marked files.
@@ -213,25 +213,28 @@ impl Scope {
             return None;
         }
         let rest = &path[3..];
-        let rest = rest.strip_suffix('\\').unwrap_or(rest);
-        let names: Vec<String> = rest.split('\\').map(Into::into).collect();
-        (names.len() <= MAX_NAMES && names.iter().all(|name| valid_name(name))).then(|| Self {
+        let names = checked_names(rest.strip_suffix('\\').unwrap_or(rest))?;
+        Some(Self {
             letter: char::from(bytes[0].to_ascii_uppercase()),
-            names,
+            names: names.into_iter().map(Into::into).collect(),
         })
     }
+}
+
+/// The names in `rest`, split at backslashes, if there are at most
+/// `MAX_NAMES` and every one is valid.
+fn checked_names(rest: &str) -> Option<Vec<&str>> {
+    let names: Vec<&str> = rest.split('\\').collect();
+    (names.len() <= MAX_NAMES && names.iter().all(|name| valid_name(name))).then_some(names)
 }
 
 impl Target {
     /// Checks `rest`, the part of `path` after the drive's root backslash.
     fn resolve(letter: char, device: &str, path: String, rest: &str) -> Resolved {
-        let names: Vec<&str> = rest.split('\\').collect();
-        if path.encode_utf16().count() > MAX_PATH_UNITS
-            || names.len() > MAX_NAMES
-            || !names.iter().all(|name| valid_name(name))
-        {
-            return Resolved::Refuse(path);
-        }
+        let names = match checked_names(rest) {
+            Some(names) if path.encode_utf16().count() <= MAX_PATH_UNITS => names,
+            _ => return Resolved::Refuse(path),
+        };
         Resolved::Local(Self {
             letter,
             device: device.into(),
