@@ -98,8 +98,10 @@ changes is reported only when it is started again.
 Each running process at startup and each process start from a new or changed
 local executable prints one tab-separated line to stdout (see
 [Executable inventory](#executable-inventory)); other process starts print
-nothing there. Warnings, including sampled
-[failed checks](#failed-checks), go to stderr only:
+nothing there. Diagnostics, including sampled
+[failed checks](#failed-checks), go to stderr only. In
+[file-permissions mode](#file-permissions-mode), each line on stdout also
+has a tenth column, which can hold a warning. The nine columns are:
 
     PID  name  path  architecture  product  company  product-version  file-version  inventory
 
@@ -402,16 +404,18 @@ The last column is one of:
 
 | Value | Meaning |
 |---|---|
-| `warning: broad file write grant` | a rule allows Everyone, Authenticated Users or BUILTIN\Users to overwrite the file's data (`FILE_WRITE_DATA`), and no deny rule removes it |
-| `warning: broad append grant` | the same, but only for appending data (`FILE_APPEND_DATA`) |
+| `warning: broad file write grant` | a rule allows Everyone, Authenticated Users or BUILTIN\Users to overwrite the file's data (`FILE_WRITE_DATA`), and no applicable deny rule removes it |
+| `warning: broad append grant` | the same for appending data (`FILE_APPEND_DATA`), when no such overwrite grant remains |
 | `warning: unrestricted file DACL` | the file has no DACL at all (a null DACL), which places no restriction on access |
-| `file permissions unknown` | the permissions could not be read or decoded, or a deny rule overlaps a broad grant |
+| `file permissions unknown` | the permissions could not be read or decoded, or deny rules remove every right that a broad rule grants |
 | `no matching broad file grant` | none of the rules checked grants these rights to those three groups |
 
 In every column of a line in this mode, each control character, U+2028,
 U+2029 and Unicode bidirectional control is shown as a space, as in
-[paths-only mode](#paths-only-mode), so text from a path or version
-resource cannot disguise or spoof the last column.
+[paths-only mode](#paths-only-mode), so such characters in a path or
+version resource cannot add a column or line or reorder how a line is
+displayed. Ordinary text, including text that looks like a label, is shown
+as it is.
 
 A warning is evidence of a broad rule, not of malware, not that the file was
 or will be changed, and not that a particular account can write it. No value
@@ -426,23 +430,26 @@ write is ever attempted.
 
 How permissions are read:
 
-- They are read only when a file is inspected, so only for lines that are
-  printed: new, changed, uncached and incomplete ones. An unchanged repeat
-  stays silent and reads nothing. This is not a watch for permission
+- They are read only when a file is inspected: when its probe stamp does
+  not match the inventory, or its path is not tracked because the inventory
+  is full, in which case each sighting is inspected again. An unchanged
+  repeat of a tracked path still has its stamp read by the probe, as in the
+  default mode, but no permissions are read. Because the inspection
+  compares the stamp again, permissions can be read for a file that then
+  turns out unchanged and prints nothing. This is not a watch for permission
   changes: a change to permissions alone may or may not move the
   [file stamp](#file-stamp), so it may not produce a new line. Nothing about
   permissions is stored in the inventory.
-- After the probe finds a file new or changed, and only if the probe
-  handle's volume reports a local disk device not marked remote, the file
-  is opened for reading as usual with `READ_CONTROL` also requested, in the
-  same checked parent folder and with the same flags. Requesting it can
-  produce audit events where file access auditing is configured. If
-  Windows refuses that open as access denied, the file is opened once more
-  with the ordinary access, through the same parent folder, and the column
-  shows `file permissions unknown`. That second open can find a different
-  file if the name changed in between; its stamp and the final comparison
-  decide what is recorded, as usual. Any other open failure is the
-  ordinary failed check.
+- When a file is inspected, and only if the probe handle's volume reports a
+  local disk device not marked remote, the file is opened for reading as
+  usual with `READ_CONTROL` also requested, in the same checked parent
+  folder and with the same flags. Requesting it can produce audit events
+  where file access auditing is configured. If Windows refuses that open as
+  access denied, the file is opened once more with the ordinary access,
+  through the same parent folder, and the column shows `file permissions
+  unknown`. That second open can find a different file if the name changed
+  in between; its stamp and the final comparison decide what is recorded, as
+  usual. Any other open failure is the ordinary failed check.
 - After the file was read and its stamp checked, the same handle is checked
   again for a local disk device and for a file system that keeps
   persistent ACLs. Then only the DACL is requested once, into a fixed
@@ -452,12 +459,14 @@ How permissions are read:
 - The rules are decoded as bytes by a narrow reader of the documented
   self-relative layout. Allow and deny rules for a single account or group
   are supported; inherited rules count, and inherit-only rules are skipped.
-  A deny rule for anyone, in any position, removes the rights it names from
-  the broad grants. A conditional allow rule is ignored only if it cannot
-  grant either right; its condition is never evaluated. Any other rule
-  type, generic or `MAXIMUM_ALLOWED` rights on a rule that applies, more
-  than 128 rules, a larger descriptor, or anything malformed or unexpected
-  makes the whole result unknown, even after a broad grant was found.
+  An applicable deny rule for anyone, in any position, removes each of the
+  two rights it names from the broad grants; if that leaves none of the
+  rights they grant, the result is unknown rather than no match. A
+  conditional allow rule is ignored only if it cannot grant either right;
+  its condition is never evaluated. Any other rule type, generic or
+  `MAXIMUM_ALLOWED` rights on a rule that applies, more than 128 rules, a
+  larger descriptor, or anything malformed or unexpected makes the whole
+  result unknown, even after a broad grant was found.
 
 Limits: the device checks are filters, not proof of local storage. A
 virtual, remote-backed or filtered disk, a bind link or other redirection

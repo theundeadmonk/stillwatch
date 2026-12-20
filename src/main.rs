@@ -13,6 +13,7 @@ use failures::Failures;
 use inspect::{Change, Failure, Inspector, Launch, Metadata, Mode, Reason, Sighting};
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     ffi::OsString,
     io::{self, Write},
@@ -256,27 +257,32 @@ fn row(pid: u32, sighting: &Sighting) -> String {
             format!("changed {} -> {}", optional(old), optional(new))
         }
     };
-    // A file-permissions row hides line separators and bidirectional
-    // controls in every untrusted field too, so none can disguise its signal.
-    let text = |value: &str| match permissions {
-        Some(_) => shown(value),
-        None => value.to_owned(),
-    };
-    let row = format!(
-        "{pid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        text(&field(name)),
-        text(&field(path)),
-        text(optional(arch)),
-        text(optional(product)),
-        text(optional(company)),
-        text(optional(product_version)),
-        text(optional(file_version)),
-        text(&change),
-    );
-    match permissions {
-        Some(permissions) => format!("{row}\t{}", permissions.label()),
-        None => row,
+    // A file-permissions row also hides line separators and bidirectional
+    // controls in every untrusted field; other rows borrow them unchanged.
+    let hide = permissions.is_some();
+    let path_text = |value: &str| if hide { shown(value) } else { field(value) };
+    fn text(value: &str, hide: bool) -> Cow<'_, str> {
+        if hide {
+            Cow::Owned(shown(value))
+        } else {
+            Cow::Borrowed(value)
+        }
     }
+    let (tab, label) = match permissions {
+        Some(permissions) => ("\t", permissions.label()),
+        None => ("", ""),
+    };
+    format!(
+        "{pid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}{tab}{label}",
+        path_text(name),
+        path_text(path),
+        text(optional(arch), hide),
+        text(optional(product), hide),
+        text(optional(company), hide),
+        text(optional(product_version), hide),
+        text(optional(file_version), hide),
+        text(&change, hide),
+    )
 }
 
 /// A path shown in paths-only mode, or a field in file-permissions mode,
@@ -907,8 +913,26 @@ mod tests {
                 assert_eq!(fields[9], label);
             }
         }
+        // An incomplete row, with its version details left out, has ten too.
+        let incomplete = Sighting::Launch(Launch {
+            path: "C:\\a.exe".into(),
+            metadata: Metadata {
+                arch: Some("x64".into()),
+                product: None,
+                company: None,
+                product_version: None,
+                file_version: None,
+            },
+            change: Change::New,
+            incomplete: true,
+            permissions: Some(Permissions::Unknown),
+        });
+        assert_eq!(
+            row(7, &incomplete),
+            "7\ta.exe\tC:\\a.exe\tx64\t-\t-\t-\t-\tnew\tfile permissions unknown"
+        );
         // Hidden characters in the path, metadata or changed version text
-        // cannot spoof the signal or add a field.
+        // cannot add a field or line or reorder how the row is displayed.
         for c in [
             '\u{202e}', '\u{2066}', '\u{2028}', '\u{61c}', '\t', '\n', '\u{85}',
         ] {
@@ -944,10 +968,15 @@ mod tests {
             assert_eq!(fields.len(), 10, "{line}");
             assert_ne!(fields[3], "-");
             assert_eq!(fields[8], "new");
-            // The test executable is on a local NTFS volume, so its
-            // permissions were read once through the data handle.
-            assert_eq!(permissions::READS.get(), reads + 1);
-            // An unchanged repeat is silent and reads nothing more.
+            // Expects the test executable on a local disk whose file system
+            // keeps ACLs, such as NTFS: its permissions are then read once
+            // through the data handle.
+            assert_eq!(
+                permissions::READS.get(),
+                reads + 1,
+                "run the tests from a local NTFS or other ACL-capable disk"
+            );
+            // An unchanged repeat is silent and reads no permissions.
             deliver(&lifecycle, &mut out, 4, exe);
             assert!(out.is_empty());
             assert_eq!(permissions::READS.get(), reads + 1);
@@ -969,8 +998,9 @@ mod tests {
             let mut out = Vec::new();
             deliver(&lifecycle, &mut out, 3, exe.to_str().unwrap());
             let line = String::from_utf8(out).unwrap();
-            assert_eq!(line.split('\t').count(), 9);
-            assert!(!line.contains("grant") && !line.contains("permissions"));
+            let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split('\t').collect();
+            assert_eq!(fields.len(), 9, "{line}");
+            assert_eq!(fields[8], "new");
             assert_eq!(permissions::READS.get(), reads);
         });
     }

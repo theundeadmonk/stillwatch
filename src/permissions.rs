@@ -37,7 +37,8 @@ pub enum Permissions {
     /// The descriptor has no DACL at all, which places no restriction.
     Unrestricted,
     /// The permissions could not be read or decoded within the supported
-    /// subset, or a deny rule conflicts with a broad grant.
+    /// subset, or applicable deny rules remove every tracked right that
+    /// the broad grants give.
     Unknown,
     /// No broad write or append grant was found among the rules checked.
     NoMatch,

@@ -904,7 +904,7 @@ enum Tracking {
 /// Something to report for an image name.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sighting {
-    /// A new or changed local executable, inspected in full mode.
+    /// A new or changed local executable, inspected unless in paths-only mode.
     Launch(Launch),
     /// A resolved path first seen in paths-only mode, or seen again after the
     /// path set filled (`cached` false). Nothing on the path was opened.
@@ -939,8 +939,8 @@ impl Inspector {
 
     /// Returns a sighting to report, `Ok(None)` for unchanged or tracked
     /// repeats and for images that are not on a local disk, or why a local
-    /// image name could not be checked. Both modes apply the same name and
-    /// drive checks; only full mode then opens anything on the path.
+    /// image name could not be checked. Every mode applies the same name and
+    /// drive checks; only paths-only mode then opens nothing on the path.
     pub fn lookup(&mut self, native: &str) -> Result<Option<Sighting>, Failure> {
         let mut resolved = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, and a moved one on a
@@ -1042,9 +1042,10 @@ fn check(
         let found = inventory.record(&target.path, probe, || parent.inspect(name))?;
         return Ok(found.map(|(found, change)| (found, change, None)));
     }
-    // The probe handle stays open until the file is found new or changed,
-    // so that only then its volume is checked, and is closed before the
-    // data open. An unchanged repeat reads no permissions.
+    // The probe handle stays open until its stamp misses the inventory, so
+    // that only then its volume is checked, and is closed before the data
+    // open. A probe hit reads no permissions; after a miss they can be read
+    // even if the final stamp comparison then finds the file unchanged.
     let probe = parent.file(name, Open::Probe)?;
     let stamp = Stamp::read(&probe)?;
     let mut assessed = None;
@@ -1647,7 +1648,7 @@ mod tests {
         assert_eq!(launch.change, Change::New);
         assert!(launch.permissions.is_some());
         assert_eq!(permissions::READS.get(), reads + 1);
-        // Unchanged repeats read nothing.
+        // Unchanged repeats read no permissions.
         assert_eq!(inspector.lookup(name), Ok(None));
         assert_eq!(permissions::READS.get(), reads + 1);
         // A writer makes the check fail as in use, as in full mode, without
