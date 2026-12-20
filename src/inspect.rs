@@ -1668,8 +1668,9 @@ mod tests {
         );
         assert_eq!(permissions::READS.get(), reads + 1);
         drop(writer);
-        // A changed file is assessed again.
-        std::fs::write(&path, pe(0x14c, 0x80)).unwrap();
+        // A changed file is assessed again. A different length makes the
+        // change certain even when the write keeps the timestamp.
+        std::fs::write(&path, pe(0x14c, 0x84)).unwrap();
         let launch = launched(inspector.lookup(name));
         assert!(matches!(launch.change, Change::Changed { .. }));
         assert!(launch.permissions.is_some());
