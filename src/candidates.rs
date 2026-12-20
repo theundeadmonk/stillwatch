@@ -42,15 +42,15 @@ const NOTICE: &str = "Stillwatch: candidate list. Only names visible in the fold
     remote storage behind a local-looking path. Use only a folder you know is local.\n";
 
 /// Bounds on one pass.
-struct Limits {
+pub(crate) struct Limits {
     /// Directory records read, every kind included, before one more call
     /// checks for the end.
-    records: usize,
+    pub(crate) records: usize,
     /// Bytes of data rows written, line breaks included.
-    bytes: usize,
+    pub(crate) bytes: usize,
 }
 
-const LIMITS: Limits = Limits {
+pub(crate) const LIMITS: Limits = Limits {
     records: 100_000,
     bytes: 8 << 20,
 };
@@ -59,7 +59,7 @@ const LIMITS: Limits = Limits {
 /// linked, offline, recalled on open or data access, a device or virtual.
 /// In a directory record the recall-on-open bit can also mean extended
 /// attributes; such entries are skipped too.
-const MARKED: u32 = inspect::MARKERS
+pub(crate) const MARKED: u32 = inspect::MARKERS
     | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
     | FILE_ATTRIBUTE_DEVICE.0
     | FILE_ATTRIBUTE_VIRTUAL.0;
@@ -73,7 +73,7 @@ const NAME_LENGTH: usize = offset_of!(FILE_DIRECTORY_INFORMATION, FileNameLength
 
 /// Why a pass ended before the end of the folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stop {
+pub(crate) enum Stop {
     /// The drive letter does not map to a disk volume.
     Drive,
     /// The drive letter mapped elsewhere once the folder was open.
@@ -155,7 +155,7 @@ fn pass(scope: &Scope, out: &mut impl Write, err: &mut impl Write) -> u8 {
 /// folder must also be on NTFS. `map` gives the device the drive letter
 /// maps to now; it must be a disk volume before the walk, and the same one
 /// once the folder is open. Any other mapping is refused.
-fn open(scope: &Scope, map: impl Fn(char) -> Option<String>) -> Result<Directory, Stop> {
+pub(crate) fn open(scope: &Scope, map: impl Fn(char) -> Option<String>) -> Result<Directory, Stop> {
     let volume = || map(scope.letter).filter(|device| inspect::is_disk_volume(device));
     let device = volume().ok_or(Stop::Drive)?;
     let (name, folders) = scope.names.split_last().ok_or(Stop::NotFolder)?;
@@ -252,7 +252,7 @@ fn scan<W: Write>(
 
 /// The byte count of a successful batch, or `None` at the end of the
 /// folder. Any other result stops the pass.
-fn reply(status: NTSTATUS, information: usize) -> Result<Option<usize>, Stop> {
+pub(crate) fn reply(status: NTSTATUS, information: usize) -> Result<Option<usize>, Stop> {
     match status {
         STATUS_SUCCESS if (1..=BATCH).contains(&information) => Ok(Some(information)),
         STATUS_SUCCESS => Err(Stop::Reply),
@@ -263,9 +263,9 @@ fn reply(status: NTSTATUS, information: usize) -> Result<Option<usize>, Stop> {
 
 /// One directory record: its attributes and name bytes, UTF-16LE.
 #[derive(Debug, PartialEq, Eq)]
-struct Record<'a> {
-    attributes: u32,
-    name: &'a [u8],
+pub(crate) struct Record<'a> {
+    pub(crate) attributes: u32,
+    pub(crate) name: &'a [u8],
 }
 
 /// Reads the record at the start of `bytes` and finds the next one, if any.
@@ -273,7 +273,7 @@ struct Record<'a> {
 /// UTF-16 units inside `bytes`. A next record must start 8-byte aligned at
 /// or after the end of the name, with its whole fixed part in `bytes`; the
 /// last may be followed by at most 7 bytes of padding.
-fn record(bytes: &[u8]) -> Result<(Record<'_>, Option<&[u8]>), Stop> {
+pub(crate) fn record(bytes: &[u8]) -> Result<(Record<'_>, Option<&[u8]>), Stop> {
     let fixed = bytes.get(..FIXED).ok_or(Stop::Malformed)?;
     let read = |at| {
         le32(fixed, at)
@@ -321,22 +321,9 @@ fn select(record: &Record<'_>) -> Pick {
     {
         return Pick::Ignore;
     }
-    // Checked before the name is decoded, so a long name allocates nothing.
-    if record.name.len() / 2 > MAX_NAME_UNITS {
-        return Pick::Skip;
-    }
-    let units = record
-        .name
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| u16::from_le_bytes(pair));
-    let Ok(name) = char::decode_utf16(units).collect::<Result<String, _>>() else {
+    let Some(name) = name(record.name) else {
         return Pick::Skip;
     };
-    if !inspect::valid_name(&name) {
-        return Pick::Skip;
-    }
     if !exe(&name) {
         return Pick::Ignore;
     }
@@ -346,8 +333,26 @@ fn select(record: &Record<'_>) -> Pick {
     Pick::List(name)
 }
 
+/// A record's name, if it is at most 255 units of valid UTF-16 and passes
+/// the name checks.
+pub(crate) fn name(bytes: &[u8]) -> Option<String> {
+    // Checked before the name is decoded, so a long name allocates nothing.
+    if bytes.len() / 2 > MAX_NAME_UNITS {
+        return None;
+    }
+    let units = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair));
+    let name = char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()?;
+    inspect::valid_name(&name).then_some(name)
+}
+
 /// True for a name ending in `.exe`, ignoring ASCII case.
-fn exe(name: &str) -> bool {
+pub(crate) fn exe(name: &str) -> bool {
     name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe")
 }
 
@@ -375,7 +380,7 @@ fn finish(report: &Report, err: &mut impl Write) -> u8 {
     }
 }
 
-fn describe(stop: Stop) -> String {
+pub(crate) fn describe(stop: Stop) -> String {
     match stop {
         Stop::Drive => "drive not mapped to a disk volume".into(),
         Stop::Moved => "drive mapping changed".into(),
@@ -393,7 +398,7 @@ fn describe(stop: Stop) -> String {
     }
 }
 
-fn status(code: NTSTATUS) -> String {
+pub(crate) fn status(code: NTSTATUS) -> String {
     let text = format!("status 0x{:08X}", code.0 as u32);
     match code {
         STATUS_ACCESS_DENIED => text + ", access denied",
@@ -403,7 +408,7 @@ fn status(code: NTSTATUS) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{io, os::windows::fs::OpenOptionsExt, path::PathBuf};
     use windows::{
@@ -425,13 +430,13 @@ mod tests {
         io::ErrorKind::BrokenPipe.into()
     }
 
-    fn utf16(name: &str) -> Vec<u16> {
+    pub(crate) fn utf16(name: &str) -> Vec<u16> {
         name.encode_utf16().collect()
     }
 
     /// One record with `name` in UTF-16 units, linked to a next record
     /// `next` bytes on if nonzero, padded to `next`.
-    fn raw(attributes: u32, name: &[u16], next: u32) -> Vec<u8> {
+    pub(crate) fn raw(attributes: u32, name: &[u16], next: u32) -> Vec<u8> {
         let mut bytes = vec![0; FIXED];
         bytes[NEXT..NEXT + 4].copy_from_slice(&next.to_le_bytes());
         bytes[ATTRIBUTES..ATTRIBUTES + 4].copy_from_slice(&attributes.to_le_bytes());
@@ -457,7 +462,7 @@ mod tests {
         bytes
     }
 
-    fn names(entries: &[(u32, &str)]) -> Vec<u8> {
+    pub(crate) fn names(entries: &[(u32, &str)]) -> Vec<u8> {
         let units: Vec<(u32, Vec<u16>)> = entries
             .iter()
             .map(|(attributes, name)| (*attributes, utf16(name)))
@@ -489,7 +494,7 @@ mod tests {
     }
 
     /// Answers listing calls with `batches` in turn, then the end.
-    fn replies(batches: Vec<Vec<u8>>) -> impl FnMut(&mut Batch) -> (NTSTATUS, usize) {
+    pub(crate) fn replies(batches: Vec<Vec<u8>>) -> impl FnMut(&mut Batch) -> (NTSTATUS, usize) {
         let mut batches = batches.into_iter();
         move |batch| match batches.next() {
             Some(bytes) => {
@@ -791,14 +796,14 @@ mod tests {
     }
 
     /// Accepts `room` bytes, then fails; flushes fail if `flush_fails`.
-    struct Failing {
+    pub(crate) struct Failing {
         room: usize,
         flush_fails: bool,
         flushed: bool,
     }
 
     impl Failing {
-        fn new(room: usize, flush_fails: bool) -> Self {
+        pub(crate) fn new(room: usize, flush_fails: bool) -> Self {
             Self {
                 room,
                 flush_fails,
@@ -963,10 +968,10 @@ mod tests {
 
     /// A new folder in the temp folder that this test alone owns, removed
     /// when dropped.
-    struct Fixture(PathBuf);
+    pub(crate) struct Fixture(pub(crate) PathBuf);
 
     impl Fixture {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let temp = std::env::temp_dir();
             let id = std::process::id();
             for n in 0..64 {
@@ -980,11 +985,11 @@ mod tests {
             panic!("no free fixture folder name");
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub(crate) fn path(&self, name: &str) -> PathBuf {
             self.0.join(name)
         }
 
-        fn scope(&self) -> Scope {
+        pub(crate) fn scope(&self) -> Scope {
             scope_of(&self.0)
         }
     }
@@ -995,7 +1000,7 @@ mod tests {
         }
     }
 
-    fn scope_of(path: &std::path::Path) -> Scope {
+    pub(crate) fn scope_of(path: &std::path::Path) -> Scope {
         Scope::parse(path.to_str().unwrap()).expect("the temp folder needs a plain drive path")
     }
 
@@ -1009,7 +1014,7 @@ mod tests {
         )
     }
 
-    fn set_attributes(path: &std::path::Path, attributes: u32) {
+    pub(crate) fn set_attributes(path: &std::path::Path, attributes: u32) {
         let path = HSTRING::from(path.as_os_str());
         unsafe {
             SetFileAttributesW(

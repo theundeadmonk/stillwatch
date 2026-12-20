@@ -1,7 +1,8 @@
 //! Native opens of checked names, one path component at a time.
 //!
 //! Each open names either an absolute volume root or exactly one child of an
-//! open parent folder. No open follows a reparse point, and no name is parsed
+//! open parent folder, or, with an empty name supplied internally, that
+//! parent again. No open follows a reparse point, and no name is parsed
 //! by Win32. Callers validate names and attributes; this module only opens,
 //! and lists a folder opened for that alone.
 //!
@@ -28,9 +29,10 @@ use windows::{
             STATUS_OBJECT_NAME_INVALID, STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            FILE_ACCESS_RIGHTS, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_LIST_DIRECTORY,
-            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_ACCESS_RIGHTS, FILE_BASIC_INFO,
+            FILE_FLAGS_AND_ATTRIBUTES, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+            GetFileInformationByHandle, GetFileInformationByHandleEx,
             GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
@@ -97,7 +99,8 @@ pub enum Open {
 
 /// Opens `name` relative to `parent`, or as an absolute native name without
 /// one, never following a reparse point and asking not to recall content.
-/// Returns the failing status otherwise.
+/// An empty `name` opens `parent` itself again. Returns the failing status
+/// otherwise.
 pub fn open(
     parent: Option<BorrowedHandle<'_>>,
     name: &str,
@@ -195,6 +198,31 @@ pub fn attributes(handle: BorrowedHandle<'_>) -> io::Result<u32> {
     Ok(info.FileAttributes)
 }
 
+/// Attributes and identity of an open file or folder, as one query reports
+/// them. The serial number and ID only identify a file while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub attributes: u32,
+    /// The volume's serial number.
+    pub volume: u32,
+    /// The file ID, high part first.
+    pub id: u64,
+}
+
+/// Returns the attributes, volume serial number and 64-bit file ID of an
+/// open file or folder.
+pub fn identity(handle: BorrowedHandle<'_>) -> io::Result<Identity> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The structure is local and of the type the call fills; the handle is
+    // open.
+    unsafe { GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut info)? };
+    Ok(Identity {
+        attributes: info.dwFileAttributes,
+        volume: info.dwVolumeSerialNumber,
+        id: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+    })
+}
+
 /// True if the open file's volume reports the NTFS file system. False if
 /// it reports any other or cannot be read.
 pub fn ntfs(handle: BorrowedHandle<'_>) -> bool {
@@ -231,6 +259,12 @@ impl Directory {
     /// Opens `name` in `parent` as `Open::Listing`.
     pub fn open(parent: BorrowedHandle<'_>, name: &str) -> Result<Self, NTSTATUS> {
         open(Some(parent), name, Open::Listing).map(Self)
+    }
+
+    /// Opens the folder `handle` names again, as `Open::Listing`. The empty
+    /// name is supplied here and never taken from input.
+    pub fn reopen(handle: BorrowedHandle<'_>) -> Result<Self, NTSTATUS> {
+        open(Some(handle), "", Open::Listing).map(Self)
     }
 
     pub fn handle(&self) -> BorrowedHandle<'_> {

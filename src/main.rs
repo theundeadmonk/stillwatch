@@ -9,6 +9,7 @@ mod pe;
 mod permissions;
 mod processes;
 mod registry;
+mod tree;
 
 use failures::Failures;
 use inspect::{Change, Failure, Inspector, Launch, Metadata, Mode, Reason, Scope, Sighting};
@@ -38,7 +39,8 @@ static LIFECYCLE: Lifecycle<Etw> = Lifecycle::new(Etw);
 
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      Usage: stillwatch.exe [--paths-only | --file-permissions | --permissions | \
-                     --registered | --packages | --candidates \"C:\\folder\"]\n  \
+                     --registered | --packages | --candidates \"C:\\folder\" | \
+                     --candidate-tree \"C:\\folder\"]\n  \
                      --paths-only        Report executable paths without opening the files.\n  \
                      --file-permissions  Also look for broad write grants on each executable.\n  \
                      --permissions       Also look for broad write and replacement grants.\n  \
@@ -48,7 +50,11 @@ const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      List names ending in .exe directly in one local NTFS folder once, without \
                      opening them, then exit. Opening and listing the folder can still reach a \
                      storage provider or remote storage. Give the folder without a final \
-                     backslash.\n";
+                     backslash.\n  \
+                     --candidate-tree \"C:\\folder\"\n                      \
+                     As --candidates, also in the folders below it, by relative path, then \
+                     exit. Subfolders are opened and listed too, which can reach more storage \
+                     providers or remote storage.\n";
 
 const PATHS_ONLY_NOTICE: &str = "Stillwatch: paths-only mode. Executable files are not opened, \
                                  so file inspection and change detection are off.\n";
@@ -444,12 +450,14 @@ enum Command {
     Packages,
     /// List the candidate executable names in one folder once, then exit.
     Candidates(Scope),
+    /// List them in one folder and the folders below it once, then exit.
+    CandidateTree(Scope),
 }
 
 /// Reads the command line: no arguments for full monitoring, exactly one
 /// of `--paths-only`, `--file-permissions`, `--permissions`, `--registered`
-/// or `--packages`, or `--candidates` and one folder that passes the path
-/// checks as text. Anything else, including a repeat or a combination, is
+/// or `--packages`, or `--candidates` or `--candidate-tree` and one folder
+/// that passes the path checks as text. Anything else, including a repeat or a combination, is
 /// refused.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
@@ -462,6 +470,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
         Some(arg) if arg == "--packages" => Command::Packages,
         Some(arg) if arg == "--candidates" => {
             Command::Candidates(Scope::parse(&args.next()?.into_string().ok()?)?)
+        }
+        Some(arg) if arg == "--candidate-tree" => {
+            Command::CandidateTree(Scope::parse(&args.next()?.into_string().ok()?)?)
         }
         Some(_) => return None,
     };
@@ -497,6 +508,11 @@ fn main() -> std::process::ExitCode {
         // Nor does the candidate list.
         Some(Command::Candidates(scope)) => {
             let code = candidates::run(&scope, &mut io::stdout().lock(), &mut io::stderr().lock());
+            return std::process::ExitCode::from(code);
+        }
+        // Nor does the candidate tree.
+        Some(Command::CandidateTree(scope)) => {
+            let code = tree::run(&scope, &mut io::stdout().lock(), &mut io::stderr().lock());
             return std::process::ExitCode::from(code);
         }
         None => {
@@ -708,7 +724,7 @@ mod tests {
         assert_eq!(parse([OsString::from_wide(&units)]), None);
         assert!(USAGE.contains(
             "[--paths-only | --file-permissions | --permissions | --registered | --packages | \
-             --candidates \"C:\\folder\"]"
+             --candidates \"C:\\folder\" | --candidate-tree \"C:\\folder\"]"
         ));
         for notice in [FILE_PERMISSIONS_NOTICE, PERMISSIONS_NOTICE] {
             assert!(notice.is_ascii() && notice.ends_with(".\n"));
@@ -799,6 +815,71 @@ mod tests {
         let folder = OsString::from_wide(&units);
         assert_eq!(parse([OsString::from("--candidates"), folder]), None);
         assert!(USAGE.contains("--candidates \"C:\\folder\"\n"));
+    }
+
+    #[test]
+    fn candidate_tree_takes_exactly_one_checked_folder() {
+        let args = |args: &[&str]| parse(args.iter().map(OsString::from));
+        let tree = |letter, names: &[&str]| {
+            Some(Command::CandidateTree(Scope {
+                letter,
+                names: names.iter().map(|&name| name.into()).collect(),
+            }))
+        };
+        assert_eq!(
+            args(&["--candidate-tree", "C:\\Tools"]),
+            tree('C', &["Tools"])
+        );
+        assert_eq!(
+            args(&["--candidate-tree", "c:\\Tools\\"]),
+            tree('C', &["Tools"])
+        );
+        // The single-folder command is unchanged and never walks a tree.
+        assert!(matches!(
+            args(&["--candidates", "C:\\Tools"]),
+            Some(Command::Candidates(_))
+        ));
+        // The same path limits as --candidates.
+        let deepest = vec!["d"; 64].join("\\");
+        assert!(args(&["--candidate-tree", &format!("C:\\{deepest}")]).is_some());
+        assert!(args(&["--candidate-tree", &format!("C:\\{deepest}\\d")]).is_none());
+        let longest = format!(
+            "C:\\{}\\{}",
+            vec!["n".repeat(255); 3].join("\\"),
+            "n".repeat(253)
+        );
+        assert!(args(&["--candidate-tree", &longest]).is_some());
+        assert!(args(&["--candidate-tree", &format!("{longest}\\")]).is_none());
+        for refused in [
+            &["--candidate-tree"][..],
+            &["--candidate-tree", "C:\\Tools", "C:\\Other"],
+            &["--candidate-tree", "C:\\Tools", "--candidates"],
+            &["--candidates", "C:\\Tools", "--candidate-tree", "C:\\Tools"],
+            &["--candidate-tree", "--candidates", "C:\\Tools"],
+            &["--candidates", "--candidate-tree", "C:\\Tools"],
+            &["--paths-only", "--candidate-tree", "C:\\Tools"],
+            &["--candidate-tree", "C:\\Tools", "--packages"],
+            &["--Candidate-Tree", "C:\\Tools"],
+            &["--candidate-tree=C:\\Tools"],
+            &["--candidates-tree", "C:\\Tools"],
+            &["--candidate-tree", ""],
+            &["--candidate-tree", "C:\\"],
+            &["--candidate-tree", "C:Tools"],
+            &["--candidate-tree", "\\\\server\\share\\Tools"],
+            &["--candidate-tree", "\\\\?\\C:\\Tools"],
+            &["--candidate-tree", "C:/Tools"],
+            &["--candidate-tree", "C:\\Tools\\.."],
+            &["--candidate-tree", "C:\\Tools:stream"],
+            &["--candidate-tree", "C:\\To*ls"],
+            &["--candidate-tree", "C:\\Tools\""],
+        ] {
+            assert_eq!(args(refused), None, "{refused:?}");
+        }
+        let mut units: Vec<u16> = "C:\\Tools".encode_utf16().collect();
+        units.push(0xdc00);
+        let folder = OsString::from_wide(&units);
+        assert_eq!(parse([OsString::from("--candidate-tree"), folder]), None);
+        assert!(USAGE.contains("--candidate-tree \"C:\\folder\"\n"));
     }
 
     #[test]
