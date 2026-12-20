@@ -62,13 +62,17 @@ and in the folders below it, by relative path, run:
 
     .\target\release\stillwatch.exe --candidate-tree "C:\Tools"
 
+or, for up to 16 folders in one pass, each quoted separately:
+
+    .\target\release\stillwatch.exe --candidate-tree "C:\Tools" "D:\Portable Apps"
+
 See [Candidate tree](#candidate-tree). Stillwatch accepts no arguments,
 exactly `--paths-only`, exactly `--file-permissions`, exactly
-`--permissions`, exactly `--registered`, exactly `--packages`, or exactly
-`--candidates` or `--candidate-tree` followed by one folder. Earlier
-versions ignored arguments; any other argument, a repeat, a combination or a
-typo now prints a usage message and exits with an error before any work
-starts.
+`--permissions`, exactly `--registered`, exactly `--packages`, exactly
+`--candidates` followed by one folder, or exactly `--candidate-tree`
+followed by 1 to 16 folders. Earlier versions ignored arguments; any other
+argument, a repeated switch, a combination or a typo now prints a usage
+message and exits with an error before any work starts.
 
 ## Stopping and restarting
 
@@ -908,10 +912,13 @@ not been tested for this command.
 
 `stillwatch.exe --candidate-tree "C:\Tools"` lists, once, the names ending
 in `.exe` in one folder and in the folders below it, each by its path
-relative to that folder, then exits. Like `--candidates`, it runs from an
-ordinary terminal with the rights of the account running it, never asks for
-elevation and starts no ETW session. `--candidates` itself is unchanged and
-never enters a subfolder.
+relative to that folder, then exits.
+`stillwatch.exe --candidate-tree "C:\Tools" "D:\Portable Apps"` does the
+same for each of 1 to 16 folders in turn, in argument order, in one pass
+with one header, one summary and shared limits. Like `--candidates`, it
+runs from an ordinary terminal with the rights of the account running it,
+never asks for elevation and starts no ETW session. `--candidates` itself
+is unchanged: it takes exactly one folder and never enters a subfolder.
 
 Entries listed as files are never opened to identify them, read, checked
 or run, as with `--candidates`, so a name proves neither a valid
@@ -923,22 +930,58 @@ providers or remote storage, than `--candidates` does: use it only on a
 folder tree you know is local. Relative names of software and folders can
 be private; share the output with care.
 
-### The selected folder and the folders below it
+### The selected folders and the folders below them
 
-The folder argument is checked exactly as in [The folder](#the-folder),
+Each folder argument is checked exactly as in [The folder](#the-folder),
 with the same limits of 1,024 UTF-16 units, 64 names and 255 units per
-name. An argument that fails these checks is refused with the usage
-message and exit code 1 before anything is opened; only such invalid
-arguments are refused this way. The same drive and volume checks apply,
-and the selected folder is reached and checked as for `--candidates`: if
-it names a file, that file can be opened with the access that also allows
-reading its data, then refused by its attributes before anything is read,
-as a `skipped_folder` row at `.`.
+name. All of them are checked before anything is opened: no folder, more
+than 16, any argument that fails these checks, wherever it is, or any
+other argument after `--candidate-tree`, a switch included, is refused with
+the usage message and exit code 1. Earlier versions refused a second
+valid folder this way; now each extra valid folder deliberately asks for
+another walk, and so more folders opened and listed. The same drive and
+volume checks apply, and each selected folder is reached and checked as for
+`--candidates`: if it names a file, that file can be opened with the access
+that also allows reading its data, then refused by its attributes before
+anything is read, as a `skipped_folder` row at `.`.
 
-Before the drive is looked up, Stillwatch writes and flushes this notice to
-stderr, and stops with exit code 1 if it cannot:
+Give each folder as its own quoted argument, without a final backslash:
+`"C:\Tools" "D:\Portable Apps"`, not `"C:\Tools\"`, and not one
+argument holding a list. Nothing is split at commas or semicolons, and no
+wildcard, variable or response file is expanded. Stillwatch only sees the
+arguments the shell delivers: an unquoted path with a space arrives as two
+arguments and is refused at the second, and Windows PowerShell 5.1 can
+silently drop an empty or `$null` argument and expands an array into
+separate arguments. An empty argument that does arrive is refused. The
+count in the notice and the root numbers below are of the arguments
+received, which may differ from what was typed. Sixteen folders of the
+longest allowed path can exceed the 8,191-character line limit of
+`cmd.exe`; use smaller groups there. No shell is guaranteed to deliver
+every argument intact, and there is no fallback or way to resume.
+
+Before the drive is looked up, Stillwatch writes and flushes a notice to
+stderr, and stops with exit code 1 if it cannot. For one folder it is
+unchanged:
 
     Stillwatch: candidate tree. The folder and the folders below it are opened and listed, and the relative paths of candidate names and of gaps are printed; they can be sensitive. Listed files are not opened, read or run, so a name proves neither a valid executable nor an installed program. Opening and listing folders can still reach a link, storage provider or remote storage behind a local-looking path. Use only a folder tree you know is local.
+
+For 2 to 16 folders, with the number of folder arguments received, for
+example 2:
+
+    Stillwatch: candidate tree. The 2 starting folders and their subfolders will be opened and listed in argument order, with shared limits. Earlier folders take priority. Overlapping selections can repeat results. Relative paths of candidates and gaps can be sensitive. Listed files are not opened, read or run. Names alone do not confirm valid executables or installed programs. Opening and listing folders can reach links, storage providers or remote storage behind local-looking paths. Choose only trees you know are local.
+
+Selected folders are walked one after another, never in parallel. Each is
+reached and checked afresh, its drive looked up again even when an earlier
+folder was on the same drive, and walked with its own stack, depth and
+relative path; all its folders are closed before the next one is opened.
+Only the output, the shared limits and the counts for the summary carry
+over. Duplicate, case-variant, nested and overlapping selections are each
+walked on their own when reached, within the shared limits: nothing is
+merged, sorted, canonicalized or removed, so the same file can be listed
+more than once. A folder selected inside another is checked as a selected
+folder, under the rules for one, which can differ from how it is checked
+as a folder below another. Each further folder, repeats included, can open
+and list more of the disk.
 
 Each folder below the selected one is opened by its single checked name
 relative to its already open parent, never by a full path, with the same
@@ -976,8 +1019,8 @@ replaced the one listed.
 ### Output
 
 The output is tab-separated text with LF line breaks and three columns.
-The header is printed once setup succeeds, before the selected folder is
-opened, so a refused folder still has one:
+The header is printed once per pass, once setup succeeds, before the first
+selected folder is opened, so a refused folder still has one:
 
     root_number	kind	relative_path
     1	candidate	setup.exe
@@ -986,11 +1029,25 @@ opened, so a refused folder still has one:
     1	skipped_folder	cache
     1	invalid_entry	.
 
-`root_number` is `1`, the selected folder. `relative_path` is escaped
-as a whole, exactly as names are in [Candidate names](#candidate-names), so
-each backslash is doubled and only a leading `=`, `+`, `-` or `@` of the
-whole path is escaped. `.` is the selected folder itself; no absolute path
-is printed. `kind` is one of:
+`root_number` is the position of the selected folder among the folder
+arguments received, from `1` to `16`, in decimal without padding: `1` for
+a single folder, whose output is unchanged. For example, with three
+folders, the second missing and the third empty:
+
+    root_number	kind	relative_path
+    1	candidate	setup.exe
+    2	skipped_folder	.
+
+A refused or missing folder is a `skipped_folder` row at `.` with its own
+number, and the pass goes on with the next; an empty folder, or one with no
+candidate or gap, prints no row, and the numbers of later folders do not
+change. `relative_path` is relative to the folder with that number, and is
+escaped as a whole, exactly as names are in
+[Candidate names](#candidate-names), so each backslash is doubled and only
+a leading `=`, `+`, `-` or `@` of the whole path is escaped. `.` is the
+selected folder itself; no absolute path, and no folder argument, is
+printed, so relate each row to the arguments by its number. `kind` is one
+of:
 
 - `candidate`: a file whose valid name ends in `.exe`, ignoring ASCII case,
   not marked as above. Hidden and system files are included.
@@ -1008,9 +1065,10 @@ is printed. `kind` is one of:
   itself is never printed.
 
 There is one row per skipped entry; nothing below a skipped folder is
-estimated. Other names, `.` and `..` are ignored. Rows come in listing
-order, depth first: a folder's rows come where it is listed. Nothing is
-sorted or merged: each hard link is a separate name. The walk is live, not
+estimated. Other names, `.` and `..` are ignored. Rows come in argument
+order, then in listing order, depth first: a folder's rows come where it
+is listed. Nothing is sorted or merged: each hard link is a separate name,
+and overlapping selections can repeat rows under different numbers. The walk is live, not
 a snapshot: names and folders added, removed, moved or renamed during it
 can be missed, repeated or stale, and a moved folder can take part of the
 tree outside the selection while it is listed. Treat every path as
@@ -1024,31 +1082,57 @@ folder below the 32nd is a `skipped_folder` and its parent continues. Paths
 are relative: a relative path holds at most 32 names, 8,191 UTF-16 units,
 whatever the length of the selected folder's own path.
 
-One pass, the whole tree together, processes at most 100,000 directory
-entries, of every kind, and writes at most 8 MiB of rows after the header,
-of every kind, line breaks included, as `--candidates` does. Reaching a
-limit exactly is not a gap. Past either limit the pass stops: where it
-stopped is not printed, nothing is printed for the folders not reached,
-and there is no way to resume. These limits are for one manual inspection,
-not a complete disk inventory: a large early folder can use them up before
-later siblings. Run the command again on smaller subfolders instead. They
-bound Stillwatch's own work, not the time Windows or a provider needs.
+One pass, all its selected folders and the trees below them together,
+processes at most 100,000 directory entries, of every kind, and writes at
+most 8 MiB of rows after the header, of every kind, root numbers, tabs and
+line breaks included, as `--candidates` does. The limits are shared, not
+given to each folder: earlier folders take priority, and a large early
+folder can use them up before later folders or siblings. Reaching a limit
+exactly is not a gap. At the output limit exactly, later folders are still
+walked, and the pass completes if they need no row. At the entry limit
+exactly, with a folder argument left, the pass stops before that folder,
+which is not opened, as none of its entries could be read. Past either
+limit the pass stops: nothing is printed for the entries and folders not
+reached, and a row that does not fit, a gap included, is neither printed
+nor counted. With one folder, where it stopped is not printed; with
+several, the summary gives the number of the folder it stopped in or
+before. There is no way to resume. These limits are for one manual
+inspection, not a complete disk inventory: run the command again on
+smaller folders, or on the folders not attempted, instead. They bound
+Stillwatch's own work, not the time Windows or a provider needs. Each
+selected folder also takes up to 65 opens to reach, outside these limits.
 
 A pass that is not interrupted ends with one stderr line: the number of
 candidates, the number of gaps (every row other than `candidate`), the
 reason for the first gap, and the reason the pass stopped, if it did, with
-a hexadecimal status code when one is available; never a path. For example:
+a hexadecimal status code when one is available; never a path. For one
+folder it is unchanged, for example:
 
     Stillwatch: candidate tree complete: 12 candidates, 0 gaps.
     Stillwatch: incomplete candidate tree: 3 candidates, 2 gaps, first gap: folder reopen failed (status 0xC0000043), stopped: record limit reached.
 
-Counts are singular for one, as in `1 candidate, 1 gap`. The exit code is
-0 only when the whole tree was listed with no gap. It is 2 for any gap, a
-refused selected folder or a limit. It is 1 for a usage error, a setup
-failure, or when stdout or stderr cannot be written or flushed, which
-takes priority: a stdout failure stops the pass at once and is summarized
-as `Stillwatch: could not write the candidate tree` with the counts and
-the reason for the first gap already found, if any. Stopping, Ctrl+C and
+For several folders, it also gives `roots attempted: K of N`, where N is
+the number of folder arguments received and folders K+1 to N were not
+attempted; the number of the folder holding the first gap; and the number
+of the folder the pass stopped during, or, at the entry limit exactly
+between folders, before. For example:
+
+    Stillwatch: candidate tree complete: 3 candidates, 0 gaps, roots attempted: 2 of 2.
+    Stillwatch: incomplete candidate tree: 1 candidate, 1 gap, roots attempted: 3 of 3, first gap at root 2: folder open failed (status 0xC0000034, not found).
+    Stillwatch: incomplete candidate tree: 2 candidates, 0 gaps, roots attempted: 1 of 3, stopped before root 2: record limit reached.
+    Stillwatch: incomplete candidate tree: 1 candidate, 1 gap, roots attempted: 3 of 4, first gap at root 1: linked or marked entry, stopped during root 3: record limit reached.
+    Stillwatch: could not write the candidate tree: 2 candidates, 0 gaps, roots attempted: 1 of 3, stopped before root 2: record limit reached.
+
+Counts are singular for one, as in `1 candidate, 1 gap`. There is one
+summary per pass, never one per folder. The exit code is 0 only when every
+selected folder was listed with no gap. It is 2 for any gap, a refused
+selected folder or a limit. It is 1 for a usage error, a setup failure, or
+when stdout or stderr cannot be written or flushed, which takes priority:
+a stdout failure stops the pass at once, with no further folder attempted,
+and is summarized as `Stillwatch: could not write the candidate tree` with
+the counts and the reason for the first gap already found, if any; for
+several folders also with the folders attempted and, if a limit was
+reached before a failed final flush, where it stopped. Stopping, Ctrl+C and
 stalled output behave as in [Candidate names](#candidate-names). While a
 pass is stalled, its open folders stay open, which can delay renaming or
 deleting them.
