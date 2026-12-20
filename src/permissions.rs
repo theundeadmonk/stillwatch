@@ -12,6 +12,7 @@
 //! write the file: tokens, group membership, integrity levels, the owner,
 //! the folder and other policy are not considered.
 
+use crate::pe::{le16, le32};
 use std::{
     fs::File,
     os::windows::io::{AsRawHandle, BorrowedHandle},
@@ -157,7 +158,7 @@ pub fn assess(file: &File) -> Permissions {
         )
     };
     match buffer.0.get(..needed as usize) {
-        Some(bytes) if read.is_ok() && bytes.len() >= HEADER => classify(bytes),
+        Some(bytes) if read.is_ok() => classify(bytes),
         _ => Permissions::Unknown,
     }
 }
@@ -190,14 +191,6 @@ const BROAD: [&[u8]; 3] = [
     &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0],
 ];
 
-fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-}
-
 /// Returns the valid revision 1 SID at the start of `bytes`, of 1 to 15
 /// subauthorities.
 fn sid(bytes: &[u8]) -> Option<&[u8]> {
@@ -215,19 +208,19 @@ pub fn classify(descriptor: &[u8]) -> Permissions {
 }
 
 fn decode(sd: &[u8]) -> Option<Permissions> {
-    let control = u16_at(sd, 2)?;
+    let control = le16(sd, 2)?;
     if sd.len() < HEADER
         || sd[0] != 1
         || sd[1] != 0
         || control & REQUIRED != REQUIRED
         || control & !ACCEPTED != 0
-        || u32_at(sd, 4)? != 0
-        || u32_at(sd, 8)? != 0
-        || u32_at(sd, 12)? != 0
+        || le32(sd, 4)? != 0
+        || le32(sd, 8)? != 0
+        || le32(sd, 12)? != 0
     {
         return None;
     }
-    let offset = u32_at(sd, 16)? as usize;
+    let offset = le32(sd, 16)? as usize;
     if offset == 0 {
         return Some(Permissions::Unrestricted);
     }
@@ -235,11 +228,11 @@ fn decode(sd: &[u8]) -> Option<Permissions> {
         return None;
     }
     let acl = sd.get(offset..)?;
-    let size = usize::from(u16_at(acl, 2)?);
-    let count = usize::from(u16_at(acl, 4)?);
+    let size = usize::from(le16(acl, 2)?);
+    let count = usize::from(le16(acl, 4)?);
     if !matches!(acl.first(), Some(2 | 4))
         || acl.get(1) != Some(&0)
-        || u16_at(acl, 6)? != 0
+        || le16(acl, 6)? != 0
         || size < 8
         || !size.is_multiple_of(4)
         || count > MAX_ACES
@@ -252,9 +245,9 @@ fn decode(sd: &[u8]) -> Option<Permissions> {
     for _ in 0..count {
         let ace = acl.get(at..)?;
         let (kind, flags) = (*ace.first()?, *ace.get(1)?);
-        let ace_size = usize::from(u16_at(ace, 2)?);
+        let ace_size = usize::from(le16(ace, 2)?);
         let ace = ace.get(..ace_size)?;
-        let mask = u32_at(ace, 4)?;
+        let mask = le32(ace, 4)?;
         let subject = sid(ace.get(8..)?)?;
         if !ace_size.is_multiple_of(4) || flags & !ACE_FLAGS != 0 {
             return None;

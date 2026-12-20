@@ -241,7 +241,6 @@ fn row(pid: u32, sighting: &Sighting) -> String {
         ..
     } = launch;
     let name = path.rsplit('\\').next().unwrap_or_default();
-    let field = |value: &str| value.replace(|c: char| c.is_control(), " ");
     // Metadata text is already cleaned and never empty.
     fn optional(value: &Option<String>) -> &str {
         value.as_deref().unwrap_or("-")
@@ -260,9 +259,10 @@ fn row(pid: u32, sighting: &Sighting) -> String {
     // A file-permissions row also hides line separators and bidirectional
     // controls in every untrusted field; other rows borrow them unchanged.
     let hide = permissions.is_some();
-    let path_text = |value: &str| if hide { shown(value) } else { field(value) };
+    let path_text =
+        |value: &str| value.replace(|c: char| if hide { hidden(c) } else { c.is_control() }, " ");
     fn text(value: &str, hide: bool) -> Cow<'_, str> {
-        if hide {
+        if hide && value.contains(hidden) {
             Cow::Owned(shown(value))
         } else {
             Cow::Borrowed(value)
