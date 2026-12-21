@@ -41,7 +41,7 @@ const PROCESS_START: u16 = 1;
 /// The ProcessStart versions known to carry PackageFullName.
 const VERSIONS: RangeInclusive<u8> = 2..=4;
 /// Most UTF-16 units read, including the terminator.
-const UNITS: usize = 128;
+pub(super) const UNITS: usize = 128;
 /// Accepted sizes in bytes of the event field, including the terminator.
 const FIELD_BYTES: RangeInclusive<u32> = 2..=(UNITS * 2) as u32;
 /// Fills storage before each call, so a unit a call did not write can never
@@ -186,6 +186,15 @@ fn event_outcome(
         return Outcome::Unavailable;
     }
     validate(&name[..bytes as usize / 2], Outcome::EmptyEvent)
+}
+
+/// The nonempty full name in `field`, under the same checks as an observed
+/// one. `field` includes its terminator.
+pub(super) fn full_name(field: &[u16]) -> Option<FullName> {
+    match validate(field, Outcome::Invalid) {
+        Outcome::Present(name) => Some(name),
+        _ => None,
+    }
 }
 
 /// Accepts `field` only if it ends with its sole terminator, holds at most

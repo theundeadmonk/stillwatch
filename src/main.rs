@@ -7,6 +7,9 @@ mod native;
 /// A package identity reader kept test-only until a consumer is approved.
 #[cfg(test)]
 mod package_identity;
+/// Matches those identities against a supplied list, also test-only.
+#[cfg(test)]
+mod package_match;
 mod packages;
 mod pe;
 mod permissions;
