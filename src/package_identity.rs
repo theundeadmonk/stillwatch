@@ -102,9 +102,20 @@ pub unsafe fn from_startup(process: HANDLE) -> Identity {
 }
 
 fn startup(query: impl FnOnce(&mut u32, &mut [u16; UNITS]) -> WIN32_ERROR) -> Identity {
+    Identity {
+        source: Source::Startup,
+        outcome: query_full_name(query),
+    }
+}
+
+/// Decodes one call to `GetPackageFullName`, or to its token counterpart,
+/// given a 128-unit buffer and its length.
+pub(super) fn query_full_name(
+    query: impl FnOnce(&mut u32, &mut [u16; UNITS]) -> WIN32_ERROR,
+) -> Outcome {
     let mut name = [SENTINEL; UNITS];
     let mut length = UNITS as u32;
-    let outcome = match query(&mut length, &mut name) {
+    match query(&mut length, &mut name) {
         // On success `length` counts the units written, terminator included.
         ERROR_SUCCESS => match name.get(..length as usize) {
             Some(field) => validate(field, Outcome::Invalid),
@@ -112,10 +123,6 @@ fn startup(query: impl FnOnce(&mut u32, &mut [u16; UNITS]) -> WIN32_ERROR) -> Id
         },
         APPMODEL_ERROR_NO_PACKAGE => Outcome::NoPackage,
         _ => Outcome::Unavailable,
-    };
-    Identity {
-        source: Source::Startup,
-        outcome,
     }
 }
 
