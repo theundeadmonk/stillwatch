@@ -15,6 +15,9 @@ not start on them at all.
     cargo test --locked
     cargo build --release --locked
 
+Every build embeds the package version in stillwatch.exe; see
+[Version resource](#version-resource) for the extra check that confirms it.
+
 From an administrator PowerShell terminal in the repository, run:
 
     .\target\release\stillwatch.exe
@@ -1262,6 +1265,54 @@ Limits:
 - The totals line is lost if the process is ended without returning
   normally, such as by a console close or forced termination, or if stderr
   is unavailable.
+
+## Version resource
+
+The build script embeds a standard Windows version resource, in US English
+(040904B0), in every build of stillwatch.exe, including debug, check,
+clippy and test builds. Its only version source is the package version in
+Cargo.toml:
+
+- FileVersion and ProductVersion are the exact package version, including
+  any pre-release and build metadata, such as `0.2.0-rc.1+abc`.
+- The fixed file and product versions are major.minor.patch.0, such as
+  0.2.0.0. The pre-release flag is set only for a pre-release version and
+  the debug flag is never set.
+- ProductName and FileDescription are Stillwatch, InternalName is
+  stillwatch and OriginalFilename is stillwatch.exe. CompanyName is empty,
+  so no publisher is claimed.
+
+The build fails, rather than leaving the version out, if any of these
+holds:
+
+- The host or target is not x86_64-pc-windows-msvc.
+- A major, minor or patch number is above 65535, the Windows limit.
+- The package version is longer than 256 characters, the most Stillwatch
+  shows, or holds a character other than an ASCII letter, digit, `.`, `+`
+  or `-`.
+- The resource compiler fails or cannot be found.
+
+The build uses rc.exe from the newest Windows 10 or later SDK registered
+on the machine: the versioned `bin\10.x\x64` folder under the registry's
+KitsRoot10, named for the lexicographically highest `lib\10.x` folder
+with the Universal CRT. It does not look on PATH, in environment
+variables, in an unversioned bin folder or in older SDKs. If none is
+found, install or repair the Windows SDK with the Visual Studio
+Installer.
+
+To confirm the embedded version after the release build, run from the
+repository:
+
+    & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy RemoteSigned -File scripts\check-version.ps1
+
+The script finds the package version and target\release\stillwatch.exe
+with `cargo metadata`. To check a different file, such as one built with
+another target directory, add `-Path` and its path. It reads the file with
+Windows' FileVersionInfo, then runs one ignored unit test that reads the
+same file with the Stillwatch reader, and fails unless both match and the
+test passed. Neither runs the executable. The test needs the file named in
+the STILLWATCH_VERSION_CHECK_EXE environment variable and fails without
+it, so avoid running all ignored tests with `cargo test -- --ignored`.
 
 ## Initial Windows x64 release baseline
 
