@@ -4,6 +4,9 @@ mod failures;
 mod inspect;
 mod lifecycle;
 mod native;
+/// A package identity reader kept test-only until a consumer is approved.
+#[cfg(test)]
+mod package_identity;
 mod packages;
 mod pe;
 mod permissions;
