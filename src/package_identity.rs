@@ -177,16 +177,13 @@ fn event_outcome(
         return Outcome::Invalid;
     }
     let mut name = [SENTINEL; UNITS];
-    {
-        // A u16 array is contiguous and every byte pattern is a valid u16,
-        // read in the little-endian order TDH writes. The view covers only
-        // the first `bytes` bytes and ends before `name` is read.
-        let view = unsafe {
-            std::slice::from_raw_parts_mut(name.as_mut_ptr().cast::<u8>(), bytes as usize)
-        };
-        if fetch(view) != ERROR_SUCCESS.0 {
-            return Outcome::Unavailable;
-        }
+    // A u16 array is contiguous and every byte pattern is a valid u16, read
+    // in the little-endian order TDH writes. The view covers only the first
+    // `bytes` bytes and is not used after the fetch.
+    let view =
+        unsafe { std::slice::from_raw_parts_mut(name.as_mut_ptr().cast::<u8>(), bytes as usize) };
+    if fetch(view) != ERROR_SUCCESS.0 {
+        return Outcome::Unavailable;
     }
     validate(&name[..bytes as usize / 2], Outcome::EmptyEvent)
 }
@@ -217,7 +214,6 @@ fn validate(field: &[u16], empty: Outcome) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
     use windows::Win32::{
         Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND},
         System::Threading::GetCurrentProcess,
@@ -260,30 +256,21 @@ mod tests {
         header
     }
 
-    #[derive(Default)]
-    struct Calls {
-        size: Cell<u32>,
-        fetch: Cell<u32>,
-    }
-
-    /// Reads a version 2 event whose size call reports `reported` bytes and
-    /// whose fetch writes as much of `units` as fits.
-    fn event(reported: u32, units: &[u16], calls: &Calls) -> Identity {
-        event_with(&header(2), Ok(reported), ERROR_SUCCESS.0, units, calls)
-    }
-
+    /// Reads an event with `header` whose size call reports `size` and whose
+    /// fetch writes as much of `units` as fits, then returns `fetch_status`.
+    /// Also returns how many size and fetch calls were made.
     fn event_with(
         header: &EVENT_HEADER,
         size: std::result::Result<u32, u32>,
         fetch_status: u32,
         units: &[u16],
-        calls: &Calls,
-    ) -> Identity {
+    ) -> (Identity, (u32, u32)) {
         let payload: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-        from_header(
+        let (mut sizes, mut fetches) = (0, 0);
+        let identity = from_header(
             header,
             |bytes| {
-                calls.size.set(calls.size.get() + 1);
+                sizes += 1;
                 match size {
                     Ok(reported) => {
                         *bytes = reported;
@@ -293,51 +280,62 @@ mod tests {
                 }
             },
             |buffer| {
-                calls.fetch.set(calls.fetch.get() + 1);
+                fetches += 1;
                 assert_eq!(Ok(buffer.len() as u32), size);
                 let written = buffer.len().min(payload.len());
                 buffer[..written].copy_from_slice(&payload[..written]);
                 fetch_status
             },
-        )
+        );
+        (identity, (sizes, fetches))
+    }
+
+    /// Reads a version 2 event whose size call reports `reported` bytes.
+    fn event(reported: u32, units: &[u16]) -> Identity {
+        event_with(&header(2), Ok(reported), ERROR_SUCCESS.0, units).0
+    }
+
+    /// Reads a version 2 event reporting exactly the size of `units`.
+    fn event_name(units: &[u16]) -> Identity {
+        event(2 * units.len() as u32, units)
     }
 
     /// Reads a startup handle whose call returns `status`, writing `units`
-    /// and reporting `count` on success.
-    fn startup_with(status: WIN32_ERROR, count: u32, units: &[u16], calls: &Cell<u32>) -> Identity {
-        startup(|length, name| {
-            calls.set(calls.get() + 1);
+    /// and reporting `count` on success. Also returns the number of calls.
+    fn startup_with(status: WIN32_ERROR, count: u32, units: &[u16]) -> (Identity, u32) {
+        let mut calls = 0;
+        let identity = startup(|length, name| {
+            calls += 1;
             assert_eq!(*length, UNITS as u32);
             name[..units.len()].copy_from_slice(units);
             if status == ERROR_SUCCESS {
                 *length = count;
             }
             status
-        })
+        });
+        (identity, calls)
     }
 
     fn startup_name(units: &[u16]) -> Identity {
-        startup_with(ERROR_SUCCESS, units.len() as u32, units, &Cell::new(0))
+        startup_with(ERROR_SUCCESS, units.len() as u32, units).0
     }
 
     #[test]
     fn supported_events_report_the_full_name_with_one_read() {
+        let units = field(CALCULATOR_X64);
         for version in VERSIONS {
-            let units = field(CALCULATOR_X64);
-            let calls = Calls::default();
-            let identity = event_with(
+            let (identity, calls) = event_with(
                 &header(version),
                 Ok(2 * units.len() as u32),
                 ERROR_SUCCESS.0,
                 &units,
-                &calls,
             );
             assert_eq!(identity.source, Source::Event);
             assert!(
                 present(&identity) == Some(CALCULATOR_X64),
                 "version {version}"
             );
-            assert_eq!((calls.size.get(), calls.fetch.get()), (1, 1));
+            assert_eq!(calls, (1, 1));
         }
     }
 
@@ -351,10 +349,9 @@ mod tests {
         headers.extend([0, 1, 5, u8::MAX].map(header));
         let units = field(CALCULATOR_X64);
         for header in &headers {
-            let calls = Calls::default();
-            let identity = event_with(header, Ok(84), ERROR_SUCCESS.0, &units, &calls);
+            let (identity, calls) = event_with(header, Ok(84), ERROR_SUCCESS.0, &units);
             assert!(matches!(identity.outcome, Outcome::Unavailable));
-            assert_eq!((calls.size.get(), calls.fetch.get()), (0, 0));
+            assert_eq!(calls, (0, 0));
             // The native reader rejects the same headers before calling TDH.
             let record = EVENT_RECORD {
                 EventHeader: *header,
@@ -373,16 +370,14 @@ mod tests {
         let units = field(CALCULATOR_X64);
         let bytes = 2 * units.len() as u32;
         for status in [ERROR_NOT_FOUND, ERROR_ACCESS_DENIED] {
-            let calls = Calls::default();
-            let identity = event_with(&header(3), Err(status.0), 0, &units, &calls);
+            let (identity, calls) = event_with(&header(3), Err(status.0), 0, &units);
             assert!(matches!(identity.outcome, Outcome::Unavailable));
-            assert_eq!((calls.size.get(), calls.fetch.get()), (1, 0));
+            assert_eq!(calls, (1, 0));
         }
         for status in [ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER] {
-            let calls = Calls::default();
-            let identity = event_with(&header(4), Ok(bytes), status.0, &units, &calls);
+            let (identity, calls) = event_with(&header(4), Ok(bytes), status.0, &units);
             assert!(matches!(identity.outcome, Outcome::Unavailable));
-            assert_eq!((calls.size.get(), calls.fetch.get()), (1, 1));
+            assert_eq!(calls, (1, 1));
         }
     }
 
@@ -390,66 +385,57 @@ mod tests {
     fn event_sizes_outside_the_field_are_invalid_without_a_fetch() {
         let units = field(CALCULATOR_X64);
         for reported in [0, 1, 3, 83, 255, 257, 258, u32::MAX] {
-            let calls = Calls::default();
-            let identity = event(reported, &units, &calls);
+            let (identity, calls) = event_with(&header(2), Ok(reported), ERROR_SUCCESS.0, &units);
             assert!(
                 matches!(identity.outcome, Outcome::Invalid),
                 "{reported} bytes"
             );
-            assert_eq!((calls.size.get(), calls.fetch.get()), (1, 0));
+            assert_eq!(calls, (1, 0));
         }
     }
 
     #[test]
     fn empty_names_are_distinct_from_missing_ones() {
-        let calls = Calls::default();
-        assert!(matches!(
-            event(2, &[0], &calls).outcome,
-            Outcome::EmptyEvent
-        ));
+        assert!(matches!(event(2, &[0]).outcome, Outcome::EmptyEvent));
         // A successful fetch that wrote nothing leaves no terminator.
-        assert!(matches!(event(2, &[], &calls).outcome, Outcome::Invalid));
+        assert!(matches!(event(2, &[]).outcome, Outcome::Invalid));
         assert!(matches!(startup_name(&[0]).outcome, Outcome::Invalid));
         assert!(matches!(startup_name(&[]).outcome, Outcome::Invalid));
-        let calls = Cell::new(0);
-        let identity = startup_with(APPMODEL_ERROR_NO_PACKAGE, 0, &[], &calls);
+        let (identity, _) = startup_with(APPMODEL_ERROR_NO_PACKAGE, 0, &[]);
         assert_eq!(identity.source, Source::Startup);
         assert!(matches!(identity.outcome, Outcome::NoPackage));
-        // Only GetPackageFullName's explicit result means no package.
-        let identity = startup_with(ERROR_NOT_FOUND, 0, &[], &calls);
-        assert!(matches!(identity.outcome, Outcome::Unavailable));
     }
 
     #[test]
     fn failed_startup_calls_are_unavailable_and_not_retried() {
-        for status in [ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER] {
-            let calls = Cell::new(0);
-            let identity = startup_with(status, 129, &field(CALCULATOR_X64), &calls);
+        // Only GetPackageFullName's explicit result means no package.
+        for status in [
+            ERROR_NOT_FOUND,
+            ERROR_ACCESS_DENIED,
+            ERROR_INSUFFICIENT_BUFFER,
+        ] {
+            let (identity, calls) = startup_with(status, 0, &[]);
             assert!(matches!(identity.outcome, Outcome::Unavailable));
-            assert_eq!(calls.get(), 1);
+            assert_eq!(calls, 1);
         }
     }
 
     #[test]
     fn startup_uses_the_reported_count() {
         let units = field(CALCULATOR_X64);
-        let calls = Cell::new(0);
-        let identity = startup_with(ERROR_SUCCESS, units.len() as u32, &units, &calls);
+        let len = units.len() as u32;
+        let (identity, calls) = startup_with(ERROR_SUCCESS, len, &units);
         assert!(present(&identity) == Some(CALCULATOR_X64));
-        assert_eq!(calls.get(), 1);
-        // A count that stops short of the terminator, or none at all.
-        for count in [0, units.len() as u32 - 1] {
-            let identity = startup_with(ERROR_SUCCESS, count, &units, &Cell::new(0));
+        assert_eq!(calls, 1);
+        // No count, one short of the terminator, or one past it into the
+        // sentinel, or past the buffer.
+        for count in [0, len - 1, len + 1, UNITS as u32 + 1] {
+            let (identity, _) = startup_with(ERROR_SUCCESS, count, &units);
             assert!(
                 matches!(identity.outcome, Outcome::Invalid),
                 "{count} units"
             );
         }
-        // A count past the written terminator reaches the sentinel.
-        let identity = startup_with(ERROR_SUCCESS, units.len() as u32 + 1, &units, &Cell::new(0));
-        assert!(matches!(identity.outcome, Outcome::Invalid));
-        let identity = startup_with(ERROR_SUCCESS, UNITS as u32 + 1, &units, &Cell::new(0));
-        assert!(matches!(identity.outcome, Outcome::Invalid));
     }
 
     #[test]
@@ -458,8 +444,7 @@ mod tests {
         let units = field(&longest);
         assert_eq!(units.len(), UNITS);
         assert!(present(&startup_name(&units)) == Some(longest.as_str()));
-        let calls = Calls::default();
-        assert!(present(&event(256, &units, &calls)) == Some(longest.as_str()));
+        assert!(present(&event_name(&units)) == Some(longest.as_str()));
         // 128 units with no room for the terminator.
         let unterminated: Vec<u16> = longest.encode_utf16().chain([u16::from(b'x')]).collect();
         assert!(matches!(
@@ -467,7 +452,7 @@ mod tests {
             Outcome::Invalid
         ));
         assert!(matches!(
-            event(256, &unterminated, &calls).outcome,
+            event_name(&unterminated).outcome,
             Outcome::Invalid
         ));
     }
@@ -491,9 +476,7 @@ mod tests {
         ];
         for units in &cases {
             assert!(matches!(startup_name(units).outcome, Outcome::Invalid));
-            let calls = Calls::default();
-            let identity = event(2 * units.len() as u32, units, &calls);
-            assert!(matches!(identity.outcome, Outcome::Invalid));
+            assert!(matches!(event_name(units).outcome, Outcome::Invalid));
         }
     }
 
@@ -501,18 +484,14 @@ mod tests {
     fn each_observation_stands_alone() {
         // Different versions and architectures of one package, possibly the
         // same file, then a failed read: nothing carries over.
-        let names = [CALCULATOR_X64, CALCULATOR_ARM64, CONTOSO_X86];
-        for name in names {
+        for name in [CALCULATOR_X64, CALCULATOR_ARM64, CONTOSO_X86] {
             let units = field(name);
             assert!(present(&startup_name(&units)) == Some(name));
-            let calls = Calls::default();
-            assert!(present(&event(2 * units.len() as u32, &units, &calls)) == Some(name));
+            assert!(present(&event_name(&units)) == Some(name));
         }
-        let calls = Cell::new(0);
-        let identity = startup_with(ERROR_ACCESS_DENIED, 0, &[], &calls);
+        let (identity, _) = startup_with(ERROR_ACCESS_DENIED, 0, &[]);
         assert!(matches!(identity.outcome, Outcome::Unavailable));
-        let calls = Calls::default();
-        let identity = event_with(&header(2), Err(ERROR_NOT_FOUND.0), 0, &[], &calls);
+        let (identity, _) = event_with(&header(2), Err(ERROR_NOT_FOUND.0), 0, &[]);
         assert!(matches!(identity.outcome, Outcome::Unavailable));
     }
 
