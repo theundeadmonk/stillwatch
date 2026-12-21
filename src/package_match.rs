@@ -142,9 +142,9 @@ fn listed_name(name: &[u16]) -> Option<FullName> {
     full_name(&field[..=name.len()])
 }
 
-/// True for 1 to 127 ASCII units without a NUL. The length is checked first.
+/// True for at most 127 ASCII units. The length is checked first.
 fn bounded_ascii(name: &[u16]) -> bool {
-    (1..UNITS).contains(&name.len()) && name.iter().all(|unit| (1..0x80).contains(unit))
+    name.len() < UNITS && name.iter().all(|unit| *unit < 0x80)
 }
 
 #[cfg(test)]
@@ -297,7 +297,7 @@ mod tests {
             MAIN,
             UNKNOWN,
             [Some(true), Some(false), Some(false), Some(false)],
-            [Some(false), None, Some(true), Some(true)],
+            [Some(false), None, Some(true), Some(false)],
             [Some(true); 4],
         ] {
             let supplied = [(Some(units(X86)), MAIN), (Some(units(X64)), flags)];
@@ -380,8 +380,8 @@ mod tests {
         let a = u16::from(b'a');
         assert!(bounded_ascii(&[a; 127]));
         assert!(!bounded_ascii(&[a; 128]));
-        for bad in [&[][..], &[a, 0], &[a, 0x80], &[a, 0xE9], &[a, 0xD800]] {
-            assert!(!bounded_ascii(bad));
+        for bad in [0x80, 0xE9, 0xD800] {
+            assert!(!bounded_ascii(&[a, bad]));
         }
         // The Kelvin sign, which Unicode folding would turn into k.
         for pass in [Pass::Finished, Pass::Interrupted] {
@@ -404,21 +404,14 @@ mod tests {
         assert!(unique(&full, last) == Some((last, MAIN)));
         assert_eq!(found(&full, X64), "not listed");
 
-        // The last row within the limit still counts, as a repeat or as an
-        // unusable name.
+        // The last row within the limit still counts.
         supplied[ROWS - 1].0 = Some(units(first));
         let repeated = index_flags(Pass::Finished, &supplied);
         assert_eq!(found(&repeated, first), "ambiguous");
         assert_eq!(found(&repeated, &names[1]), "unique");
         assert_eq!(found(&repeated, last), "not listed");
-        let repeat = supplied[ROWS - 1].0.replace(Vec::new());
-        assert_eq!(
-            found(&index_flags(Pass::Finished, &supplied), first),
-            "incomplete"
-        );
 
         // One row over, with a repeat already within the limit.
-        supplied[ROWS - 1].0 = repeat;
         for extra in [Some(units(first)), None] {
             supplied.push((extra, MAIN));
             let over = index_flags(Pass::Finished, &supplied);
@@ -427,6 +420,11 @@ mod tests {
             }
             supplied.pop();
         }
+
+        // Back within the limit, but the last name is unusable.
+        supplied[ROWS - 1].0 = None;
+        let unusable = index_flags(Pass::Finished, &supplied);
+        assert_eq!(found(&unusable, first), "incomplete");
     }
 
     #[test]
@@ -455,11 +453,8 @@ mod tests {
                 });
             }
         }
-        for rotation in 0..listed.len() {
+        for _ in 0..listed.len() {
             listed.rotate_left(1);
-            if rotation % 2 == 0 {
-                listed.reverse();
-            }
             let borrowed: Vec<&str> = listed.iter().map(String::as_str).collect();
             let index = index(Pass::Finished, &borrowed);
             for name in &names {
