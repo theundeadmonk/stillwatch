@@ -173,10 +173,15 @@ reads its [file stamp](#file-stamp) and closes it at once; a launch whose
 stamp equals the recorded one ends there without reading the file. Otherwise
 the file is opened once for reading, and its stamp, its PE header and
 version resource, and its stamp again are all read through that one handle.
-The stamp recorded and the details printed therefore come from the same
-file, even if its name changes to point elsewhere during the check. If the
-two stamps differ, or the file ends before its recorded size, the check
-fails as "File changed during check" and nothing is recorded. Both opens
+Unless that first stamp equals the probe's in every part, the check fails as
+"File changed during check" before any of the file's contents are read, so
+a file replaced between the probe and the read with a different stamp is
+not reported in place of the one probed. The stamp recorded and the details
+printed come from the same file, even if its name changes to point
+elsewhere during the check. If the two stamps read through the handle
+differ, or the file ends before its recorded size, the check also fails as
+changed. A failed check records nothing, and the next launch of the path
+tries again. Both opens
 are made in the checked parent folder (see [Path checks](#path-checks)),
 leave a final symbolic link or other reparse point unfollowed and ask
 Windows not to recall remote content; a directory, a final reparse point,
@@ -263,8 +268,11 @@ Limits:
   reassigned after the check, and a disk volume can itself be stored
   remotely, such as on iSCSI or a virtual disk on a share.
 - Each folder is checked when it is opened. A folder renamed after its
-  check is still read, so its file can be shown under the old path, and an
-  ordinary file replaced between the probe and the read is read as found.
+  check is still read, so its file can be shown under the old path. An
+  ordinary file replaced between the probe and the read is refused as
+  changed if its stamp differs from the probe's, but read as found if it is
+  equal, as for one with the same size and times that no file ID or USN
+  tells apart.
   A folder or file retagged in place after its check, mounted volume
   changes, file system filters, projected file systems and other callbacks
   on open are not guarded against.
@@ -314,20 +322,30 @@ processes running at startup and launches seen since.
 ### File stamp
 
 The probe and the reading handle each read the stamp as described in
-[Output](#output); only the reading handle's stamp is recorded. It holds:
+[Output](#output): both stamps read through the reading handle must equal
+the probe's, and only then is the stamp recorded. It holds:
 
 - size, creation time and last write time,
 - the volume serial number and file ID, so a different file renamed or moved
-  over the path is a change even with identical size and times,
+  over the path is a change even with identical size and times, when IDs
+  are available and differ (a file system can reuse the ID of a deleted
+  file),
 - the file's update sequence number (USN), so a rewrite that keeps size and
   times, or restores them, is a change while the volume's change journal is
   active,
 - when available, the ID of the change journal that issued that USN.
 
-Any difference in any part is reported as `changed`, including a part that
-becomes readable or unreadable, such as a journal being created or deleted,
-or a passing failure of the ID, USN or journal query on a file that can
-otherwise be read.
+Stamps are compared in two ways, and any difference in any part counts,
+including a part that becomes readable or unreadable, such as a journal
+being created or deleted, or a passing failure of the ID, USN or journal
+query on a file that can otherwise be read:
+
+- Across launches, a new probe's stamp is compared with the recorded one. A
+  difference leads to an inspection, which prints a `changed` row if it
+  succeeds.
+- Within one inspection, both stamps read through the reading handle are
+  compared with the probe's. A difference fails that check as "File changed
+  during check", with nothing printed or recorded.
 
 The USN is read per file with `FSCTL_READ_FILE_USN_DATA` and is compared on
 its own. The journal ID is extra context, so that equal USNs from different
@@ -344,6 +362,22 @@ Limits:
 - An equal stamp is evidence, not proof, of unchanged content; file contents
   are never hashed. A launch is compared only with the last stamp seen at its
   path, so any number of changes in between are reported as one `changed`.
+- A probe that differs from the recorded stamp followed by a read of the
+  recorded file (recorded A, probe B, read A) used to stay silent; it now
+  fails as changed and A stays recorded. A later launch that finds A stable
+  stays silent, and one that finds B stable is reported once.
+- A file that changes between the probe and the read, such as during
+  repeated updates, or while a first launch or a scanner changes its
+  metadata and so its USN, loses its row for that launch, or for every
+  launch while this keeps happening. If the file ID, USN or journal ID can
+  be read through one handle but persistently not through the other, every
+  check of that file fails and it is never reported.
+- The data open, and in the permission modes its request to read the file's
+  permissions, happen before the comparison, so a replaced file is still
+  opened before it is refused. Without a USN, as on FAT or exFAT, which have
+  no change journal, a replacement with the same size and times is caught
+  only if a file ID is available and differs. The comparison does not
+  prevent remote opens, nor show that the file read is the one that ran.
 - The USN moves when the journal records a change, not on every write; the
   file system may combine several changes while the file is open into one
   record. Stillwatch does not guarantee that every write is seen, nor that
@@ -458,9 +492,9 @@ How permissions are read:
   not match the inventory, or its path is not tracked because the inventory
   is full, in which case each sighting is inspected again. An unchanged
   repeat of a tracked path still has its stamp read by the probe, as in the
-  default mode, but no permissions are read. Because the inspection
-  compares the stamp again, permissions can be read for a file that then
-  turns out unchanged and prints nothing. This is not a watch for permission
+  default mode, but no permissions are read. They are read only after the
+  reading handle's stamps equal the probe's and the file was read, so a file
+  refused as changed has none read. This is not a watch for permission
   changes: a change to permissions alone may or may not move the
   [file stamp](#file-stamp), so it may not produce a new line. Nothing about
   permissions is stored in the inventory.
@@ -472,8 +506,9 @@ How permissions are read:
   access denied, the file is opened once more with the ordinary access,
   through the same parent folder, and the column shows `file permissions
   unknown`. That second open can find a different file if the name changed
-  in between; its stamp and the final comparison decide what is recorded, as
-  usual. Any other open failure is the ordinary failed check.
+  in between; as usual, its first stamp must equal the probe's or the check
+  fails as changed, with no further open. Any other open failure is the
+  ordinary failed check.
 - After the file was read and its stamp checked, the same handle is checked
   again for a local disk device and for a file system that keeps
   persistent ACLs. Then only the DACL is requested once, into a fixed
@@ -1160,7 +1195,7 @@ check. The reason comes from the Windows error code of the step that failed:
 | Unreadable | codes 23 and 30; any other error while seeking or reading, or too many short reads before the machine field |
 | Unrecognized or incomplete header | the file is too short for the required header (including code 38) or its MZ or PE signature or header offset is not accepted |
 | Unsupported file type | a non-regular file, such as a directory, a final symbolic link or other reparse point, or a file marked offline or recalled on data access |
-| File changed during check | the stamps read before and after the file's contents differ, or the file ended before its recorded size |
+| File changed during check | the first stamp read through the reading handle differs from the probe's, the stamps read before and after the file's contents differ, or the file ended before its recorded size |
 | Unknown reason | any other error while opening the file or a folder on its path, or reading their metadata |
 | Path could not be checked safely | a path refused by the [path checks](#path-checks), such as a linked, cloud or offline folder on the path, an unusual or unsupported name, or a drive mapping that changed |
 
