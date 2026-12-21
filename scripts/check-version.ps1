@@ -63,7 +63,7 @@ $test = 'pe::tests::built_executable_has_package_version'
 $env:STILLWATCH_VERSION_CHECK_EXE = $exe
 $output = & cargo test --locked --manifest-path $manifest --bin stillwatch -- --exact --ignored $test
 $code = $LASTEXITCODE
-$output | ForEach-Object { Write-Output $_ }
+$output
 if ($code -ne 0) { Fail "cargo test failed with exit code $code" }
 $results = @($output | Where-Object { $_ -match '^test result: ' })
 if ($results.Count -ne 1 -or $results[0] -notmatch '^test result: ok\. 1 passed; 0 failed; ') {

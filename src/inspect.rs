@@ -2367,7 +2367,8 @@ mod tests {
     }
 
     /// Needs a temp folder on a volume with an active change journal and file
-    /// IDs, such as a default NTFS system volume: `cargo test -- --ignored`.
+    /// IDs, such as a default NTFS system volume: `cargo test -- --exact
+    /// --ignored inspect::tests::stamp_detects_changes_that_keep_size_and_times_with_journal`.
     #[test]
     #[ignore = "needs an active change journal on the temp volume"]
     fn stamp_detects_changes_that_keep_size_and_times_with_journal() {

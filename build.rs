@@ -43,12 +43,7 @@ fn main() {
     });
     let prerelease = !required("CARGO_PKG_VERSION_PRE").is_empty();
 
-    let out = PathBuf::from(
-        env::var_os("OUT_DIR")
-            .unwrap_or_else(|| fail("OUT_DIR is not set"))
-            .into_string()
-            .unwrap_or_else(|_| fail("OUT_DIR is not valid UTF-8")),
-    );
+    let out = PathBuf::from(required("OUT_DIR"));
     let rc = resource_compiler();
 
     let script = resource_script(&version, numbers, prerelease);
@@ -71,11 +66,9 @@ fn main() {
         ));
     }
 
+    // Lossless, as OUT_DIR is valid UTF-8.
     let res = out.join("stillwatch.res");
-    let res = res
-        .to_str()
-        .unwrap_or_else(|| fail("the resource path is not valid UTF-8"));
-    println!("cargo::rustc-link-arg-bin=stillwatch={res}");
+    println!("cargo::rustc-link-arg-bin=stillwatch={}", res.display());
 }
 
 fn required(name: &str) -> String {

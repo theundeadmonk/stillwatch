@@ -1711,12 +1711,7 @@ mod tests {
         let version = env!("CARGO_PKG_VERSION");
         assert_eq!(
             image.version,
-            Some(Version {
-                product: Some("Stillwatch".into()),
-                company: None,
-                product_version: Some(version.into()),
-                file_version: Some(version.into()),
-            })
+            Some(details(["Stillwatch", "", version, version]))
         );
     }
 
