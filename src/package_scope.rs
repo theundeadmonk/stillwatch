@@ -81,13 +81,14 @@ pub enum Decision<'a> {
 /// borrowed and never closed.
 pub unsafe fn check(process: HANDLE, index: Option<&Index>) -> Decision<'_> {
     // SAFETY: the caller keeps `process` valid, and the current process and
-    // thread pseudo-handles always are. `decide` passes only live tokens
+    // thread pseudo-handles always are. On success each open call stores a
+    // new handle that only `open` receives. `decide` passes only live tokens
     // opened here with TOKEN_QUERY, and `name` holds `length` units.
     decide(
         index,
-        || open(|token| unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, false, token) }),
-        || open(|token| unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token) }),
-        || open(|token| unsafe { OpenProcessToken(process, TOKEN_QUERY, token) }),
+        || unsafe { open(|token| OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, false, token)) },
+        || unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) },
+        || unsafe { open(|token| OpenProcessToken(process, TOKEN_QUERY, token)) },
         |token, user| unsafe { read_user(**token, user) },
         |token| {
             query_full_name(|length, name| unsafe {
@@ -150,41 +151,46 @@ fn decide<'a, T>(
 
 /// Owns the token `query` opens. A success without a usable handle is an
 /// error, and never the one that means there is no token.
-fn open(query: impl FnOnce(&mut HANDLE) -> Result<()>) -> Result<Owned<HANDLE>> {
+///
+/// # Safety
+///
+/// If `query` succeeds, the handle it stores must be null,
+/// `INVALID_HANDLE_VALUE` or an open handle that `CloseHandle` may close and
+/// that nothing else owns or will close. Its ownership passes to the result.
+unsafe fn open(query: impl FnOnce(&mut HANDLE) -> Result<()>) -> Result<Owned<HANDLE>> {
     let mut token = HANDLE::default();
     query(&mut token)?;
     if token.is_invalid() {
         return Err(E_HANDLE.into());
     }
-    // SAFETY: the call just opened this handle for us and nothing else has it.
+    // SAFETY: `query` succeeded, so the caller passes on sole ownership.
     Ok(unsafe { Owned::new(token) })
 }
 
 /// Reads both users with `read` and compares them. False unless both reads
-/// succeed with valid and equal SIDs.
+/// succeed with valid and equal SIDs. The target is not read if the caller's
+/// SID is unusable. Equal users say nothing about access: their tokens may
+/// still differ in rights, restrictions and elevation.
 fn same_user<T>(caller: &T, target: &T, read: impl Fn(&T, &mut User) -> Option<u32>) -> bool {
     // Each header points into its own buffer, so neither moves once filled.
     let (mut caller_user, mut target_user) = (User::new(), User::new());
-    let Some(caller_bytes) = read(caller, &mut caller_user) else {
+    let bytes = read(caller, &mut caller_user);
+    let Some(caller) = bytes.and_then(|bytes| caller_user.sid(bytes)) else {
         return false;
     };
-    let Some(target_bytes) = read(target, &mut target_user) else {
+    let bytes = read(target, &mut target_user);
+    let Some(target) = bytes.and_then(|bytes| target_user.sid(bytes)) else {
         return false;
     };
-    let (Some(caller), Some(target)) =
-        (caller_user.sid(caller_bytes), target_user.sid(target_bytes))
-    else {
-        return false;
-    };
-    let caller = PSID(caller.as_ptr().cast_mut().cast());
-    let target = PSID(target.as_ptr().cast_mut().cast());
-    // SAFETY: each pointer comes from a live, aligned slice holding every
-    // subauthority its SID counts, and the calls only read them.
+    // SAFETY: both slices are whole valid SIDs, borrowed from buffers that
+    // outlive the call, which only reads them.
     unsafe {
-        IsValidSid(caller).as_bool()
-            && IsValidSid(target).as_bool()
-            && EqualSid(caller, target).is_ok()
+        EqualSid(
+            PSID(caller.as_ptr().cast_mut().cast()),
+            PSID(target.as_ptr().cast_mut().cast()),
+        )
     }
+    .is_ok()
 }
 
 /// Reads the user of `token` with one call and returns the reported size.
@@ -225,8 +231,9 @@ impl User {
     }
 
     /// The whole SID in a result of `bytes` bytes, if it lies after the
-    /// header and within that size. The header's pointer is only compared as
-    /// a number, never followed. `User.Attributes` has no meaning for a user.
+    /// header and within that size and Windows finds it valid. The header's
+    /// pointer is only compared as a number, never followed.
+    /// `User.Attributes` is ignored, as it is no part of the identity.
     fn sid(&self, bytes: u32) -> Option<&[u32]> {
         let tail = (bytes as usize).checked_sub(HEADER)?;
         if tail > size_of_val(&self.sid) {
@@ -247,7 +254,11 @@ impl User {
         if revision != 1 || !(1..=SUBAUTHORITIES).contains(&count) {
             return None;
         }
-        sid.get(..2 + count)
+        let sid = sid.get(..2 + count)?;
+        // SAFETY: the slice is live, aligned and holds every subauthority the
+        // SID counts, and the call only reads it.
+        let valid = unsafe { IsValidSid(PSID(sid.as_ptr().cast_mut().cast())) };
+        valid.as_bool().then_some(sid)
     }
 }
 
@@ -546,20 +557,21 @@ mod tests {
     fn different_or_invalid_users_stop_a_check_before_any_package_read() {
         let mut revision = sid(&[21, 1, 2, 3, 1001]);
         revision[0] = u32::from_ne_bytes([2, 5, 0, 0]);
-        for other in [sid(&[21, 1, 2, 3, 1002]), sid(&[21, 1, 2, 3]), revision] {
+        // An invalid caller stops the check before the target's user is read.
+        for (other, as_caller) in [
+            (sid(&[21, 1, 2, 3, 1002]), 5),
+            (sid(&[21, 1, 2, 3]), 5),
+            (sid(&[]), 4),
+            (revision, 4),
+        ] {
             for package in [Package::none(), Package::named(X64)] {
                 let mut scene = Scene::new(package);
                 scene.target_user = Some(other.clone());
                 scene.withheld_after(5);
                 std::mem::swap(&mut scene.caller_user, &mut scene.target_user);
-                scene.withheld_after(5);
+                scene.withheld_after(as_caller);
             }
         }
-        // Two users unusable in the same way are not equal.
-        let mut scene = Scene::new(Package::none());
-        scene.caller_user = Some(sid(&[]));
-        scene.target_user = Some(sid(&[]));
-        scene.withheld_after(5);
     }
 
     #[test]
@@ -628,14 +640,18 @@ mod tests {
     #[test]
     fn an_opened_token_needs_a_usable_handle() {
         for handle in [HANDLE::default(), INVALID_HANDLE_VALUE] {
-            let result = open(|token| {
-                *token = handle;
-                Ok(())
-            });
+            // SAFETY: neither value is an open handle.
+            let result = unsafe {
+                open(|token| {
+                    *token = handle;
+                    Ok(())
+                })
+            };
             // In particular not ERROR_NO_TOKEN, which would let a check go on.
             assert!(result.is_err_and(|error| error.code() == E_HANDLE));
         }
-        let result = open(|_| Err(ERROR_NO_TOKEN.to_hresult().into()));
+        // SAFETY: the query never succeeds.
+        let result = unsafe { open(|_| Err(ERROR_NO_TOKEN.to_hresult().into())) };
         assert!(result.is_err_and(|error| error.code() == ERROR_NO_TOKEN.to_hresult()));
     }
 
@@ -716,9 +732,10 @@ mod tests {
     #[test]
     #[ignore = "reads this process's own account and package identity, unelevated and unpackaged only"]
     fn own_unpackaged_process_has_no_package() {
-        // SAFETY: the pseudo-handle is always valid.
+        // SAFETY: the pseudo-handle is always valid, and on success the call
+        // stores a new token handle that only `open` receives.
         let token =
-            open(|token| unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token) })
+            unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) }
                 .expect("this process's token opens");
         let mut elevation = TOKEN_ELEVATION::default();
         let size = size_of::<TOKEN_ELEVATION>() as u32;
