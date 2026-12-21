@@ -439,25 +439,27 @@ impl Folder {
     }
 
     /// Reads the stamp of the file `name` through a handle without read
-    /// access to its data, closed at once. Only decides whether the file
-    /// needs a check.
+    /// access to its data, closed at once. Decides whether the file needs a
+    /// check, whose data handle must then show the same stamp.
     fn probe(&self, name: &str) -> Result<Stamp, Reason> {
         Stamp::read(&self.file(name, Open::Probe)?)
     }
 
     /// Checks the file `name` through one data handle, so the stamp,
     /// architecture and version details all come from the same file. The
-    /// folder is closed once the file is open.
-    fn inspect(self, name: &str) -> Result<Observation, Reason> {
+    /// folder is closed once the file is open. Fails as changed, before the
+    /// image is read, unless the data handle's first stamp equals `probe`.
+    fn inspect(self, name: &str, probe: Stamp) -> Result<Observation, Reason> {
         let file = self.file(name, Open::Data)?;
         drop(self);
-        observe(&file, |file| Stamp::read(file))
+        observe(&file, probe, |file| Stamp::read(file))
     }
 
-    /// Checks the file `name` like `inspect`. If `eligible`, its data handle
-    /// also asks to read the file's permissions, which are then assessed
-    /// through that handle once the file was read; otherwise, or if only an
-    /// ordinary data open was allowed, they are unknown.
+    /// Checks the file `name` like `inspect`, against `probe`. If `eligible`,
+    /// its data handle also asks to read the file's permissions, which are
+    /// then assessed through that handle only once the file was read and its
+    /// stamps matched; otherwise, or if only an ordinary data open was
+    /// allowed, they are unknown.
     ///
     /// If `replacement`, the replacement grants are assessed too, only if
     /// `eligible`. The folder is then kept open until the assessment if it
@@ -466,6 +468,7 @@ impl Folder {
     fn inspect_permissions(
         self,
         name: &str,
+        probe: Stamp,
         eligible: bool,
         replacement: bool,
     ) -> Result<(Observation, Permissions, Option<Replacement>), Reason> {
@@ -476,7 +479,7 @@ impl Folder {
         .map_err(|status| status_reason(status, Op::DataOpen))?;
         let folder = (eligible && replacement && self.readable).then_some(self);
         let file = File::from(handle);
-        let found = observe(&file, |file| Stamp::read(file))?;
+        let found = observe(&file, probe, |file| Stamp::read(file))?;
         // Only an eligible file has a readable handle, so nothing is read or
         // queried unless one of the two can be assessed.
         let (direct, replaced) = if readable || (eligible && replacement) {
@@ -553,7 +556,8 @@ pub enum Reason {
     Unreadable,
     Header,
     Unsupported,
-    /// The file ended early or its stamp changed while it was read.
+    /// The file ended early, its stamp changed while it was read, or the
+    /// file opened for reading was not stamped as the probe was.
     Changed,
     Unknown,
     /// The image name or a folder on its path could not be checked safely,
@@ -646,13 +650,20 @@ struct Observation {
     incomplete: bool,
 }
 
-/// Reads the stamp of `file`, its image, then its stamp again, failing if
-/// the two stamps differ.
+/// Reads the stamp of `file`, its image, then its stamp again. Fails as
+/// changed, before any of the image is read, if the first stamp differs in
+/// any part from `expected`, the probe stamp that missed the inventory, and
+/// after the read if the last stamp differs from the first. A failure to
+/// read either stamp is returned as it is.
 fn observe<F: Read + Seek>(
     mut file: F,
+    expected: Stamp,
     mut stamp: impl FnMut(&F) -> Result<Stamp, Reason>,
 ) -> Result<Observation, Reason> {
     let before = stamp(&file)?;
+    if before != expected {
+        return Err(Reason::Changed);
+    }
     let image = pe::read(&mut file, before.size).map_err(fault_reason)?;
     if stamp(&file)? != before {
         return Err(Reason::Changed);
@@ -869,13 +880,15 @@ struct Inventory {
 
 impl Inventory {
     /// Inspects a new or changed file and records it. Returns `Ok(None)` for
-    /// an unchanged repeat. The `probe` stamp only decides whether to inspect;
-    /// what is compared and recorded is the stamp of the file inspected, so a
-    /// file that turns out to be the one already recorded stays silent. When
-    /// the file cannot be inspected, returns why without recording anything,
-    /// so a passing failure never resets the path and a later sighting tries
-    /// again. Once full, tracked paths are still updated, but other paths are
-    /// only reported as uncached and never stored.
+    /// an unchanged repeat. The `probe` stamp decides whether to inspect;
+    /// what is compared and recorded is the stamp of the file inspected.
+    /// `check`'s inspection fails unless that stamp equals `probe`, which
+    /// missed, so the silent match below is only a defensive check of
+    /// whatever `inspect` returns. When the file cannot be inspected,
+    /// returns why without recording anything, so a passing failure never
+    /// resets the path and a later sighting tries again. Once full, tracked
+    /// paths are still updated, but other paths are only reported as
+    /// uncached and never stored.
     fn record(
         &mut self,
         path: &str,
@@ -889,6 +902,7 @@ impl Inventory {
         }
         let found = inspect()?;
         let tracked = match known {
+            // Defensive: not reached through `check`.
             Some(stamp) if stamp == found.stamp => return Ok(None),
             Some(_) => true,
             None => self.seen.len() < MAX_INVENTORY,
@@ -1135,9 +1149,11 @@ type Checked = (
 );
 
 /// Probes a local file and, if it is new or changed, inspects and records
-/// it, also assessing the permissions `assess` asks for. Every open, from
-/// the volume root to the last stamp, happens with cloud placeholders
-/// exposed, and the thread's mode is restored before returning.
+/// it, also assessing the permissions `assess` asks for. The inspection
+/// fails as changed, recording nothing, unless the data handle's first
+/// stamp equals the probe's in every part. Every open, from the volume root
+/// to the last stamp, happens with cloud placeholders exposed, and the
+/// thread's mode is restored before returning.
 fn check(
     target: &Target,
     inventory: &mut Inventory,
@@ -1150,13 +1166,13 @@ fn check(
     let name = target.file_name();
     if assess == Assess::Off {
         let probe = parent.probe(name)?;
-        let found = inventory.record(&target.path, probe, || parent.inspect(name))?;
+        let found = inventory.record(&target.path, probe, || parent.inspect(name, probe))?;
         return Ok(found.map(|(found, change)| (found, change, None, None)));
     }
     // The probe handle stays open until its stamp misses the inventory, so
     // that only then its volume is checked, and is closed before the data
-    // open. A probe hit reads no permissions; after a miss they can be read
-    // even if the final stamp comparison then finds the file unchanged.
+    // open. A probe hit reads no permissions; after a miss they are read only
+    // once the data handle's stamps matched the probe's.
     let probe = parent.file(name, Open::Probe)?;
     let stamp = Stamp::read(&probe)?;
     let (mut direct, mut replaced) = (None, None);
@@ -1164,7 +1180,7 @@ fn check(
         let eligible = permissions::local_disk(probe.as_handle());
         drop(probe);
         let (found, permissions, replacement) =
-            parent.inspect_permissions(name, eligible, assess == Assess::Both)?;
+            parent.inspect_permissions(name, stamp, eligible, assess == Assess::Both)?;
         (direct, replaced) = (Some(permissions), replacement);
         Ok(found)
     })?;
@@ -1182,7 +1198,7 @@ mod tests {
     use std::{
         fs::OpenOptions,
         io::{Cursor, SeekFrom},
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::OnceLock,
     };
     use windows::{
@@ -1472,11 +1488,13 @@ mod tests {
         target.parent(false)?.probe(target.file_name())
     }
 
-    /// Inspects a local file as the inspector does.
+    /// Probes and inspects a local file as the inspector does on a miss.
     fn inspect(path: &str) -> Result<Observation, Reason> {
         let target = target(path);
         let _exposed = Exposure::new().unwrap();
-        target.parent(false)?.inspect(target.file_name())
+        let parent = target.parent(false)?;
+        let probe = parent.probe(target.file_name())?;
+        parent.inspect(target.file_name(), probe)
     }
 
     #[test]
@@ -1606,7 +1624,8 @@ mod tests {
         std::fs::rename(&dir, &moved).unwrap();
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(&file, pe(0x14c, 0x80)).unwrap();
-        let found = parent.inspect(target.file_name()).unwrap();
+        let probe = parent.probe(target.file_name()).unwrap();
+        let found = parent.inspect(target.file_name(), probe).unwrap();
         assert_eq!(found.metadata.arch.as_deref(), Some("x64"));
         // A new walk finds the file now at the path.
         let found = inspect(name).unwrap();
@@ -1886,23 +1905,28 @@ mod tests {
         let parent = target.parent(true).unwrap();
         assert!(parent.readable);
         assert!(permissions::local_disk(parent.handle.as_handle()));
-        let (_, _, replacement) = parent.inspect_permissions(name, true, true).unwrap();
+        let probe = parent.probe(name).unwrap();
+        let (_, _, replacement) = parent.inspect_permissions(name, probe, true, true).unwrap();
         assert!(replacement.is_some());
         assert_eq!(permissions::READS.get(), reads + 2);
         // An ordinary folder, as after a refused upgrade, is never queried,
         // and the file's own result is kept.
         let parent = target.parent(false).unwrap();
         assert!(!parent.readable);
-        let (_, direct, replacement) = parent.inspect_permissions(name, true, true).unwrap();
+        let (_, direct, replacement) = parent.inspect_permissions(name, probe, true, true).unwrap();
         assert_eq!(replacement, Some(Replacement::Unknown));
         assert_eq!(permissions::READS.get(), reads + 3);
         let parent = target.parent(false).unwrap();
-        let (_, file_only, replacement) = parent.inspect_permissions(name, true, false).unwrap();
+        let (_, file_only, replacement) = parent
+            .inspect_permissions(name, probe, true, false)
+            .unwrap();
         assert_eq!((file_only, replacement), (direct, None));
         assert_eq!(permissions::READS.get(), reads + 4);
         // A file not on a local disk is read for neither.
         let parent = target.parent(true).unwrap();
-        let (_, direct, replacement) = parent.inspect_permissions(name, false, true).unwrap();
+        let (_, direct, replacement) = parent
+            .inspect_permissions(name, probe, false, true)
+            .unwrap();
         let unknown = (Permissions::Unknown, Some(Replacement::Unknown));
         assert_eq!((direct, replacement), unknown);
         assert_eq!(permissions::READS.get(), reads + 4);
@@ -2550,7 +2574,7 @@ mod tests {
         let image = pe(0x8664, 0x80);
         let len = image.len() as u64;
         let sized = |size| Stamp { size, ..stamp(1) };
-        let found = observe(Cursor::new(&image), |_| Ok(sized(len))).unwrap();
+        let found = observe(Cursor::new(&image), sized(len), |_| Ok(sized(len))).unwrap();
         assert_eq!(found.stamp, sized(len));
         assert!(found.incomplete);
         assert_eq!(found.metadata.arch.as_deref(), Some("x64"));
@@ -2560,31 +2584,192 @@ mod tests {
             usn: Some(2),
             ..sized(len)
         };
-        let mut stamps = [sized(len), moved].into_iter();
+        let first = sized(len);
+        let mut stamps = [first, moved].into_iter();
         assert_eq!(
-            observe(Cursor::new(&image), |_| Ok(stamps.next().unwrap())),
+            observe(Cursor::new(&image), first, |_| Ok(stamps.next().unwrap())),
             Err(Reason::Changed)
         );
+        let long = sized(len + 100);
         assert_eq!(
-            observe(Cursor::new(&image), |_| Ok(sized(len + 100))),
+            observe(Cursor::new(&image), long, |_| Ok(long)),
             Err(Reason::Changed)
         );
         // A file that becomes unsupported, or whose header is rejected, fails.
         let mut stamps = [Ok(sized(len)), Err(Reason::Unsupported)].into_iter();
         assert_eq!(
-            observe(Cursor::new(&image), |_| stamps.next().unwrap()),
+            observe(Cursor::new(&image), sized(len), |_| stamps.next().unwrap()),
             Err(Reason::Unsupported)
         );
         let mut text = image.clone();
         text[0] = b'X';
         assert_eq!(
-            observe(Cursor::new(&text), |_| Ok(sized(len))),
+            observe(Cursor::new(&text), sized(len), |_| Ok(sized(len))),
             Err(Reason::Header)
         );
     }
 
+    /// Observes, against `expected`, a file whose first stamp is `first` and
+    /// whose reads fail with access denied, a reason only reading the image
+    /// can return here.
+    fn first_stamp(expected: Stamp, first: Result<Stamp, Reason>) -> Result<Observation, Reason> {
+        let mut stamps = 0;
+        let found = observe(Failing(5), expected, |_| {
+            stamps += 1;
+            first
+        });
+        // No second stamp follows a failed or refused read.
+        assert_eq!(stamps, 1);
+        found
+    }
+
+    #[test]
+    fn a_first_stamp_unlike_the_probe_fails_before_the_image_is_read() {
+        // A valid size, so a matching stamp goes on to read the image.
+        let probe = stamp(1 << 20);
+        assert_eq!(first_stamp(probe, Ok(probe)), Err(Reason::AccessDenied));
+        // Any difference, including an ID, USN or journal gained or lost,
+        // fails as changed without reading the image.
+        let with = |change: fn(&mut Stamp)| {
+            let mut other = probe;
+            change(&mut other);
+            other
+        };
+        let differing = [
+            with(|s| s.size = 1),
+            with(|s| s.modified = 2),
+            with(|s| s.created = 2),
+            with(|s| s.file = Some((1, [2; 16]))),
+            with(|s| s.file = Some((2, [1; 16]))),
+            with(|s| s.usn = Some(2)),
+            with(|s| s.journal = Some(2)),
+            with(|s| s.file = None),
+            with(|s| s.usn = None),
+            with(|s| s.journal = None),
+        ];
+        for other in differing {
+            assert_eq!(first_stamp(probe, Ok(other)), Err(Reason::Changed));
+            assert_eq!(first_stamp(other, Ok(probe)), Err(Reason::Changed));
+        }
+        // Parts absent from both stamps are equal, as without file IDs or a
+        // change journal.
+        let weak = Stamp {
+            file: None,
+            usn: None,
+            journal: None,
+            ..probe
+        };
+        assert_eq!(first_stamp(weak, Ok(weak)), Err(Reason::AccessDenied));
+        // A first stamp that cannot be read keeps its own reason.
+        for reason in [Reason::Unsupported, Reason::NotFound, Reason::Unknown] {
+            assert_eq!(first_stamp(probe, Err(reason)), Err(reason));
+        }
+    }
+
+    #[test]
+    fn a_refused_permissions_open_falls_back_once_and_still_compares_stamps() {
+        let image = pe(0x8664, 0x80);
+        let probe = stamp(image.len() as u64);
+        let other = Stamp {
+            usn: Some(2),
+            ..probe
+        };
+        for (first, expected) in [(probe, Ok(probe)), (other, Err(Reason::Changed))] {
+            let mut kinds = Vec::new();
+            let mut results = [Err(STATUS_ACCESS_DENIED), Ok(Cursor::new(&image))].into_iter();
+            let (file, readable) =
+                open_upgraded(Some(Open::DataAndPermissions), Open::Data, |kind| {
+                    kinds.push(kind);
+                    results.next().unwrap()
+                })
+                .unwrap();
+            assert_eq!(kinds, [Open::DataAndPermissions, Open::Data]);
+            assert!(!readable);
+            assert_eq!(
+                observe(file, probe, |_| Ok(first)).map(|found| found.stamp),
+                expected
+            );
+        }
+    }
+
+    /// Replaces the file at `path` by renaming another over it, one byte
+    /// longer, so its stamp differs on any file system.
+    fn replace(path: &Path, bytes: &[u8]) {
+        let other = path.with_extension("new");
+        let mut longer = bytes.to_vec();
+        longer.push(0);
+        std::fs::write(&other, longer).unwrap();
+        std::fs::rename(&other, path).unwrap();
+    }
+
+    #[test]
+    fn a_file_replaced_after_its_probe_is_refused_in_every_assessment() {
+        let dir = scratch("replaced-after-probe");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.exe");
+        let image = pe(0x8664, 0x80);
+        let name = path.to_str().unwrap();
+        let target = target(name);
+        let file = target.file_name();
+        let _exposed = Exposure::new().unwrap();
+        // Full, file permissions and permissions assessments.
+        for (upgrade, assess) in [(false, None), (false, Some(false)), (true, Some(true))] {
+            let inspect = |parent: Folder, probe| match assess {
+                None => parent.inspect(file, probe),
+                Some(both) => parent
+                    .inspect_permissions(file, probe, true, both)
+                    .map(|(found, _, _)| found),
+            };
+            std::fs::write(&path, &image).unwrap();
+            let reads = permissions::READS.get();
+            let parent = target.parent(upgrade).unwrap();
+            let probe = parent.probe(file).unwrap();
+            replace(&path, &image);
+            assert_eq!(inspect(parent, probe), Err(Reason::Changed));
+            // No permissions are assessed for a refused file.
+            assert_eq!(permissions::READS.get(), reads);
+            // A later stable probe and inspection succeed.
+            let parent = target.parent(upgrade).unwrap();
+            let probe = parent.probe(file).unwrap();
+            assert_eq!(inspect(parent, probe).map(|found| found.stamp), Ok(probe));
+        }
+        drop(_exposed);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_mismatch_keeps_the_recorded_version() {
+        let image = pe(0x8664, 0x80);
+        let a = stamp(image.len() as u64);
+        let b = Stamp { usn: Some(2), ..a };
+        let image = &image;
+        let inspect = |probe, first| move || observe(Cursor::new(image), probe, |_| Ok(first));
+        let mut inventory = Inventory::default();
+        let (_, change) = inventory.record("a", a, inspect(a, a)).unwrap().unwrap();
+        assert_eq!(change, Change::New);
+        // Recorded A, probe B, data A is refused, and A is kept.
+        assert_eq!(
+            inventory.record("a", b, inspect(b, a)),
+            Err(Reason::Changed)
+        );
+        // A stable A stays quiet; a stable B is reported once.
+        assert_eq!(inventory.record("a", a, || unreachable!()), Ok(None));
+        let (_, change) = inventory.record("a", b, inspect(b, b)).unwrap().unwrap();
+        assert_eq!(
+            change,
+            Change::Changed {
+                old: None,
+                new: None
+            }
+        );
+        assert_eq!(inventory.record("a", b, || unreachable!()), Ok(None));
+    }
+
     #[test]
     fn records_the_stamp_of_the_file_read_not_the_probe() {
+        // Defensive, inventory only: `check` refuses an inspection whose
+        // stamp differs from the probe's, so it never passes these.
         let mut inventory = Inventory::default();
         // The name led to another file by the time it was opened: that file is recorded.
         let (found, change) = inventory
@@ -2593,7 +2778,8 @@ mod tests {
             .unwrap();
         assert_eq!((found.stamp, change), (stamp(2), Change::New));
         assert_eq!(inventory.record("a", stamp(2), || unreachable!()), Ok(None));
-        // A probe that differs, followed by a read of the recorded file, stays silent.
+        // A probe that differs, followed by a read of the recorded file,
+        // stays silent in the inventory alone.
         assert_eq!(
             inventory.record("a", stamp(1), || checked(stamp(2), version("2"))),
             Ok(None)
@@ -2685,7 +2871,8 @@ mod tests {
         std::fs::rename(&path, &moved).unwrap();
         std::fs::write(&path, "replacement").unwrap();
         // The rename moves the USN but not the file ID.
-        let found = observe(&held, |file| Stamp::read(file)).unwrap();
+        let current = Stamp::read(&held).unwrap();
+        let found = observe(&held, current, |file| Stamp::read(file)).unwrap();
         assert_eq!(
             (found.stamp.file, found.stamp.size),
             (before.file, before.size)
