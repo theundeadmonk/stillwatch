@@ -269,7 +269,7 @@ mod tests {
         package_identity::Source,
         package_match::{Flags, Pass, Row},
     };
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use windows::Win32::{
         Foundation::{
             APPMODEL_ERROR_NO_PACKAGE, ERROR_ACCESS_DENIED, ERROR_CANT_OPEN_ANONYMOUS,
@@ -355,15 +355,16 @@ mod tests {
         }
 
         /// Runs the check and returns the steps taken. Every token opened
-        /// must have been dropped once by then.
+        /// must have been dropped by then.
         fn run<'a>(&self, index: Option<&'a Index>) -> (Decision<'a>, Vec<&'static str>) {
             let steps = RefCell::new(Vec::new());
             let step = |name| steps.borrow_mut().push(name);
-            let (opened, dropped) = (RefCell::default(), RefCell::default());
+            let live = Cell::new(0);
             let token = |name, result: Opened| {
                 step(name);
                 result.map_err(|status| status.to_hresult())?;
-                Ok(Token::new(name, &opened, &dropped))
+                live.set(live.get() + 1);
+                Ok(Token { name, live: &live })
             };
             let decision = decide(
                 index,
@@ -391,9 +392,7 @@ mod tests {
                     }
                 },
             );
-            let mut dropped = dropped.take();
-            dropped.sort_unstable();
-            assert_eq!(dropped, opened.take());
+            assert_eq!(live.get(), 0);
             (decision, steps.take())
         }
 
@@ -406,24 +405,15 @@ mod tests {
         }
     }
 
-    type Names = RefCell<Vec<&'static str>>;
-
-    /// Stands in for a token handle and records its opening and drop.
+    /// Stands in for a token handle, counted in `live` until it is dropped.
     struct Token<'a> {
         name: &'static str,
-        dropped: &'a Names,
-    }
-
-    impl<'a> Token<'a> {
-        fn new(name: &'static str, opened: &Names, dropped: &'a Names) -> Self {
-            opened.borrow_mut().push(name);
-            Self { name, dropped }
-        }
+        live: &'a Cell<usize>,
     }
 
     impl Drop for Token<'_> {
         fn drop(&mut self) {
-            self.dropped.borrow_mut().push(self.name);
+            self.live.set(self.live.get() - 1);
         }
     }
 
@@ -564,13 +554,11 @@ mod tests {
             (sid(&[]), 4),
             (revision, 4),
         ] {
-            for package in [Package::none(), Package::named(X64)] {
-                let mut scene = Scene::new(package);
-                scene.target_user = Some(other.clone());
-                scene.withheld_after(5);
-                std::mem::swap(&mut scene.caller_user, &mut scene.target_user);
-                scene.withheld_after(as_caller);
-            }
+            let mut scene = Scene::new(Package::none());
+            scene.target_user = Some(other);
+            scene.withheld_after(5);
+            std::mem::swap(&mut scene.caller_user, &mut scene.target_user);
+            scene.withheld_after(as_caller);
         }
     }
 

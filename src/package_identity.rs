@@ -69,7 +69,8 @@ impl FullName {
 pub enum Outcome {
     /// A nonempty, terminated name that Windows accepts as a full name.
     Present(FullName),
-    /// `GetPackageFullName` returned `APPMODEL_ERROR_NO_PACKAGE`.
+    /// `GetPackageFullName`, or its token counterpart, returned
+    /// `APPMODEL_ERROR_NO_PACKAGE`.
     NoPackage,
     /// A supported start event carried an empty name.
     EmptyEvent,
