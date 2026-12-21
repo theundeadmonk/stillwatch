@@ -1694,6 +1694,32 @@ mod tests {
         assert_eq!(clean(&"x".repeat(1000)).unwrap().len(), MAX_TEXT);
     }
 
+    /// Reads the version resource of the built executable named by
+    /// `STILLWATCH_VERSION_CHECK_EXE`, an absolute path, without running it.
+    /// Run through `scripts/check-version.ps1`, which sets it.
+    #[test]
+    #[ignore = "needs STILLWATCH_VERSION_CHECK_EXE; run by scripts/check-version.ps1"]
+    fn built_executable_has_package_version() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("STILLWATCH_VERSION_CHECK_EXE")
+                .expect("STILLWATCH_VERSION_CHECK_EXE must name the executable to check"),
+        );
+        assert!(path.is_absolute(), "{} is not absolute", path.display());
+        let file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let image = read(file, len).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            image.version,
+            Some(Version {
+                product: Some("Stillwatch".into()),
+                company: None,
+                product_version: Some(version.into()),
+                file_version: Some(version.into()),
+            })
+        );
+    }
+
     mod classifier_tests {
         use super::*;
         use crate::pe::classifier::{

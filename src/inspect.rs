@@ -2041,10 +2041,10 @@ mod tests {
     }
 
     #[test]
-    fn reads_architecture_of_unversioned_image() {
+    fn reads_architecture_and_version_of_own_image() {
         let exe = std::env::current_exe().unwrap();
         let found = inspect(exe.to_str().unwrap()).unwrap();
-        // An image without a version resource is a complete check.
+        // Test builds embed the same version resource as stillwatch.exe.
         assert!(!found.incomplete);
         let metadata = found.metadata;
         let expected = if cfg!(target_arch = "x86_64") {
@@ -2056,7 +2056,10 @@ mod tests {
         };
         assert_eq!(metadata.arch.as_deref(), Some(expected));
         assert_eq!(metadata.company, None);
-        assert_eq!(metadata.product, None);
+        assert_eq!(metadata.product.as_deref(), Some("Stillwatch"));
+        let version = Some(env!("CARGO_PKG_VERSION"));
+        assert_eq!(metadata.product_version.as_deref(), version);
+        assert_eq!(metadata.file_version.as_deref(), version);
     }
 
     /// A path in a temp folder this test process created and alone owns, so
