@@ -44,8 +44,9 @@ const VERSIONS: RangeInclusive<u8> = 2..=4;
 const UNITS: usize = 128;
 /// Accepted sizes in bytes of the event field, including the terminator.
 const FIELD_BYTES: RangeInclusive<u32> = 2..=(UNITS * 2) as u32;
-/// Fills storage before each call, so units a call did not write are never
-/// read as a terminator and never decode.
+/// Fills storage before each call, so a unit a call did not write can never
+/// act as the terminator. It is not NUL, though it can still decode as part
+/// of a surrogate pair.
 const SENTINEL: u16 = 0xDC00;
 
 /// Where an identity was read.
@@ -124,9 +125,13 @@ fn startup(query: impl FnOnce(&mut u32, &mut [u16; UNITS]) -> WIN32_ERROR) -> Id
 ///
 /// # Safety
 ///
-/// `event` must be a record ETW delivered whose payload and extended data
-/// stay live and unchanged for the call, as during its event callback.
-/// Nothing borrowed from it outlives the call.
+/// `event` must be a valid reference. If its header names a supported start
+/// event, the record must be complete and well formed for TDH, conforming to
+/// the matching schema, with all data it references (payload, extended data)
+/// valid and unchanged for the call: a record during its real ETW callback,
+/// or equivalently well-formed generated data. For any other header only the
+/// header is read; the payload is not touched and TDH is not called. Nothing
+/// borrowed from the record outlives the call.
 pub unsafe fn from_event(event: &EVENT_RECORD) -> Identity {
     let field = [PROPERTY_DATA_DESCRIPTOR {
         PropertyName: w!("PackageFullName").as_ptr() as u64,
@@ -355,6 +360,8 @@ mod tests {
                 EventHeader: *header,
                 ..Default::default()
             };
+            // SAFETY: every header here is unsupported, so only the header
+            // is read; the empty payload is never touched and TDH is not called.
             let identity = unsafe { from_event(&record) };
             assert_eq!(identity.source, Source::Event);
             assert!(matches!(identity.outcome, Outcome::Unavailable));
