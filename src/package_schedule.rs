@@ -83,14 +83,14 @@ enum State {
         until: u64,
     },
     Pending(Batch),
-    Stopped,
 }
 
 /// Paces attempts for one owner. Each takes two demands and starts at least
 /// `cooldown` ticks after the previous one completed.
 pub struct Schedule {
     policy: Policy,
-    state: State,
+    /// `None` once stopped.
+    state: Option<State>,
     last: Sample,
     /// The earliest tick the previous attempt lets another one start.
     earliest: u64,
@@ -111,7 +111,7 @@ impl Schedule {
         let valid = pair > 0 && quiet > 0 && quiet < lifetime && cooldown > 0 && cooldown <= cap;
         valid.then_some(Self {
             policy,
-            state: State::Empty,
+            state: Some(State::Empty),
             last: Sample {
                 tick: 0,
                 changes: 0,
@@ -123,7 +123,7 @@ impl Schedule {
 
     /// Stops the schedule for good.
     pub fn stop(&mut self) {
-        self.state = State::Stopped;
+        self.state = None;
     }
 
     /// Takes one step at `sample`, calling `attempt` at most once and only
@@ -136,18 +136,14 @@ impl Schedule {
         sample: Option<Sample>,
         attempt: impl FnOnce() -> (Option<Sample>, Outcome),
     ) -> Next {
-        // Stays stopped unless the step completes.
-        let state = mem::replace(&mut self.state, State::Stopped);
-        match self.advance(state, event, sample, attempt) {
-            Some(state) => {
-                let next = match &state {
-                    State::Empty | State::Interested { .. } => Next::Idle,
-                    State::Pending(batch) => Next::WakeAt(batch.due),
-                    State::Stopped => Next::Stopped,
-                };
-                self.state = state;
-                next
-            }
+        // Taking the state keeps the schedule stopped if `attempt` panics.
+        self.state = self
+            .state
+            .take()
+            .and_then(|state| self.advance(state, event, sample, attempt));
+        match &self.state {
+            Some(State::Empty | State::Interested { .. }) => Next::Idle,
+            Some(State::Pending(batch)) => Next::WakeAt(batch.due),
             None => Next::Stopped,
         }
     }
@@ -160,9 +156,6 @@ impl Schedule {
         sample: Option<Sample>,
         attempt: impl FnOnce() -> (Option<Sample>, Outcome),
     ) -> Option<State> {
-        if matches!(state, State::Stopped) {
-            return None;
-        }
         let Sample { tick, changes } = self.accept(sample)?;
         let state = match state {
             State::Interested { until } if tick >= until => State::Empty,
@@ -390,8 +383,7 @@ mod tests {
             // A demand on that tick is the first of a new pair.
             let mut demanded = schedule(POLICY);
             assert_eq!(pair(&mut demanded, 0, 0), WakeAt(10));
-            assert_eq!(rest(&mut demanded, Demand, at(tick, 0)), Idle);
-            assert_eq!(rest(&mut demanded, Demand, at(tick, 0)), WakeAt(tick + 10));
+            assert_eq!(pair(&mut demanded, tick, 0), WakeAt(tick + 10));
         }
     }
 
@@ -467,10 +459,11 @@ mod tests {
                 Idle,
                 "step {step}"
             );
-            // Nothing retries by itself, even once the wait is over.
+            // Nothing retries by itself.
             assert_eq!(rest(&mut schedule, Wake, end), Idle);
             due = tick + wait;
         }
+        // Not even once the wait is over.
         assert_eq!(rest(&mut schedule, Wake, at(due, changes)), Idle);
         assert_eq!(
             pair(&mut schedule, due, changes),
