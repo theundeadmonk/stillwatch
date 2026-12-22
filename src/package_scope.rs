@@ -67,6 +67,32 @@ pub enum Decision<'a> {
     Withheld,
 }
 
+/// What one check established, for `Gate::correlate`. `Decision` is the
+/// coarser public form. It does not implement `Debug` either.
+pub(super) enum Detail<'a> {
+    /// The thread may be impersonating, or this process's own token or user
+    /// could not be read. This says nothing about the target.
+    CallerUncertain,
+    /// The target's account or package identity was refused, unreadable or
+    /// inconsistent, or there was no pass.
+    Withheld,
+    /// As `Decision::NoPackage`.
+    NoPackage,
+    /// The accounts matched and both identity reads gave the same name. This
+    /// is that name's one lookup in the pass.
+    Found(Finding<'a>),
+}
+
+impl<'a> From<Detail<'a>> for Decision<'a> {
+    fn from(detail: Detail<'a>) -> Self {
+        match detail {
+            Detail::Found(Finding::Unique(entry)) => Self::Eligible(entry),
+            Detail::NoPackage => Self::NoPackage,
+            Detail::Found(_) | Detail::Withheld | Detail::CallerUncertain => Self::Withheld,
+        }
+    }
+}
+
 /// Checks the process behind `process` once against `index`, a pass its
 /// supplier asserts is timely and for this process's own account. `None`
 /// means there is no such pass. An `Index` cannot prove either property.
@@ -80,6 +106,17 @@ pub enum Decision<'a> {
 /// `PROCESS_QUERY_LIMITED_INFORMATION` that stays open for the call. It is
 /// borrowed and never closed.
 pub unsafe fn check(process: HANDLE, index: Option<&Index>) -> Decision<'_> {
+    // SAFETY: the caller keeps the same promise.
+    unsafe { check_detail(process, index) }.into()
+}
+
+/// As `check`, but keeps doubt about the caller apart from a refused target,
+/// and a verified name's lookup apart from both.
+///
+/// # Safety
+///
+/// As for `check`.
+pub(super) unsafe fn check_detail(process: HANDLE, index: Option<&Index>) -> Detail<'_> {
     // SAFETY: the caller keeps `process` valid, and the current process
     // pseudo-handle always is. On success each open call stores a new
     // handle that only `open` receives. `decide` passes only live tokens
@@ -109,40 +146,39 @@ fn decide<'a, T>(
     user: impl Fn(&T, &mut User) -> Option<u32>,
     token_package: impl FnOnce(&T) -> Outcome,
     process_package: impl FnOnce() -> Identity,
-) -> Decision<'a> {
+) -> Detail<'a> {
     let Some(index) = index else {
-        return Decision::Withheld;
+        return Detail::Withheld;
     };
     if !no_thread_token(thread()) {
-        return Decision::Withheld;
+        return Detail::CallerUncertain;
     }
     let Ok(caller) = caller() else {
-        return Decision::Withheld;
+        return Detail::CallerUncertain;
     };
     let Ok(target) = target() else {
-        return Decision::Withheld;
+        return Detail::Withheld;
     };
-    if !same_user(&caller, &target, user) {
-        return Decision::Withheld;
+    match same_user(&caller, &target, user) {
+        Some(true) => {}
+        Some(false) => return Detail::Withheld,
+        None => return Detail::CallerUncertain,
     }
     let token_package = token_package(&target);
     if !matches!(token_package, Outcome::Present(_) | Outcome::NoPackage) {
-        return Decision::Withheld;
+        return Detail::Withheld;
     }
     let identity = process_package();
     match (&token_package, &identity.outcome) {
-        (Outcome::NoPackage, Outcome::NoPackage) => Decision::NoPackage,
+        (Outcome::NoPackage, Outcome::NoPackage) => Detail::NoPackage,
         (Outcome::Present(token), Outcome::Present(process))
             if token.as_str().is_ascii()
                 && process.as_str().is_ascii()
                 && token.as_str().eq_ignore_ascii_case(process.as_str()) =>
         {
-            match index.find(&identity).finding {
-                Finding::Unique(entry) => Decision::Eligible(entry),
-                _ => Decision::Withheld,
-            }
+            Detail::Found(index.find(&identity).finding)
         }
-        _ => Decision::Withheld,
+        _ => Detail::Withheld,
     }
 }
 
@@ -208,30 +244,32 @@ unsafe fn open(query: impl FnOnce(&mut HANDLE) -> Result<()>) -> Result<Owned<HA
     Ok(unsafe { Owned::new(token) })
 }
 
-/// Reads both users with `read` and compares them. False unless both reads
-/// succeed with valid and equal SIDs. The target is not read if the caller's
-/// SID is unusable. Equal users say nothing about access: their tokens may
-/// still differ in rights, restrictions and elevation.
-fn same_user<T>(caller: &T, target: &T, read: impl Fn(&T, &mut User) -> Option<u32>) -> bool {
+/// Reads both users with `read` and compares them. `None` if the caller's SID
+/// is unusable, and then the target is not read. Otherwise true only if the
+/// target's SID is valid and equal. Equal users say nothing about access:
+/// their tokens may still differ in rights, restrictions and elevation.
+fn same_user<T>(
+    caller: &T,
+    target: &T,
+    read: impl Fn(&T, &mut User) -> Option<u32>,
+) -> Option<bool> {
     // Each header points into its own buffer, so neither moves once filled.
     let (mut caller_user, mut target_user) = (User::new(), User::new());
     let bytes = read(caller, &mut caller_user);
-    let Some(caller) = bytes.and_then(|bytes| caller_user.sid(bytes)) else {
-        return false;
-    };
+    let caller = bytes.and_then(|bytes| caller_user.sid(bytes))?;
     let bytes = read(target, &mut target_user);
     let Some(target) = bytes.and_then(|bytes| target_user.sid(bytes)) else {
-        return false;
+        return Some(false);
     };
     // SAFETY: both slices are whole valid SIDs, borrowed from buffers that
     // outlive the call, which only reads them.
-    unsafe {
+    let equal = unsafe {
         EqualSid(
             PSID(caller.as_ptr().cast_mut().cast()),
             PSID(target.as_ptr().cast_mut().cast()),
         )
-    }
-    .is_ok()
+    };
+    Some(equal.is_ok())
 }
 
 /// Reads the user of `token` with one call and returns the reported size.
@@ -394,9 +432,14 @@ mod tests {
             }
         }
 
+        fn run<'a>(&self, index: Option<&'a Index>) -> (Decision<'a>, Vec<&'static str>) {
+            let (detail, steps) = self.detail(index);
+            (detail.into(), steps)
+        }
+
         /// Runs the check and returns the steps taken. Every token opened
         /// must have been dropped by then.
-        fn run<'a>(&self, index: Option<&'a Index>) -> (Decision<'a>, Vec<&'static str>) {
+        fn detail<'a>(&self, index: Option<&'a Index>) -> (Detail<'a>, Vec<&'static str>) {
             let steps = RefCell::new(Vec::new());
             let step = |name| steps.borrow_mut().push(name);
             let live = Cell::new(0);
@@ -406,7 +449,7 @@ mod tests {
                 live.set(live.get() + 1);
                 Ok(Token { name, live: &live })
             };
-            let decision = decide(
+            let detail = decide(
                 index,
                 || token("thread", self.thread),
                 || token("caller", self.caller),
@@ -433,15 +476,21 @@ mod tests {
                 },
             );
             assert_eq!(live.get(), 0);
-            (decision, steps.take())
+            (detail, steps.take())
         }
 
-        /// Requires a withheld decision after exactly the first `steps` steps.
+        /// Requires a withheld decision after exactly the first `steps` steps,
+        /// put down to the caller only if the last one was about the caller.
         fn withheld_after(&self, steps: usize) {
             let index = index(Pass::Finished, &[X64]);
-            let (decision, taken) = self.run(Some(&index));
-            assert_eq!(kind(&decision), "withheld");
+            let (detail, taken) = self.detail(Some(&index));
             assert_eq!(taken, ALL[..steps]);
+            let expected = match ALL[steps - 1] {
+                "thread" | "caller" | "caller user" => "caller uncertain",
+                _ => "withheld",
+            };
+            assert_eq!(detail_kind(&detail), expected);
+            assert_eq!(kind(&detail.into()), "withheld");
         }
     }
 
@@ -498,6 +547,19 @@ mod tests {
         }
     }
 
+    fn detail_kind(detail: &Detail) -> &'static str {
+        match detail {
+            Detail::CallerUncertain => "caller uncertain",
+            Detail::Withheld => "withheld",
+            Detail::NoPackage => "no package",
+            Detail::Found(Finding::Unique(_)) => "unique",
+            Detail::Found(Finding::Ambiguous) => "ambiguous",
+            Detail::Found(Finding::NotListed) => "not listed",
+            Detail::Found(Finding::Incomplete) => "incomplete",
+            Detail::Found(_) => "found without a name",
+        }
+    }
+
     #[test]
     fn one_listed_name_read_twice_is_eligible_as_listed() {
         let upper = X64.to_ascii_uppercase();
@@ -528,25 +590,31 @@ mod tests {
             index(Pass::Interrupted, &[X64]),
             index(Pass::Finished, &[X64, "unusable"]),
         ] {
-            for (package, expected) in [
-                (Package::none(), "no package"),
-                (Package::named(X64), "withheld"),
+            for (package, expected, detailed) in [
+                (Package::none(), "no package", "no package"),
+                (Package::named(X64), "withheld", "incomplete"),
             ] {
-                let (decision, steps) = Scene::new(package).run(Some(&index));
-                assert_eq!(kind(&decision), expected);
+                let (detail, steps) = Scene::new(package).detail(Some(&index));
                 assert_eq!(steps, ALL);
+                assert_eq!(detail_kind(&detail), detailed);
+                assert_eq!(kind(&detail.into()), expected);
             }
         }
     }
 
     #[test]
-    fn unlisted_and_repeated_names_are_withheld() {
+    fn unlisted_and_repeated_names_are_withheld_and_told_apart_only_in_detail() {
         let upper = X64.to_ascii_uppercase();
-        for names in [&[][..], &[X86, NEWER], &[X64, &upper]] {
+        for (names, expected) in [
+            (&[][..], "not listed"),
+            (&[X86, NEWER], "not listed"),
+            (&[X64, &upper], "ambiguous"),
+        ] {
             let index = index(Pass::Finished, names);
-            let (decision, steps) = Scene::new(Package::named(X64)).run(Some(&index));
-            assert_eq!(kind(&decision), "withheld");
+            let (detail, steps) = Scene::new(Package::named(X64)).detail(Some(&index));
             assert_eq!(steps, ALL);
+            assert_eq!(detail_kind(&detail), expected);
+            assert_eq!(kind(&detail.into()), "withheld");
         }
     }
 
@@ -636,9 +704,10 @@ mod tests {
         ] {
             let mut scene = Scene::new(token);
             scene.process_package = process;
-            let (decision, steps) = scene.run(Some(&index));
-            assert_eq!(kind(&decision), "withheld");
+            let (detail, steps) = scene.detail(Some(&index));
             assert_eq!(steps, ALL);
+            assert_eq!(detail_kind(&detail), "withheld");
+            assert_eq!(kind(&detail.into()), "withheld");
         }
     }
 
@@ -691,15 +760,17 @@ mod tests {
             same_user(&a, &b, |(offset, sid), user| Some(fill(user, *offset, sid)))
         };
         let user = sid(&[21, 1, 2, 3, 1001]);
-        assert!(same((0, &user), (0, &user)));
-        assert!(same((0, &user), (3, &user)));
-        assert!(!same((0, &user), (0, &sid(&[21, 1, 2, 3, 1002]))));
+        assert_eq!(same((0, &user), (0, &user)), Some(true));
+        assert_eq!(same((0, &user), (3, &user)), Some(true));
+        let other = sid(&[21, 1, 2, 3, 1002]);
+        assert_eq!(same((0, &user), (0, &other)), Some(false));
 
         let mut subauthorities: Vec<u32> = (1..=15).collect();
         let longest = sid(&subauthorities);
         subauthorities[14] += 1;
-        assert!(same((0, &longest), (0, &longest)));
-        assert!(!same((0, &longest), (0, &sid(&subauthorities))));
+        assert_eq!(same((0, &longest), (0, &longest)), Some(true));
+        let other = sid(&subauthorities);
+        assert_eq!(same((0, &longest), (0, &other)), Some(false));
     }
 
     #[test]

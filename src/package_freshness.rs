@@ -1,9 +1,11 @@
 //! Deciding whether one earlier pass of package records may still answer a
-//! membership question.
+//! question about one package name or one running process.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`
-//! and nothing in the monitor, the commands or the output uses it. It reads
-//! no packages, accounts or system clock and subscribes to nothing.
+//! and nothing in the monitor, the commands or the output uses it. It lists
+//! no packages, reads no system clock and subscribes to nothing. Only
+//! `Gate::correlate` reads accounts and a process's package identity, through
+//! `package_scope`, and only its unique result identifies a package.
 //!
 //! One gate models one stable, non-impersonating caller and one fully
 //! established subscription. Its owner must stop it when either ends or is in
@@ -14,7 +16,8 @@
 
 use super::{
     package_identity::Identity,
-    package_match::{Finding, Index},
+    package_match::{Evidence, Finding, Index},
+    package_scope::{Detail, check_detail},
 };
 use std::{
     marker::PhantomData,
@@ -23,6 +26,7 @@ use std::{
         atomic::{AtomicU64, Ordering::SeqCst},
     },
 };
+use windows::Win32::Foundation::HANDLE;
 
 /// The generation of a permanently stopped gate.
 const STOPPED: u64 = u64::MAX;
@@ -45,6 +49,25 @@ pub enum Answer {
     /// The pass is usable but the observation has no usable name. The caller's
     /// own observation says why.
     Unmatchable,
+}
+
+/// What the stored pass says about one process checked against this caller's
+/// account. It does not implement `Debug`, as a unique result holds a name.
+pub enum Correlation {
+    /// Both identity reads gave one name, which the pass lists exactly once.
+    /// All of the evidence is from that row, and only versions that agree
+    /// come with a number. That is a package version, never a file's.
+    Unique(Evidence),
+    /// The pass lists the verified name more than once.
+    Ambiguous,
+    /// The pass does not list the verified name, which does not make the
+    /// process unpackaged.
+    NotListed,
+    /// Both identity reads explicitly reported no package.
+    NoPackage,
+    /// Anything else about the target, with no reason given, as it could
+    /// describe another account.
+    Withheld,
 }
 
 /// Invalidates one gate's passes from any thread, without a lock. It holds
@@ -136,12 +159,7 @@ impl<C: FnMut() -> Option<u64>> Gate<C> {
     /// Looks `identity` up in the stored pass, which must be usable both
     /// before and after. Any rejection discards the pass.
     pub fn lookup(&mut self, identity: &Identity) -> Result<Answer, Rejection> {
-        // Put back only once the answer is accepted.
-        let view = self.view.take();
-        self.signal.generation()?;
-        let view = view.ok_or(Rejection::Unavailable)?;
-        self.check(view.start, view.generation)?;
-        let answer = match view.index.find(identity).finding {
+        self.answer(|index| match index.find(identity).finding {
             Finding::Unique(_) => Ok(Answer::Unique),
             Finding::Ambiguous => Ok(Answer::Ambiguous),
             Finding::NotListed => Ok(Answer::NotListed),
@@ -150,7 +168,68 @@ impl<C: FnMut() -> Option<u64>> Gate<C> {
             }
             // Never stored, so not expected.
             Finding::Incomplete => Err(Rejection::Unavailable),
-        };
+        })
+    }
+
+    /// Checks the process behind `process` once against the stored pass, which
+    /// must be usable both before and after. Without a usable pass nothing is
+    /// read about the process or the caller. Any rejection discards the pass.
+    /// Doubt about the caller's own identity also stops the gate, while a
+    /// refused target does neither.
+    ///
+    /// The pass must list the account of this process's primary token, which
+    /// this cannot verify. Neither the clock nor the caller may change the
+    /// thread's identity during the call.
+    ///
+    /// # Safety
+    ///
+    /// `process` must be a valid process handle opened with at least
+    /// `PROCESS_QUERY_LIMITED_INFORMATION` that stays open for the call. It is
+    /// borrowed and never closed.
+    pub unsafe fn correlate(&mut self, process: HANDLE) -> Result<Correlation, Rejection> {
+        // SAFETY: the caller keeps the same promise.
+        self.correlate_with(|index| unsafe { check_detail(process, Some(index)) })
+    }
+
+    /// `correlate` with the check itself supplied, so tests can script it.
+    fn correlate_with(
+        &mut self,
+        check: impl for<'a> FnOnce(&'a Index) -> Detail<'a>,
+    ) -> Result<Correlation, Rejection> {
+        self.answer(|index| match check(index) {
+            Detail::CallerUncertain => Err(Rejection::Stopped),
+            Detail::Withheld => Ok(Correlation::Withheld),
+            Detail::NoPackage => Ok(Correlation::NoPackage),
+            Detail::Found(Finding::Unique(entry)) => Ok(Correlation::Unique(entry.evidence())),
+            Detail::Found(Finding::Ambiguous) => Ok(Correlation::Ambiguous),
+            Detail::Found(Finding::NotListed) => Ok(Correlation::NotListed),
+            // A verified name in a stored pass has no other finding.
+            Detail::Found(
+                Finding::Incomplete
+                | Finding::NoPackage
+                | Finding::EmptyEvent
+                | Finding::Unavailable
+                | Finding::Invalid,
+            ) => Err(Rejection::Unavailable),
+        })
+    }
+
+    /// Runs `evaluate` on the stored pass, which must be usable both before
+    /// and after. The answer cannot borrow from the pass. Any rejection or
+    /// panic discards the pass, and `Stopped` from `evaluate` stops the gate.
+    fn answer<T>(
+        &mut self,
+        evaluate: impl FnOnce(&Index) -> Result<T, Rejection>,
+    ) -> Result<T, Rejection> {
+        // Put back only once the answer is accepted.
+        let view = self.view.take();
+        self.signal.generation()?;
+        let view = view.ok_or(Rejection::Unavailable)?;
+        self.check(view.start, view.generation)?;
+        let answer = evaluate(&view.index);
+        if matches!(answer, Err(Rejection::Stopped)) {
+            self.signal.stop();
+        }
         self.check(view.start, view.generation)?;
         let answer = answer?;
         self.view = Some(view);
@@ -187,8 +266,9 @@ impl<C: FnMut() -> Option<u64>> Gate<C> {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::package_identity::{Outcome, Source, full_name},
-        super::package_match::Pass,
+        super::package_identity::{Outcome, Source, Version, full_name},
+        super::package_match::{Pass, VersionCheck},
+        super::package_scope::require_unelevated,
         Answer::*,
         Rejection::*,
         *,
@@ -197,9 +277,14 @@ mod tests {
         cell::{Cell, RefCell},
         collections::VecDeque,
         mem::discriminant,
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
         rc::Rc,
         sync::Barrier,
         thread,
+    };
+    use windows::{
+        Win32::System::Threading::{GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        core::Owned,
     };
 
     const X64: &str = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe";
@@ -241,20 +326,22 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Supply<'a> {
         Clean(&'a [&'a str]),
+        /// One name and its listed version.
+        Versioned(&'a str, Version),
         Failed,
         Incomplete,
     }
     use Supply::*;
 
     /// Reads a new generated pass through the matcher's own reader.
-    fn read(names: &[&str]) -> Option<Index> {
+    fn read(names: &[&str], version: Option<Version>) -> Option<Index> {
         let taken = Cell::new(0);
         Index::read(
             || Some(taken.get() < names.len()),
             || {
                 let name = names[taken.replace(taken.get() + 1)];
                 let name = name.encode_utf16().collect::<Vec<_>>();
-                Some((name, None, [Some(false); 4]))
+                Some((name, version, [Some(false); 4]))
             },
         )
     }
@@ -269,6 +356,37 @@ mod tests {
     fn present(name: &str) -> Identity {
         let field: Vec<u16> = name.encode_utf16().chain([0]).collect();
         identity(Outcome::Present(full_name(&field).expect("a valid name")))
+    }
+
+    /// What a scripted process check establishes.
+    #[derive(Clone, Copy)]
+    enum Process {
+        Refused,
+        Unpackaged,
+        Named(&'static str),
+    }
+    use Process::*;
+
+    impl Process {
+        fn detail(self, index: &Index) -> Detail<'_> {
+            match self {
+                Refused => Detail::Withheld,
+                Unpackaged => Detail::NoPackage,
+                Named(name) => Detail::Found(index.find(&present(name)).finding),
+            }
+        }
+    }
+
+    /// A result without its evidence, so failed assertions print no names.
+    fn kind(result: &Result<Correlation, Rejection>) -> Result<&'static str, Rejection> {
+        match result {
+            Ok(Correlation::Unique(_)) => Ok("unique"),
+            Ok(Correlation::Ambiguous) => Ok("ambiguous"),
+            Ok(Correlation::NotListed) => Ok("not listed"),
+            Ok(Correlation::NoPackage) => Ok("no package"),
+            Ok(Correlation::Withheld) => Ok("withheld"),
+            Err(rejection) => Err(*rejection),
+        }
     }
 
     /// A gate with a scripted clock. `reads` and `supplied` count the calls.
@@ -329,7 +447,8 @@ mod tests {
             let result = self.gate.refresh(|| {
                 self.supplied += 1;
                 let index = match supply {
-                    Clean(names) => read(names),
+                    Clean(names) => read(names, None),
+                    Versioned(name, version) => read(&[name], Some(version)),
                     Failed => None,
                     Incomplete => Some(Index::new(Pass::Interrupted, &[])),
                 };
@@ -351,15 +470,33 @@ mod tests {
             self.lookup(at(ticks), &present(name))
         }
 
+        fn correlate(
+            &mut self,
+            script: [Step; 2],
+            check: impl for<'a> FnOnce(&'a Index) -> Detail<'a>,
+        ) -> Result<Correlation, Rejection> {
+            *self.script.borrow_mut() = script.into();
+            let result = self.gate.correlate_with(check);
+            assert_eq!(self.gate.view.is_some(), result.is_ok());
+            result
+        }
+
+        fn process(&mut self, process: Process) -> Result<Correlation, Rejection> {
+            self.correlate(at([105, 105]), |index| process.detail(index))
+        }
+
         fn calls(&self) -> (usize, usize) {
             (self.reads.get(), self.supplied)
         }
 
-        /// Requires `rejection` from both operations' next use, without a
-        /// clock read from a lookup or any call at all once stopped.
+        /// Requires `rejection` from every operation's next use, without a
+        /// clock read or process check for an answer, or any call at all once
+        /// stopped.
         fn assert_rejects(&mut self, rejection: Rejection) {
             let calls = self.calls();
             assert_eq!(self.find([105, 105], X64), Err(rejection));
+            let result = self.correlate(at([105, 105]), |_| panic!("checked without a pass"));
+            assert_eq!(kind(&result), Err(rejection));
             assert_eq!(self.calls(), calls);
             if rejection == Stopped {
                 self.signal.change();
@@ -615,5 +752,165 @@ mod tests {
         late.stop();
         assert_eq!(new.find([105, 105], NEWER), Ok(Unique));
         assert_eq!(new.find([105, 105], X64), Ok(NotListed));
+    }
+
+    #[test]
+    fn a_checked_process_gets_its_answer_and_leaves_the_pass_usable() {
+        let mut rig = Rig::filled(&[X86, X64, X86]);
+        for (process, expected) in [
+            (Refused, "withheld"),
+            (Unpackaged, "no package"),
+            (Named(X64), "unique"),
+            (Named(X86), "ambiguous"),
+            (Named(NEWER), "not listed"),
+        ] {
+            assert_eq!(kind(&rig.process(process)), Ok(expected));
+            // Not even a refused target spoils the pass for the next one.
+            assert_eq!(kind(&rig.process(Named(X64))), Ok("unique"));
+        }
+        assert_eq!(rig.supplied, 1);
+        let result = Rig::filled(&[]).process(Named(X64));
+        assert_eq!(kind(&result), Ok("not listed"));
+
+        // Not expected of a stored pass, so it is no answer.
+        let result = rig.correlate(at([105, 105]), |_| Detail::Found(Finding::Incomplete));
+        assert_eq!(kind(&result), Err(Unavailable));
+        rig.assert_rejects(Unavailable);
+    }
+
+    #[test]
+    fn an_uncertain_caller_stops_the_gate_whatever_else_happens() {
+        for event in [Quiet, Changes(1), Stop] {
+            // The closing tick would be good, expired or missing.
+            for closing in [Some(105), Some(110), None] {
+                let mut rig = Rig::filled(&[X64]);
+                let signal = rig.signal.clone();
+                let script = [(Some(105), Quiet), (closing, Quiet)];
+                let result = rig.correlate(script, |_| {
+                    event.send(&signal);
+                    Detail::CallerUncertain
+                });
+                assert_eq!(kind(&result), Err(Stopped));
+                // The stop is seen before the closing read.
+                assert_eq!(rig.calls(), (3, 1));
+                rig.assert_rejects(Stopped);
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_answer_needs_a_usable_pass_before_and_after_the_check() {
+        const GOOD: Step = (Some(105), Quiet);
+        let changed = (Some(105), Changes(1));
+        let stopped = (Some(105), Stop);
+        // The limit is 10 from a start at 100, and 104 was the last tick.
+        let (expired, missing, earlier) = ((Some(110), Quiet), (None, Quiet), (Some(103), Quiet));
+        // What arrives before the call, the opening read, what arrives during
+        // the check, the closing read, the rejection and whether the process
+        // is checked at all.
+        let cases = [
+            (Changes(1), GOOD, Quiet, GOOD, Unavailable, false),
+            (Stop, GOOD, Quiet, GOOD, Stopped, false),
+            (Quiet, changed, Quiet, GOOD, Unavailable, false),
+            (Quiet, stopped, Quiet, GOOD, Stopped, false),
+            (Quiet, expired, Quiet, expired, Unavailable, false),
+            (Quiet, missing, Quiet, GOOD, Stopped, false),
+            (Quiet, earlier, Quiet, GOOD, Stopped, false),
+            (Quiet, GOOD, Changes(1), GOOD, Unavailable, true),
+            (Quiet, GOOD, Stop, GOOD, Stopped, true),
+            (Quiet, GOOD, Quiet, changed, Unavailable, true),
+            (Quiet, GOOD, Quiet, stopped, Stopped, true),
+            (Quiet, GOOD, Quiet, expired, Unavailable, true),
+            (Quiet, GOOD, Quiet, missing, Stopped, true),
+            (Quiet, GOOD, Quiet, earlier, Stopped, true),
+        ];
+        for (case, (before, opening, during, closing, rejection, expected)) in
+            cases.into_iter().enumerate()
+        {
+            // A unique match and every kind of negative are withheld alike.
+            for process in [Named(X64), Named(X86), Named(NEWER), Unpackaged, Refused] {
+                let mut rig = Rig::filled(&[X64, X86, X86]);
+                let signal = rig.signal.clone();
+                before.send(&signal);
+                let mut checked = false;
+                let result = rig.correlate([opening, closing], |index| {
+                    checked = true;
+                    during.send(&signal);
+                    process.detail(index)
+                });
+                assert_eq!(kind(&result), Err(rejection), "case {case}");
+                assert_eq!(checked, expected, "case {case}");
+                rig.assert_rejects(rejection);
+                if rejection == Unavailable {
+                    assert_eq!(rig.refresh(at([110, 110]), Clean(&[X64])), Ok(()));
+                    let result = rig.correlate(at([110, 110]), |index| Named(X64).detail(index));
+                    assert_eq!(kind(&result), Ok("unique"), "case {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_during_a_process_check_discards_the_pass() {
+        let mut rig = Rig::filled(&[X64]);
+        // Unwinds without the panic hook's message.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            rig.correlate(at([105, 105]), |_| resume_unwind(Box::new(())))
+        }));
+        assert!(result.is_err());
+        assert!(rig.gate.view.is_none());
+        rig.assert_rejects(Unavailable);
+    }
+
+    #[test]
+    fn evidence_comes_from_one_pass_and_outlives_it() {
+        fn unique(result: Result<Correlation, Rejection>) -> Evidence {
+            match result {
+                Ok(Correlation::Unique(evidence)) => evidence,
+                other => panic!("{:?}", kind(&other)),
+            }
+        }
+        let mut rig = Rig::new(10);
+        let version = [1, 2, 3, 4];
+        assert_eq!(rig.refresh(at([100, 104]), Versioned(X64, version)), Ok(()));
+        let first = unique(rig.process(Named(X64)));
+        // A change after the answer affects only the next use.
+        rig.signal.change();
+        assert_eq!(kind(&rig.process(Named(X64))), Err(Unavailable));
+
+        // The same name is listed once again, but its version now conflicts.
+        let conflicting = Versioned(X64, [1, 2, 3, 5]);
+        assert_eq!(rig.refresh(at([105, 105]), conflicting), Ok(()));
+        let second = unique(rig.process(Named(X64)));
+        drop(rig);
+        for (evidence, expected) in [
+            (first, VersionCheck::Agrees(version)),
+            (second, VersionCheck::Conflict),
+        ] {
+            assert!(evidence.full_name == X64);
+            assert_eq!(evidence.flags, [Some(false); 4]);
+            assert!(evidence.version == expected);
+        }
+    }
+
+    /// Depends on how the test process was started, so it is opt-in.
+    #[test]
+    #[ignore = "reads this process's own account and package identity, unelevated and unpackaged only"]
+    fn own_unpackaged_process_correlates_as_no_package() {
+        require_unelevated();
+        let (mut gate, _signal) = Gate::new(1, || Some(0)).expect("a positive limit");
+        assert_eq!(gate.refresh(|| read(&[], None)), Ok(()));
+        let pid = std::process::id();
+        // SAFETY: the new handle is owned here and outlives every use.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .expect("this process opens");
+            let process = Owned::new(process);
+            for _ in 0..2 {
+                assert_eq!(kind(&gate.correlate(*process)), Ok("no package"));
+                // The borrowed handle is still open and still this process.
+                assert_eq!(GetProcessId(*process), pid);
+            }
+        }
     }
 }
