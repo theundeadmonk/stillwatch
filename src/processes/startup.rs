@@ -3,7 +3,8 @@
 //! This module is test-only. Its parent declares it behind `#[cfg(test)]`
 //! and nothing in the monitor, the commands or the output uses it. Its open
 //! and image calls repeat those of `image_name`, which stays as it is until
-//! the monitor uses this.
+//! the monitor uses this. Unlike `image_name`, it refuses a name that is
+//! empty, contains a NUL or leaves no room for the terminator.
 //!
 //! A process ID only locates a process. Whatever process object the open
 //! finds is the only one described, even if the ID was listed for an earlier
@@ -14,12 +15,9 @@
 
 use crate::package_freshness::{Correlation, Gate, Rejection};
 use windows::{
-    Win32::{
-        Foundation::HANDLE,
-        System::Threading::{
-            OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        },
+    Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     },
     core::{Owned, PWSTR},
 };
@@ -56,7 +54,7 @@ pub fn observe<C: FnMut() -> Option<u64>>(pid: u32, gate: &mut Gate<C>) -> Optio
             // the `Owned` made here will close it.
             unsafe {
                 let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-                Some(Owned::<HANDLE>::new(process))
+                Some(Owned::new(process))
             }
         },
         |process| {
@@ -196,13 +194,10 @@ mod tests {
     fn one_object_is_read_in_order_and_released_before_the_result() {
         let log = Log::default();
         // The first result ends the search with nothing left open.
-        let first = (1..=2).find_map(|object| {
-            run(&log, Some(object), named, || Ok(Correlation::NoPackage)).inspect(|_| {
-                assert_eq!(*log.borrow(), [Open, Image(1), Package(1), Close(1)]);
-            })
-        });
+        let first = (1..=2)
+            .find_map(|object| run(&log, Some(object), named, || Ok(Correlation::NoPackage)));
         assert!(first.is_some());
-        assert_eq!(log.borrow().len(), 4);
+        assert_eq!(*log.borrow(), [Open, Image(1), Package(1), Close(1)]);
     }
 
     #[test]

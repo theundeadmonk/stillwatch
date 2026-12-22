@@ -3,7 +3,7 @@
 //! Each process is opened only for limited query access and only to read its
 //! image name. Exited, protected and inaccessible processes are skipped.
 
-/// Reads one process's image name and package together, also test-only.
+/// Reads one process's image name and package through one handle, test-only.
 #[cfg(test)]
 mod startup;
 
