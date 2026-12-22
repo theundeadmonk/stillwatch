@@ -8,6 +8,11 @@
 #[cfg(test)]
 mod reader;
 
+/// Discards such an index when Windows reports a package change, also
+/// test-only.
+#[cfg(test)]
+mod catalog;
+
 use crate::cell::escape;
 use std::{
     io::{self, Write},

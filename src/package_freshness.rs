@@ -9,14 +9,20 @@
 //! established subscription. Its owner must stop it when either ends or is in
 //! doubt, and start again from an empty one. An answer describes one decision
 //! about a past pass, never current registration. A missed or late signal can
-//! leave a stale answer until the pass expires. This is a single-thread model
-//! and is not suitable for real notification callbacks.
+//! leave a stale answer until the pass expires. Only the signal may be used from
+//! other threads. The gate stays on the thread that made it.
 
 use super::{
     package_identity::Identity,
     package_match::{Finding, Index},
 };
-use std::{cell::Cell, rc::Rc};
+use std::{
+    marker::PhantomData,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+};
 
 /// The generation of a permanently stopped gate.
 const STOPPED: u64 = u64::MAX;
@@ -41,23 +47,28 @@ pub enum Answer {
     Unmatchable,
 }
 
-/// Invalidates one gate's passes. It holds only that gate's generation.
+/// Invalidates one gate's passes from any thread, without a lock. It holds
+/// only that gate's generation.
 #[derive(Clone)]
-pub struct Signal(Rc<Cell<u64>>);
+pub struct Signal(Arc<AtomicU64>);
 
 impl Signal {
-    /// Reports a change. Running out of generations stops the gate.
+    /// Reports a change. Running out of generations stops the gate, and no
+    /// change undoes a stop.
     pub fn change(&self) {
-        self.0.set(self.0.get().saturating_add(1));
+        // Fails only at `STOPPED`, which then stays.
+        let _ = self
+            .0
+            .try_update(SeqCst, SeqCst, |generation| generation.checked_add(1));
     }
 
     /// Stops the gate for good.
     pub fn stop(&self) {
-        self.0.set(STOPPED);
+        self.0.store(STOPPED, SeqCst);
     }
 
     fn generation(&self) -> Result<u64, Rejection> {
-        match self.0.get() {
+        match self.0.load(SeqCst) {
             STOPPED => Err(Rejection::Stopped),
             generation => Ok(generation),
         }
@@ -79,6 +90,8 @@ pub struct Gate<C> {
     last_tick: u64,
     signal: Signal,
     view: Option<View>,
+    /// Keeps the gate on one thread whatever its clock is.
+    _thread: PhantomData<*const ()>,
 }
 
 impl<C: FnMut() -> Option<u64>> Gate<C> {
@@ -88,13 +101,14 @@ impl<C: FnMut() -> Option<u64>> Gate<C> {
         if max_age == 0 {
             return None;
         }
-        let signal = Signal(Rc::new(Cell::new(0)));
+        let signal = Signal(Arc::new(AtomicU64::new(0)));
         let gate = Self {
             clock,
             max_age,
             last_tick: 0,
             signal: signal.clone(),
             view: None,
+            _thread: PhantomData,
         };
         Some((gate, signal))
     }
@@ -154,7 +168,8 @@ impl<C: FnMut() -> Option<u64>> Gate<C> {
     }
 
     /// Reads the clock unless stopped, then requires `generation` to be
-    /// current, as a signal can arrive during the read.
+    /// current, as a signal can arrive during the read. That last load is the
+    /// cutoff: a later change affects only the next use.
     fn sample(&mut self, generation: u64) -> Result<u64, Rejection> {
         self.signal.generation()?;
         match (self.clock)() {
@@ -178,7 +193,14 @@ mod tests {
         Rejection::*,
         *,
     };
-    use std::{cell::RefCell, collections::VecDeque, mem::discriminant};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        mem::discriminant,
+        rc::Rc,
+        sync::Barrier,
+        thread,
+    };
 
     const X64: &str = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe";
     const X86: &str = "Contoso.Example_1.2.3.4_x86__8wekyb3d8bbwe";
@@ -194,12 +216,17 @@ mod tests {
     use Event::*;
 
     impl Event {
+        /// Sends this from another thread, as Windows would, and waits for it.
         fn send(self, signal: &Signal) {
-            match self {
+            thread::scope(|scope| match self {
                 Quiet => {}
-                Changes(count) => (0..count).for_each(|_| signal.change()),
-                Stop => signal.stop(),
-            }
+                Changes(count) => {
+                    scope.spawn(move || (0..count).for_each(|_| signal.change()));
+                }
+                Stop => {
+                    scope.spawn(|| signal.stop());
+                }
+            });
         }
     }
 
@@ -289,7 +316,8 @@ mod tests {
             self.refresh_during(script, supply, Quiet)
         }
 
-        /// Refreshes while `event` arrives inside the supplier.
+        /// Refreshes while `event` arrives inside the supplier, after it has
+        /// read its pass.
         fn refresh_during(
             &mut self,
             script: [Step; 2],
@@ -299,12 +327,13 @@ mod tests {
             *self.script.borrow_mut() = script.into();
             let result = self.gate.refresh(|| {
                 self.supplied += 1;
-                event.send(&self.signal);
-                match supply {
+                let index = match supply {
                     Clean(names) => read(names),
                     Failed => None,
                     Incomplete => Some(Index::new(Pass::Interrupted, &[])),
-                }
+                };
+                event.send(&self.signal);
+                index
             });
             assert_eq!(self.gate.view.is_some(), result.is_ok());
             result
@@ -519,12 +548,44 @@ mod tests {
     #[test]
     fn running_out_of_generations_stops_the_gate() {
         let mut rig = Rig::new(10);
-        rig.signal.0.set(u64::MAX - 1);
+        rig.signal.0.store(u64::MAX - 1, SeqCst);
         assert_eq!(rig.refresh(at([100, 104]), Clean(&[X64])), Ok(()));
         assert_eq!(rig.find([105, 105], X64), Ok(Unique));
         rig.signal.change();
         rig.signal.change();
         rig.assert_rejects(Stopped);
+    }
+
+    #[test]
+    fn racing_changes_are_all_counted_and_never_undo_a_stop() {
+        /// Runs four threads of 1,000 changes each beside `event`.
+        fn race(signal: &Signal, event: Event) {
+            let start = Barrier::new(5);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        (0..1000).for_each(|_| signal.change());
+                    });
+                }
+                start.wait();
+                event.send(signal);
+            });
+        }
+
+        let mut rig = Rig::filled(&[X64]);
+        race(&rig.signal, Quiet);
+        assert_eq!(rig.signal.generation(), Ok(4000));
+        assert_eq!(rig.find([105, 105], X64), Err(Unavailable));
+        rig.assert_rejects(Unavailable);
+        for (seed, event) in [(0, Stop), (u64::MAX - 2000, Quiet)] {
+            for _ in 0..50 {
+                let mut rig = Rig::filled(&[X64]);
+                rig.signal.0.store(seed, SeqCst);
+                race(&rig.signal, event);
+                rig.assert_rejects(Stopped);
+            }
+        }
     }
 
     #[test]
