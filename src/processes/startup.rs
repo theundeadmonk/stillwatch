@@ -16,8 +16,14 @@
 //! `observe` makes both reads in one call, one after the other, and closes the
 //! handle before it returns. A caller that checks the package later keeps the
 //! `Process` itself until then, on whichever thread does it.
+//!
+//! `Process::qualify` needs no gate or package list. It says only whether the
+//! object has this process's own account and one consistent package name.
 
-use crate::package_freshness::{Correlation, Gate, Rejection};
+use crate::{
+    package_freshness::{Correlation, Gate, Rejection},
+    package_scope::{Qualification, qualify},
+};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::{
     Win32::{
@@ -76,6 +82,18 @@ impl Process {
         // SAFETY: the borrow keeps the handle open for the call, and `open`
         // gave it PROCESS_QUERY_LIMITED_INFORMATION.
         unsafe { gate.correlate(self.handle()) }
+    }
+
+    /// Whether this object has this process's own account and one consistent
+    /// package name. Uses only the held handle, which stays open.
+    ///
+    /// The caller must be stable and must not impersonate anyone during the
+    /// call. An answer says nothing about whether the package is listed, and
+    /// only `correlate` can tell that there is no package.
+    pub fn qualify(&self) -> Qualification {
+        // SAFETY: the borrow keeps the handle open for the call, and `open`
+        // gave it PROCESS_QUERY_LIMITED_INFORMATION.
+        unsafe { qualify(self.handle()) }
     }
 
     /// Only for a call made while `self` is borrowed.
@@ -351,5 +369,21 @@ mod tests {
         check(&mut gate, Ok(Correlation::NoPackage));
         signal.stop();
         check(&mut gate, Err(Rejection::Stopped));
+    }
+
+    /// Depends on how the test process was started, so it is opt-in.
+    #[test]
+    #[ignore = "reads this process's own account and package identity, unelevated and unpackaged only"]
+    fn own_unpackaged_process_is_skipped_and_stays_usable() {
+        require_unelevated();
+        let process = super::Process::open(std::process::id()).expect("this process opens");
+        assert_eq!(process.qualify(), Qualification::Skip);
+        // Skipping gives no reason. A separate check of the same object finds
+        // that it has no package.
+        let (mut gate, _signal) = Gate::new(1, || Some(0)).expect("a positive limit");
+        let refreshed = gate.refresh(|| Some(Index::new(Pass::Finished, &[])));
+        assert_eq!(refreshed, Ok(()));
+        let package = process.correlate(&mut gate);
+        assert!(same(&package, &Ok(Correlation::NoPackage)));
     }
 }
