@@ -12,18 +12,77 @@
 //! unchanged, and the two reads are not simultaneous. A result records what
 //! they said at the time. It proves nothing about the file on disk, ownership
 //! or current registration, and its ID and name are not for a later lookup.
+//!
+//! `observe` makes both reads at once and closes the handle before it
+//! returns. A caller that checks the package later keeps the `Process` itself
+//! until then, on whichever thread does it.
 
 use crate::package_freshness::{Correlation, Gate, Rejection};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::{
-    Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+    Win32::{
+        Foundation::HANDLE,
+        System::Threading::{
+            OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
     },
-    core::{Owned, PWSTR},
+    core::PWSTR,
 };
 
 /// Most UTF-16 units read of an image name, including the terminator.
 const UNITS: usize = 1024;
+
+/// One process object, as the only owner of the one handle opened for it. Only
+/// `open` makes one, so the handle always has the access both reads need. It
+/// is closed when this is dropped.
+pub struct Process(OwnedHandle);
+
+impl Process {
+    /// Opens process `pid` once for limited query access, not inheritable.
+    pub fn open(pid: u32) -> Option<Self> {
+        // SAFETY: a successful open returns a new real handle that
+        // `CloseHandle` closes, and only the `OwnedHandle` made here owns it.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            Some(Self(OwnedHandle::from_raw_handle(process.0)))
+        }
+    }
+
+    /// Reads the NT image name once, or `None` if it is not usable.
+    pub fn image(&self) -> Option<String> {
+        let mut name = [0; UNITS];
+        let mut len = UNITS as u32;
+        // SAFETY: the borrow keeps the handle open for the call, `open` gave
+        // it the access the call needs and `name` holds `len` units.
+        unsafe {
+            QueryFullProcessImageNameW(
+                self.handle(),
+                PROCESS_NAME_NATIVE,
+                PWSTR(name.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .ok()?;
+        decode(&name, len)
+    }
+
+    /// `Gate::correlate` for this object. The gate's owner must meet the same
+    /// requirements as for `observe`.
+    pub fn correlate<C: FnMut() -> Option<u64>>(
+        &self,
+        gate: &mut Gate<C>,
+    ) -> Result<Correlation, Rejection> {
+        // SAFETY: the borrow keeps the handle open for the call, and `open`
+        // gave it PROCESS_QUERY_LIMITED_INFORMATION.
+        unsafe { gate.correlate(self.handle()) }
+    }
+
+    /// Only for a call made while `self` is borrowed.
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+}
 
 /// What one opened process object said. It does not implement `Debug`, as it
 /// holds names.
@@ -47,36 +106,9 @@ pub struct Observation {
 /// an unbroken subscription and a trusted monotonic clock, and must stop and
 /// replace the gate if any of them is in doubt.
 pub fn observe<C: FnMut() -> Option<u64>>(pid: u32, gate: &mut Gate<C>) -> Option<Observation> {
-    sequence(
-        pid,
-        |pid| {
-            // SAFETY: a successful open returns a new valid handle, and only
-            // the `Owned` made here will close it.
-            unsafe {
-                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-                Some(Owned::new(process))
-            }
-        },
-        |process| {
-            let mut name = [0; UNITS];
-            let mut len = UNITS as u32;
-            // SAFETY: `sequence` keeps the handle open for the call, it has
-            // the access the call needs and `name` holds `len` units.
-            unsafe {
-                QueryFullProcessImageNameW(
-                    **process,
-                    PROCESS_NAME_NATIVE,
-                    PWSTR(name.as_mut_ptr()),
-                    &mut len,
-                )
-            }
-            .ok()?;
-            decode(&name, len)
-        },
-        // SAFETY: `sequence` keeps the handle open for the call, and it was
-        // opened with PROCESS_QUERY_LIMITED_INFORMATION.
-        |process| unsafe { gate.correlate(**process) },
-    )
+    sequence(pid, Process::open, Process::image, |process| {
+        process.correlate(gate)
+    })
 }
 
 /// The order of one observation. Each step runs at most once and only if

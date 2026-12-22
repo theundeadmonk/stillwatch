@@ -30,7 +30,7 @@ use windows::{
 ///
 /// The process and thread must keep their security context during the call,
 /// which checks it only on entry.
-fn read_own() -> Option<Index> {
+pub(super) fn read_own() -> Option<Index> {
     unless_impersonating(current_thread_token(), enumerate)
 }
 

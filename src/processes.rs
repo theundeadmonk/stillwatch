@@ -6,6 +6,9 @@
 /// Reads one process's image name and package through one handle, test-only.
 #[cfg(test)]
 mod startup;
+/// The owner of that handle, for a check on another thread.
+#[cfg(test)]
+pub use startup::Process;
 
 use windows::{
     Win32::{

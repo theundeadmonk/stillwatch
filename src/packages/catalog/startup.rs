@@ -1,0 +1,773 @@
+//! Checking written startup rows against one real pass over the calling
+//! account's packages, on the delivery worker.
+//!
+//! This module is test-only, as its parent is. Nothing in the monitor, the
+//! commands or the output uses it, and it writes nothing itself.
+//!
+//! `Plan` decides when each step runs and what may be accepted. This supplies
+//! the steps. The first viable row subscribes to the account's package changes
+//! and only then lists its packages, once. A row whose process then has usable
+//! evidence is accepted only while that same subscription has reported no
+//! change. The pass is never renewed, so a change ends optional work even if
+//! later rows could have been checked again. A row that is written stays
+//! written whatever happens here.
+//!
+//! The subscription, the pass and every WinRT object stay on the worker. Only
+//! process objects go to it and only a generation is shared. An accepted answer
+//! says what one check found when it ran. It is no permission to publish it
+//! later.
+
+use super::{Cleanup as Detached, Events, Watch};
+use crate::{
+    delivery::{
+        Limits, Reads, Refusal,
+        worker::{Backend, Cleanup, Outcome, Plan, Producer, Visited},
+    },
+    inspect::Mode,
+    package_freshness::{Correlation, Gate, Rejection, Signal},
+    package_match::{Evidence, Index},
+    package_scope::{current_thread_token, no_thread_token},
+    packages::reader::read_own,
+    processes::Process,
+};
+use std::{num::NonZeroU64, sync::OnceLock};
+use windows::{
+    Win32::Foundation::HANDLE,
+    core::{Owned, Result as WinResult},
+};
+
+/// One stable monotonic clock for both threads, the gate and the worker. Like
+/// `Cancelled`, it must not block, call back into the run or change the
+/// thread's identity.
+type Clock<'a> = &'a (dyn Fn() -> Option<u64> + Sync);
+/// Whether the monitoring run was cancelled, which is permanent.
+type Cancelled<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// The generation of a run whose signal is missing or stopped. No signal
+/// counts this far without stopping.
+const ENDED: u64 = u64::MAX;
+
+/// What the threads of one run read. Each run needs new ones.
+struct Inputs<'a> {
+    clock: Clock<'a>,
+    cancelled: Cancelled<'a>,
+    /// The signal of this run's only subscription, set once by `install`.
+    /// `Reads` gives out no more than its generation.
+    signal: OnceLock<Signal>,
+}
+
+impl<'a> Inputs<'a> {
+    fn new(clock: Clock<'a>, cancelled: Cancelled<'a>) -> Self {
+        Self {
+            clock,
+            cancelled,
+            signal: OnceLock::new(),
+        }
+    }
+}
+
+impl Reads for Inputs<'_> {
+    fn tick(&self) -> Option<u64> {
+        (self.clock)()
+    }
+    fn generation(&self) -> u64 {
+        let generation = self.signal.get().map(Signal::generation);
+        generation.and_then(Result::ok).unwrap_or(ENDED)
+    }
+    fn cancelled(&self) -> bool {
+        (self.cancelled)()
+    }
+}
+
+/// The steps that read Windows, or a script in tests. All run on the worker.
+trait Steps {
+    type Object;
+    type Token;
+    /// Lists the packages of the calling account from the start.
+    fn list(&mut self) -> Option<Index>;
+    /// Checks `object` once against the pass in `gate`.
+    fn correlate(
+        &mut self,
+        object: &Self::Object,
+        gate: &mut Gate<Clock>,
+    ) -> Result<Correlation, Rejection>;
+    /// Tries to open the token the thread has only while impersonating.
+    fn thread_token(&mut self) -> WinResult<Self::Token>;
+}
+
+/// The real steps.
+struct Own;
+
+impl Steps for Own {
+    type Object = Process;
+    type Token = Owned<HANDLE>;
+    fn list(&mut self) -> Option<Index> {
+        read_own()
+    }
+    fn correlate(
+        &mut self,
+        process: &Process,
+        gate: &mut Gate<Clock>,
+    ) -> Result<Correlation, Rejection> {
+        process.correlate(gate)
+    }
+    fn thread_token(&mut self) -> WinResult<Owned<HANDLE>> {
+        current_thread_token()
+    }
+}
+
+/// `Correlation` for a target that was not withheld. Only `Unique` associates
+/// a package, and only versions that agree come with a number. It does not
+/// implement `Debug`, as it can hold a name.
+enum Checked {
+    Unique(Evidence),
+    Ambiguous,
+    NotListed,
+    NoPackage,
+}
+
+/// A withheld target costs only its own answer. A rejection means the only
+/// pass is gone or the caller is in doubt, so nothing more can be checked.
+fn checked(result: Result<Correlation, Rejection>) -> Result<Checked, Refusal> {
+    match result {
+        Ok(Correlation::Unique(evidence)) => Ok(Checked::Unique(evidence)),
+        Ok(Correlation::Ambiguous) => Ok(Checked::Ambiguous),
+        Ok(Correlation::NotListed) => Ok(Checked::NotListed),
+        Ok(Correlation::NoPackage) => Ok(Checked::NoPackage),
+        Ok(Correlation::Withheld) => Err(Refusal::Discard),
+        Err(Rejection::Unavailable | Rejection::Stopped) => Err(Refusal::Stop),
+    }
+}
+
+impl From<Detached> for Cleanup {
+    fn from(detached: Detached) -> Self {
+        match detached {
+            Detached::Clean => Self::Clean,
+            Detached::Incomplete => Self::Incomplete,
+        }
+    }
+}
+
+/// The worker's side of one run.
+struct Adapter<'a, E: Events, S> {
+    inputs: &'a Inputs<'a>,
+    watch: Watch<Clock<'a>, E>,
+    steps: S,
+}
+
+impl<'a, E: Events, S> Adapter<'a, E, S> {
+    /// Lets `inputs` read the generation of the new `watch`. If they already
+    /// have a signal, the new watch is closed again. The error says what is
+    /// left of the subscription.
+    fn install(
+        inputs: &'a Inputs<'a>,
+        watch: Result<Watch<Clock<'a>, E>, Detached>,
+        steps: S,
+    ) -> Result<Self, Cleanup> {
+        let watch = watch?;
+        let signal = watch.subscription.signal.clone();
+        if inputs.signal.set(signal).is_err() {
+            return Err(watch.close().into());
+        }
+        Ok(Self {
+            inputs,
+            watch,
+            steps,
+        })
+    }
+}
+
+impl<E: Events, S: Steps> Backend for Adapter<'_, E, S> {
+    type Object = S::Object;
+    type Marker = Checked;
+
+    fn read(&mut self) -> bool {
+        // The gate would refuse a stopped signal, but knows no missing one.
+        self.inputs.generation() != ENDED && self.watch.refresh(|| self.steps.list()).is_ok()
+    }
+
+    fn check(&mut self, object: &S::Object) -> Result<Checked, Refusal> {
+        checked(self.steps.correlate(object, &mut self.watch.gate))
+    }
+
+    /// Requires again that the thread is not impersonating, whatever the
+    /// answer was.
+    fn validate(&mut self, _: &Checked) -> Result<(), Refusal> {
+        if no_thread_token(self.steps.thread_token()) {
+            Ok(())
+        } else {
+            Err(Refusal::Stop)
+        }
+    }
+
+    fn remove(self) -> bool {
+        self.watch.close() == Detached::Clean
+    }
+}
+
+/// Visits listed processes, each opened and read only as a `Process`.
+struct Starts<'a, 'run>(&'a mut Producer<'run, Process>);
+
+impl Starts<'_, '_> {
+    /// Opens process `pid` once and reports its image name before anything
+    /// else happens with it. `report` returns whether it wrote a launch row
+    /// and `eligible` whether that row may be checked.
+    fn startup(
+        &mut self,
+        pid: u32,
+        report: impl FnOnce(u32, &str) -> bool,
+        eligible: impl FnOnce(&str) -> bool,
+    ) -> Visited {
+        self.0
+            .startup(pid, Process::open, Process::image, report, eligible)
+    }
+}
+
+/// `Plan::run` with one new real backend. Both ages in `limits` are in ticks
+/// of `clock`.
+///
+/// Without `Starts`, `listing` must report as if this did not exist. `observe`
+/// runs on the worker. It must not block, panic or call back into the run, and
+/// must not log or keep a name.
+///
+/// This process's primary token must stay the same and no thread may
+/// impersonate during the run. The checks for that are samples and cannot
+/// prove it.
+fn run<R, T>(
+    mode: Mode,
+    limits: Limits,
+    clock: Clock,
+    cancelled: Cancelled,
+    observe: impl FnMut(NonZeroU64, Checked) + Send,
+    listing: impl FnOnce(Option<Starts>) -> R,
+    after_close: impl FnOnce() -> T,
+) -> Outcome<R, T> {
+    let inputs = Inputs::new(clock, cancelled);
+    Plan::new(mode, limits, &inputs).run(
+        || Adapter::install(&inputs, Watch::open(limits.pass_age, clock), Own),
+        observe,
+        |producer| listing(producer.map(Starts)),
+        after_close,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::Kind, *};
+    use crate::{
+        delivery::worker::{End, tests::bounded},
+        package_freshness::Answer,
+        package_identity::{Identity, Outcome as Name, Source, full_name},
+        package_match::VersionCheck,
+        package_scope::require_unelevated,
+    };
+    use std::{
+        panic::resume_unwind,
+        path::Path,
+        process,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_TOKEN};
+
+    const NAME: &str = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe";
+    const LIMITS: Limits = Limits {
+        tickets: 8,
+        observation_age: 10,
+        pass_age: 10,
+    };
+
+    fn inputs() -> Inputs<'static> {
+        Inputs::new(&|| Some(1), &|| false)
+    }
+
+    fn no_token() -> WinResult<()> {
+        Err(ERROR_NO_TOKEN.to_hresult().into())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Setup,
+        List,
+        Check(u64),
+        Token,
+    }
+    use Step::*;
+
+    /// Something that happens once, given the signal the catalog got.
+    type Event = Box<dyn FnOnce(&Signal) + Send>;
+    /// What the check of one generated object finds.
+    type Reply = fn() -> Result<Correlation, Rejection>;
+
+    /// A generated catalog and generated steps.
+    struct World {
+        /// The kind whose registration fails.
+        fails: Option<Kind>,
+        removes: bool,
+        token: fn() -> WinResult<()>,
+        /// Happens during the first such step.
+        event: Mutex<Option<(Step, Event)>>,
+        signal: OnceLock<Signal>,
+        log: Mutex<Vec<Step>>,
+    }
+
+    /// What `World::run` accepted and how it ended.
+    struct Run {
+        accepted: Vec<(u64, Checked)>,
+        end: End,
+        cleanup: Cleanup,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                fails: None,
+                removes: true,
+                token: no_token,
+                event: Mutex::default(),
+                signal: OnceLock::new(),
+                log: Mutex::default(),
+            }
+        }
+
+        fn on(step: Step, event: impl FnOnce(&Signal) + Send + 'static) -> Self {
+            Self {
+                event: Mutex::new(Some((step, Box::new(event)))),
+                ..Self::new()
+            }
+        }
+
+        fn signal(&self) -> &Signal {
+            self.signal.get().expect("a registration")
+        }
+
+        fn reach(&self, step: Step) {
+            self.log.lock().unwrap().push(step);
+            let due = self.event.lock().unwrap().take_if(|(at, _)| *at == step);
+            if let Some((_, event)) = due {
+                event(self.signal());
+            }
+        }
+
+        fn log(&self) -> Vec<Step> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn watch<'a>(
+            &'a self,
+            inputs: &Inputs<'a>,
+        ) -> Result<Watch<Clock<'a>, &'a Self>, Detached> {
+            Watch::start(LIMITS.pass_age, inputs.clock, no_token, || Some(self))
+        }
+
+        fn install<'a>(
+            &'a self,
+            inputs: &'a Inputs<'a>,
+        ) -> Result<Adapter<'a, &'a Self, &'a Self>, Cleanup> {
+            Adapter::install(inputs, self.watch(inputs), self)
+        }
+
+        /// Offers one object for each of `replies` through the real plan, and
+        /// requires every row to be written.
+        fn run(&self, replies: &[Reply]) -> Run {
+            let inputs = inputs();
+            let mut accepted = Vec::new();
+            let outcome = Plan::new(Mode::Full, LIMITS, &inputs).run(
+                || {
+                    let adapter = self.install(&inputs)?;
+                    self.reach(Setup);
+                    Ok(adapter)
+                },
+                |id, checked| accepted.push((id.get(), checked)),
+                |producer| {
+                    let producer = producer.expect("an inspecting mode and good limits");
+                    let mut rows = Vec::new();
+                    for (number, &reply) in (1..).zip(replies) {
+                        let visited = producer.startup(
+                            4244,
+                            |_| Some((number, reply)),
+                            |_| Some("image".to_owned()),
+                            |_, _| {
+                                rows.push(number);
+                                true
+                            },
+                            |_| true,
+                        );
+                        assert!(visited.keep_listing && visited.written);
+                        assert_eq!(visited.id.map(NonZeroU64::get), Some(number));
+                    }
+                    rows
+                },
+                || (),
+            );
+            assert!(outcome.listing.into_iter().eq(1..=replies.len() as u64));
+            Run {
+                accepted,
+                end: outcome.end,
+                cleanup: outcome.cleanup,
+            }
+        }
+    }
+
+    impl Events for &World {
+        fn register(&self, kind: Kind, signal: &Signal) -> Option<i64> {
+            self.signal.get_or_init(|| signal.clone());
+            (self.fails != Some(kind)).then_some(0)
+        }
+        fn remove(&self, _: Kind, _: i64) -> bool {
+            self.removes
+        }
+    }
+
+    impl Steps for &World {
+        type Object = (u64, Reply);
+        type Token = ();
+        /// Lists `NAME` alone.
+        fn list(&mut self) -> Option<Index> {
+            self.reach(List);
+            let mut left = [true, false].into_iter();
+            Index::read(
+                || left.next(),
+                || {
+                    let name: Vec<u16> = NAME.encode_utf16().collect();
+                    Some((name, None, [None; 4]))
+                },
+            )
+        }
+        /// Replies only after the gate itself found `NAME`.
+        fn correlate(
+            &mut self,
+            &(number, reply): &(u64, Reply),
+            gate: &mut Gate<Clock>,
+        ) -> Result<Correlation, Rejection> {
+            self.reach(Check(number));
+            let name: Vec<u16> = NAME.encode_utf16().chain([0]).collect();
+            let found = gate.lookup(&Identity {
+                source: Source::Startup,
+                outcome: Name::Present(full_name(&name).expect("a valid name")),
+            })?;
+            assert_eq!(found, Answer::Unique);
+            reply()
+        }
+        fn thread_token(&mut self) -> WinResult<()> {
+            self.reach(Token);
+            (self.token)()
+        }
+    }
+
+    fn unique(version: VersionCheck) -> Result<Correlation, Rejection> {
+        Ok(Correlation::Unique(Evidence {
+            full_name: NAME.to_owned(),
+            flags: [Some(false), None, Some(true), Some(false)],
+            version,
+        }))
+    }
+
+    fn agrees() -> Result<Correlation, Rejection> {
+        unique(VersionCheck::Agrees([1, 2, 3, 4]))
+    }
+
+    /// Whether `checked` is all that `reply` found. Prints no names.
+    fn keeps(checked: &Checked, reply: Reply) -> bool {
+        match (checked, reply()) {
+            (Checked::Unique(a), Ok(Correlation::Unique(b))) => {
+                a.full_name == b.full_name && a.flags == b.flags && a.version == b.version
+            }
+            (Checked::Ambiguous, Ok(Correlation::Ambiguous))
+            | (Checked::NotListed, Ok(Correlation::NotListed))
+            | (Checked::NoPackage, Ok(Correlation::NoPackage)) => true,
+            _ => false,
+        }
+    }
+
+    /// The events go to the signal the catalog got, as real ones would. So a
+    /// generation that is frozen or not that signal's fails here.
+    #[test]
+    fn only_the_runs_own_signal_ends_it_and_at_every_point() {
+        const ALL: [Step; 6] = [Setup, List, Check(1), Token, Check(2), Token];
+        bounded(|| {
+            let earlier = World::new();
+            assert_eq!(earlier.run(&[agrees]).end, End::Drained);
+            let late = earlier.signal().clone();
+            for (case, world, accepted, reached, end) in [
+                ("nothing", World::new(), 2, 6, End::Drained),
+                // The pass is read after this change.
+                (
+                    "a change in setup",
+                    World::on(Setup, Signal::change),
+                    2,
+                    6,
+                    End::Drained,
+                ),
+                (
+                    "a stop in setup",
+                    World::on(Setup, Signal::stop),
+                    0,
+                    1,
+                    End::ReadFailed,
+                ),
+                (
+                    "a change in the read",
+                    World::on(List, Signal::change),
+                    0,
+                    2,
+                    End::ReadFailed,
+                ),
+                // The lookup succeeded, and only the final reads see these.
+                (
+                    "a change after the lookup",
+                    World::on(Token, Signal::change),
+                    0,
+                    4,
+                    End::Stopped,
+                ),
+                (
+                    "a stop after the lookup",
+                    World::on(Token, Signal::stop),
+                    0,
+                    4,
+                    End::Stopped,
+                ),
+                (
+                    "an earlier run's signal",
+                    World::on(Token, move |_| {
+                        late.change();
+                        late.stop();
+                    }),
+                    2,
+                    6,
+                    End::Drained,
+                ),
+            ] {
+                let run = world.run(&[agrees as Reply; 2]);
+                assert_eq!(world.log(), ALL[..reached], "{case}");
+                assert_eq!((run.end, run.cleanup), (end, Cleanup::Clean), "{case}");
+                let ids = run.accepted.iter().map(|(id, _)| *id);
+                assert!(ids.eq(1..=accepted), "{case}");
+                // Removal stopped it.
+                assert_eq!(world.signal().generation(), Err(Rejection::Stopped));
+            }
+        });
+    }
+
+    #[test]
+    fn a_pass_needs_the_only_binding_of_its_run() {
+        let (inputs, world) = (inputs(), World::new());
+        let mut unbound = Adapter {
+            inputs: &inputs,
+            watch: world.watch(&inputs).expect("a watch"),
+            steps: &world,
+        };
+        assert_eq!(inputs.generation(), ENDED);
+        assert!(!unbound.read());
+        assert_eq!(world.log(), []);
+        assert!(unbound.remove());
+
+        let world = World::new();
+        let mut adapter = world.install(&inputs).expect("a first binding");
+        for (removes, left) in [(true, Cleanup::Clean), (false, Cleanup::Incomplete)] {
+            let second = World {
+                removes,
+                ..World::new()
+            };
+            assert_eq!(second.install(&inputs).err(), Some(left));
+            assert_eq!(second.signal().generation(), Err(Rejection::Stopped));
+        }
+        // The first is still the one that is read. A change between the
+        // worker's sample and the gate's leaves a good pass, but not one with
+        // the generation the worker compares.
+        let sampled = inputs.generation();
+        assert_eq!(sampled, 0);
+        world.signal().change();
+        assert!(adapter.read());
+        assert_eq!(inputs.generation(), 1);
+        assert!(adapter.remove());
+        assert_eq!(inputs.generation(), ENDED);
+    }
+
+    #[test]
+    fn what_is_left_of_the_subscription_is_reported_apart_from_the_end() {
+        bounded(|| {
+            for (removes, left) in [(true, Cleanup::Clean), (false, Cleanup::Incomplete)] {
+                let ended = |world| {
+                    let world = World { removes, ..world };
+                    let run = world.run(&[agrees]);
+                    assert_eq!(run.cleanup, left);
+                    run.end
+                };
+                assert_eq!(ended(World::new()), End::Drained);
+                let fails = Some(Kind::Staging);
+                let partial = World {
+                    fails,
+                    ..World::new()
+                };
+                assert_eq!(ended(partial), End::SetupFailed);
+                // Unwinds without the panic hook's message.
+                let panics = World::on(List, |_| resume_unwind(Box::new(())));
+                assert_eq!(ended(panics), End::Panicked);
+            }
+        });
+    }
+
+    #[test]
+    fn each_answer_is_kept_whole_and_a_rejection_ends_the_run() {
+        bounded(|| {
+            let replies: [Reply; 8] = [
+                || Ok(Correlation::Withheld),
+                agrees,
+                || unique(VersionCheck::Missing),
+                || unique(VersionCheck::DecodeFailed),
+                || unique(VersionCheck::Conflict),
+                || Ok(Correlation::Ambiguous),
+                || Ok(Correlation::NotListed),
+                || Ok(Correlation::NoPackage),
+            ];
+            let run = World::new().run(&replies);
+            assert_eq!(run.end, End::Drained);
+            // Only the withheld target has no answer.
+            assert!(run.accepted.iter().map(|(id, _)| *id).eq(2..=8));
+            for ((id, checked), reply) in run.accepted.iter().zip(&replies[1..]) {
+                assert!(keeps(checked, *reply), "row {id}");
+            }
+
+            let rejections: [Reply; 2] =
+                [|| Err(Rejection::Unavailable), || Err(Rejection::Stopped)];
+            for rejected in rejections {
+                let world = World::new();
+                let run = world.run(&[rejected, agrees]);
+                assert_eq!(run.end, End::Stopped);
+                assert!(run.accepted.is_empty());
+                assert_eq!(world.log(), [Setup, List, Check(1)]);
+            }
+        });
+    }
+
+    #[test]
+    fn only_an_explicitly_missing_thread_token_validates_an_answer() {
+        bounded(|| {
+            let replies: [Reply; 2] = [agrees, || Ok(Correlation::NoPackage)];
+            let denied = || Err(ERROR_ACCESS_DENIED.to_hresult().into());
+            let tokens: [(fn() -> _, _, _); 3] = [
+                (no_token, 1, End::Drained),
+                (|| Ok(()), 0, End::Stopped),
+                (denied, 0, End::Stopped),
+            ];
+            for (token, accepted, end) in tokens {
+                for reply in replies {
+                    let world = World {
+                        token,
+                        ..World::new()
+                    };
+                    let run = world.run(&[reply]);
+                    assert_eq!((run.accepted.len(), run.end), (accepted, end));
+                    assert_eq!(world.log(), [Setup, List, Check(1), Token]);
+                }
+            }
+        });
+    }
+
+    /// The real runner. It opens this process but never the catalog.
+    #[test]
+    fn a_run_without_viable_work_opens_no_catalog() {
+        bounded(|| {
+            let no_tickets = Limits {
+                tickets: 0,
+                ..LIMITS
+            };
+            for (mode, limits) in [(Mode::PathsOnly, LIMITS), (Mode::Full, no_tickets)] {
+                let outcome = run(
+                    mode,
+                    limits,
+                    &|| panic!("a clock read"),
+                    &|| panic!("a cancellation read"),
+                    |_, _| panic!("an answer"),
+                    |starts| starts.is_none(),
+                    || 7,
+                );
+                assert!(outcome.listing && outcome.after_close == 7);
+                assert_eq!(outcome.end, End::Bypassed);
+                assert_eq!(outcome.cleanup, Cleanup::NotNeeded);
+            }
+
+            let own = process::id();
+            // (cancelled, process, writes, whether it is reported, end)
+            for (cancelled, pid, writes, reported, end) in [
+                (false, own, true, true, End::Drained),
+                (false, own, false, true, End::Drained),
+                (false, u32::MAX, true, false, End::Drained),
+                (true, own, true, false, End::Stopped),
+            ] {
+                let mut reports = 0;
+                let outcome = run(
+                    Mode::Full,
+                    LIMITS,
+                    &|| Some(1),
+                    &|| cancelled,
+                    |_, _| panic!("an answer"),
+                    |starts| {
+                        let report = |_, _: &str| {
+                            reports += 1;
+                            writes
+                        };
+                        // Not eligible, whether written or not.
+                        starts.expect("a producer").startup(pid, report, |_| false)
+                    },
+                    || (),
+                );
+                let visited = outcome.listing;
+                assert_eq!(visited.keep_listing, !cancelled);
+                assert_eq!(visited.written, reported && writes);
+                assert_eq!(visited.id.is_some(), visited.written);
+                assert_eq!(reports, u32::from(reported));
+                assert_eq!((outcome.end, outcome.cleanup), (end, Cleanup::NotNeeded));
+            }
+        });
+    }
+
+    /// The real runner and every real step, for this process alone. A package
+    /// change while it runs fails it, as nothing is then accepted.
+    #[test]
+    #[ignore = "subscribes to and lists the calling account's packages, unelevated and unpackaged only"]
+    fn own_unpackaged_process_is_checked_against_one_real_pass() {
+        bounded(|| {
+            require_unelevated();
+            let ticks = |time: Duration| u64::try_from(time.as_millis()).ok();
+            let age = ticks(Duration::from_secs(30)).expect("a small limit");
+            let origin = Instant::now();
+            let exe = std::env::current_exe().expect("this executable's path");
+            let file = exe.file_name().expect("its name");
+            let mut rows = Vec::new();
+            let mut answers = Vec::new();
+            let outcome = run(
+                Mode::Full,
+                Limits {
+                    tickets: 1,
+                    observation_age: age,
+                    pass_age: age,
+                },
+                &|| ticks(origin.elapsed()),
+                &|| false,
+                |id, checked| answers.push((id, matches!(checked, Checked::NoPackage))),
+                |starts| {
+                    let report = |pid, image: &str| {
+                        let own = Path::new(image).file_name();
+                        rows.push((pid, own.is_some_and(|own| own.eq_ignore_ascii_case(file))));
+                        true
+                    };
+                    let mut starts = starts.expect("a producer");
+                    starts.startup(process::id(), report, |_| true)
+                },
+                || (),
+            );
+            assert_eq!(rows, [(process::id(), true)]);
+            let visited = outcome.listing;
+            assert!(visited.keep_listing && visited.written);
+            assert_eq!(visited.id, Some(NonZeroU64::MIN));
+            assert_eq!(
+                (outcome.end, outcome.cleanup),
+                (End::Drained, Cleanup::Clean)
+            );
+            assert_eq!(answers, [(NonZeroU64::MIN, true)]);
+        });
+    }
+}
