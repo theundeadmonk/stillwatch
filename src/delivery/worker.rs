@@ -14,7 +14,7 @@
 use super::{Context, Envelope, Evidence, Job, Limits, Owner, Pass, Reads, Refusal, Shared, Visit};
 use crate::inspect::Mode;
 use std::{
-    iter,
+    io, iter,
     marker::PhantomData,
     num::NonZeroU64,
     sync::{
@@ -167,8 +167,8 @@ pub struct Plan<'a> {
     mode: Mode,
     limits: Limits,
     reads: &'a (dyn Reads + Sync),
-    /// The worker's stack size. Tests ask for an impossible one.
-    stack: Option<usize>,
+    /// Simulates a failed thread creation. Only tests set it.
+    fail_spawn: bool,
 }
 
 impl<'a> Plan<'a> {
@@ -180,7 +180,7 @@ impl<'a> Plan<'a> {
             mode,
             limits,
             reads,
-            stack: None,
+            fail_spawn: false,
         }
     }
 
@@ -206,7 +206,7 @@ impl<'a> Plan<'a> {
             mode,
             limits,
             reads,
-            stack,
+            fail_spawn,
         } = self;
         let small = u8::try_from(limits.tickets).is_ok();
         let Some(owner) = small.then(|| Owner::new(mode, limits, reads)).flatten() else {
@@ -222,16 +222,19 @@ impl<'a> Plan<'a> {
         let cleanup = Mutex::new(Cleanup::NotNeeded);
         let (listing, after_close, end) = thread::scope(|scope| {
             let (sender, receiver) = sync_channel(limits.tickets);
-            let mut builder = Builder::new();
-            if let Some(stack) = stack {
-                builder = builder.stack_size(stack);
-            }
-            let worker = {
+            let work = {
                 let (shared, cleanup) = (Arc::clone(shared), &cleanup);
-                builder.spawn_scoped(scope, move || {
+                move || {
                     let context = Context::new(reads, limits, shared);
                     serve(receiver, context, cleanup, setup, observe)
-                })
+                }
+            };
+            let worker = if fail_spawn {
+                // As a real failure does, with the receiver in it.
+                drop(work);
+                Err(io::Error::from(io::ErrorKind::OutOfMemory))
+            } else {
+                Builder::new().spawn_scoped(scope, work)
             };
             if worker.is_err() {
                 shared.stop();
@@ -748,8 +751,7 @@ pub mod tests {
         bounded(|| {
             let world = World::new();
             let mut plan = Plan::new(Mode::Full, LIMITS, &world);
-            // More than the address space.
-            plan.stack = Some(1 << 60);
+            plan.fail_spawn = true;
             let outcome = run_plan(
                 plan,
                 &world,
@@ -1089,24 +1091,26 @@ pub mod tests {
 
     #[test]
     fn an_offer_the_channel_refuses_is_dropped_without_waiting() {
-        // Nobody receives, or nobody can any more.
-        for connected in [true, false] {
-            let world = World::new();
-            let owner = Owner::new(Mode::Full, LIMITS, &world).unwrap();
-            let (sender, receiver) = sync_channel(0);
-            let _receiver = connected.then_some(receiver);
-            let mut producer = Producer {
-                owner: &owner,
-                sender: Some(sender),
-            };
-            assert_eq!(row(&mut producer, &world, 1), 1);
-            assert_eq!(world.shared().stopped.load(SeqCst), !connected);
-            assert_eq!(producer.sender.is_some(), connected);
-            assert_eq!(row(&mut producer, &world, 2), 2);
-            let second = Close(2, usize::from(connected));
-            assert_eq!(world.steps(|_| true), [Close(1, 1), second]);
-            assert_eq!(world.shared().held.load(SeqCst), 0);
-        }
+        bounded(|| {
+            // Nobody receives, or nobody can any more.
+            for connected in [true, false] {
+                let world = World::new();
+                let owner = Owner::new(Mode::Full, LIMITS, &world).unwrap();
+                let (sender, receiver) = sync_channel(0);
+                let _receiver = connected.then_some(receiver);
+                let mut producer = Producer {
+                    owner: &owner,
+                    sender: Some(sender),
+                };
+                assert_eq!(row(&mut producer, &world, 1), 1);
+                assert_eq!(world.shared().stopped.load(SeqCst), !connected);
+                assert_eq!(producer.sender.is_some(), connected);
+                assert_eq!(row(&mut producer, &world, 2), 2);
+                let second = Close(2, usize::from(connected));
+                assert_eq!(world.steps(|_| true), [Close(1, 1), second]);
+                assert_eq!(world.shared().held.load(SeqCst), 0);
+            }
+        });
     }
 
     #[test]
