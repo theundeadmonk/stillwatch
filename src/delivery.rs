@@ -82,6 +82,14 @@ impl Shared {
     fn stop(&self) {
         self.stopped.store(true, SeqCst);
     }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(SeqCst)
+    }
+
+    fn held(&self) -> usize {
+        self.held.load(SeqCst)
+    }
 }
 
 /// One of the run's places, given back when dropped.
@@ -221,7 +229,7 @@ impl<'a> Owner<'a> {
         visit.id = self.number();
         if let (Some(id), Some(start)) = (visit.id, start)
             && context.live()
-            && context.shared.held.load(SeqCst) < context.limits.tickets
+            && context.shared.held() < context.limits.tickets
             && eligible(&image)
             && context.admits(start)
         {
@@ -267,7 +275,7 @@ impl<'a> Context<'a> {
     /// Whether optional work may go on. Every decision to go on reads this
     /// last, so a later change affects only the next one.
     fn live(&self) -> bool {
-        !self.cancelled() && !self.shared.stopped.load(SeqCst)
+        !self.cancelled() && !self.shared.stopped()
     }
 
     /// Reads the clock unless stopped. An unusable tick stops the run.
@@ -296,11 +304,11 @@ impl<'a> Context<'a> {
 
     /// The current tick, unless optional work ended or ends with this read.
     fn current(&self) -> Option<u64> {
-        let now = self.sample();
+        let now = self.sample()?;
         if let Some(pass) = self.pass.get() {
-            self.holds(pass, now);
+            self.holds(pass, Some(now));
         }
-        now.filter(|_| self.live())
+        self.live().then_some(now)
     }
 
     /// Whether an observation from `start` may take its next step now.
@@ -495,11 +503,11 @@ mod tests {
     }
 
     fn held(owner: &Owner) -> usize {
-        owner.context.shared.held.load(SeqCst)
+        owner.context.shared.held()
     }
 
     fn stopped(owner: &Owner) -> bool {
-        owner.context.shared.stopped.load(SeqCst)
+        owner.context.shared.stopped()
     }
 
     fn owner(world: &World, tickets: usize) -> Owner<'_> {

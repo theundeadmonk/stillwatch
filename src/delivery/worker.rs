@@ -15,11 +15,9 @@ use super::{Context, Envelope, Evidence, Job, Limits, Owner, Pass, Reads, Refusa
 use crate::inspect::Mode;
 use std::{
     io, iter,
-    marker::PhantomData,
     num::NonZeroU64,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::Ordering::SeqCst,
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread::{self, Builder},
@@ -28,12 +26,13 @@ use std::{
 /// What the worker checks with. It is made, used and removed on the worker,
 /// so it need not be `Send`. Its steps must not reenter the run or keep an
 /// object.
-pub trait Backend<P> {
+pub trait Backend {
+    type Object;
     type Marker;
     /// Reads the one pass. False if it is not complete.
     fn read(&mut self) -> bool;
     /// Checks one object against that pass.
-    fn check(&mut self, object: &P) -> Result<Self::Marker, Refusal>;
+    fn check(&mut self, object: &Self::Object) -> Result<Self::Marker, Refusal>;
     /// Any slow validation of an answer, after its object was released.
     fn validate(&mut self, marker: &Self::Marker) -> Result<(), Refusal>;
     /// Undoes the setup and returns whether nothing is left of it. Also runs
@@ -116,7 +115,7 @@ impl<P> Producer<'_, P> {
             }
         }
         // Wakes an idle worker, which a flag alone cannot.
-        if shared.stopped.load(SeqCst) {
+        if shared.stopped() {
             self.sender = None;
         }
         Visited {
@@ -137,19 +136,18 @@ impl Drop for StopOnDrop<'_> {
 }
 
 /// The worker's setup, removed once when dropped, and where to report that.
-struct Installed<'a, P, B: Backend<P>> {
+struct Installed<'a, B: Backend> {
     backend: Option<B>,
     cleanup: &'a Mutex<Cleanup>,
-    objects: PhantomData<fn(&P)>,
 }
 
-impl<P, B: Backend<P>> Installed<'_, P, B> {
+impl<B: Backend> Installed<'_, B> {
     fn report(&self, cleanup: Cleanup) {
         *self.cleanup.lock().unwrap_or_else(PoisonError::into_inner) = cleanup;
     }
 }
 
-impl<P, B: Backend<P>> Drop for Installed<'_, P, B> {
+impl<B: Backend> Drop for Installed<'_, B> {
     fn drop(&mut self) {
         if let Some(backend) = self.backend.take() {
             let clean = backend.remove();
@@ -195,11 +193,11 @@ impl<'a> Plan<'a> {
     /// `setup` runs on the worker, at most once. If it fails, it says what it
     /// left behind. `observe` gets each accepted row's number and marker after
     /// the decision, on the worker, and must neither block nor panic.
-    pub fn run<P: Send, B: Backend<P>, R, T>(
+    pub fn run<B: Backend<Object: Send>, R, T>(
         self,
         setup: impl FnOnce() -> Result<B, Cleanup> + Send,
         observe: impl FnMut(NonZeroU64, B::Marker) + Send,
-        listing: impl FnOnce(Option<&mut Producer<'_, P>>) -> R,
+        listing: impl FnOnce(Option<&mut Producer<'_, B::Object>>) -> R,
         after_close: impl FnOnce() -> T,
     ) -> Outcome<R, T> {
         let Self {
@@ -289,8 +287,8 @@ impl Context<'_> {
 
 /// The worker. On every path, a panic included, it releases the current job,
 /// stops the run, closes the channel and then removes the setup.
-fn serve<P, B: Backend<P>>(
-    receiver: Receiver<Envelope<P>>,
+fn serve<B: Backend>(
+    receiver: Receiver<Envelope<B::Object>>,
     context: Context,
     cleanup: &Mutex<Cleanup>,
     setup: impl FnOnce() -> Result<B, Cleanup>,
@@ -300,7 +298,6 @@ fn serve<P, B: Backend<P>>(
     let mut installed = Installed {
         backend: None,
         cleanup,
-        objects: PhantomData,
     };
     let receiver = receiver;
     let _stop = StopOnDrop(&context.shared);
@@ -378,7 +375,7 @@ pub mod tests {
         rc::Rc,
         sync::{
             OnceLock,
-            atomic::{AtomicBool, AtomicU64, AtomicUsize},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
             mpsc::{RecvTimeoutError, Sender, channel},
         },
         thread::ThreadId,
@@ -432,6 +429,8 @@ pub mod tests {
         Validate(u32),
         Accept(u64, u32),
         Remove,
+        /// `UntilStopped` saw the stop, which a later panic could hide.
+        SawStop,
         /// Also how many places were still held.
         Close(u32, usize),
     }
@@ -467,13 +466,8 @@ pub mod tests {
         cancelled: AtomicBool,
         /// Each happens once, in order.
         events: Mutex<Vec<(Point, Event)>>,
-        /// The worker's last step.
-        last: Mutex<Option<Step>>,
         log: Mutex<Vec<Step>>,
         shared: OnceLock<Arc<Shared>>,
-        /// Whether `UntilStopped` saw the stop, as a panic may hide that it
-        /// did not.
-        saw_stop: AtomicBool,
     }
 
     impl World {
@@ -486,10 +480,8 @@ pub mod tests {
                 generation: AtomicU64::new(0),
                 cancelled: AtomicBool::new(false),
                 events: Mutex::default(),
-                last: Mutex::default(),
                 log: Mutex::default(),
                 shared: OnceLock::new(),
-                saw_stop: AtomicBool::new(false),
             }
         }
 
@@ -537,11 +529,11 @@ pub mod tests {
                     Wait(receiver) => wait(&receiver),
                     UntilStopped => {
                         let deadline = Instant::now() + PATIENCE;
-                        while !self.shared().stopped.load(SeqCst) {
+                        while !self.shared().stopped() {
                             assert!(Instant::now() < deadline, "never stopped");
                             thread::yield_now();
                         }
-                        self.saw_stop.store(true, SeqCst);
+                        self.log.lock().unwrap().push(SawStop);
                     }
                 }
             }
@@ -550,7 +542,6 @@ pub mod tests {
 
         /// One step of the worker.
         fn reach(&self, step: Step) -> Option<Refusal> {
-            *self.last.lock().unwrap() = Some(step);
             self.log.lock().unwrap().push(step);
             self.fire(At(step))
         }
@@ -566,7 +557,7 @@ pub mod tests {
 
         /// Nothing of the run is left: no place, and no job that has one.
         fn assert_settled(&self) {
-            assert_eq!(self.shared().held.load(SeqCst), 0);
+            assert_eq!(self.shared().held(), 0);
             assert_eq!(Arc::strong_count(self.shared.get().unwrap()), 1);
         }
     }
@@ -575,7 +566,10 @@ pub mod tests {
         fn tick(&self) -> Option<u64> {
             self.clocks.fetch_add(1, SeqCst);
             if thread::current().id() != self.listing {
-                let last = *self.last.lock().unwrap();
+                // Its last step. The others are releases and notes.
+                let last = self
+                    .steps(|step| !matches!(step, Close(..) | SawStop))
+                    .pop();
                 self.fire(Clock(last));
             }
             *self.tick.lock().unwrap()
@@ -596,7 +590,7 @@ pub mod tests {
 
     impl Drop for Object<'_> {
         fn drop(&mut self) {
-            let held = self.world.shared().held.load(SeqCst);
+            let held = self.world.shared().held();
             let mut log = self.world.log.lock().unwrap();
             log.push(Close(self.number, held));
         }
@@ -605,8 +599,7 @@ pub mod tests {
     /// Answers with each object's own number.
     struct Fake<'a> {
         world: &'a World,
-        thread: ThreadId,
-        /// Keeps it from being `Send`.
+        /// Keeps it from being `Send`, and so on the thread that made it.
         _local: Rc<()>,
     }
 
@@ -616,20 +609,19 @@ pub mod tests {
                 Some(_) => Err(Cleanup::Incomplete),
                 None => Ok(Self {
                     world,
-                    thread: thread::current().id(),
                     _local: Rc::new(()),
                 }),
             }
         }
 
         fn step(&self, step: Step) -> Option<Refusal> {
-            let current = thread::current().id();
-            assert!(current == self.thread && current != self.world.listing);
+            assert_ne!(thread::current().id(), self.world.listing);
             self.world.reach(step)
         }
     }
 
-    impl<'a> Backend<Object<'a>> for Fake<'a> {
+    impl<'a> Backend for Fake<'a> {
+        type Object = Object<'a>;
         type Marker = u32;
         fn read(&mut self) -> bool {
             self.step(Read).is_none()
@@ -1078,7 +1070,7 @@ pub mod tests {
                         }
                         wait(&removed);
                         // By the worker itself, before anything is offered to it.
-                        assert!(world.shared().stopped.load(SeqCst));
+                        assert!(world.shared().stopped());
                         let next = visit(producer, &world, 3, true, true);
                         assert_eq!((next.keep_listing, next.written), (!cancels, !cancels));
                         let id = if by_listing { 3 } else { 2 };
@@ -1108,12 +1100,12 @@ pub mod tests {
                     sender: Some(sender),
                 };
                 assert_eq!(row(&mut producer, &world, 1), 1);
-                assert_eq!(world.shared().stopped.load(SeqCst), !connected);
+                assert_eq!(world.shared().stopped(), !connected);
                 assert_eq!(producer.sender.is_some(), connected);
                 assert_eq!(row(&mut producer, &world, 2), 2);
                 let second = Close(2, usize::from(connected));
                 assert_eq!(world.steps(|_| true), [Close(1, 1), second]);
-                assert_eq!(world.shared().held.load(SeqCst), 0);
+                assert_eq!(world.shared().held(), 0);
             }
         });
     }
@@ -1147,11 +1139,11 @@ pub mod tests {
     #[test]
     fn a_panic_on_the_listing_thread_stops_blocked_work_and_joins_it() {
         bounded(|| {
-            for (panics_after, blocked) in [
-                (false, Setup),
-                (false, Check(1)),
-                (true, Setup),
-                (true, Check(1)),
+            for (panics, blocked) in [
+                ("listing", Setup),
+                ("listing", Check(1)),
+                ("after close", Setup),
+                ("after close", Check(1)),
             ] {
                 let world = World::new();
                 let arrived = world.signal(At(blocked));
@@ -1165,23 +1157,18 @@ pub mod tests {
                             row(producer, &world, 1);
                             row(producer, &world, 2);
                             wait(&arrived);
-                            if !panics_after {
-                                resume_unwind(Box::new("listing"));
+                            if panics == "listing" {
+                                resume_unwind(Box::new(panics));
                             }
                         },
-                        || resume_unwind(Box::new("after close")),
+                        || resume_unwind(Box::new(panics)),
                     )
                 }));
                 let panic = result.err().expect("the panic is resumed");
-                let expected = if panics_after {
-                    "after close"
-                } else {
-                    "listing"
-                };
-                assert_eq!(panic.downcast_ref(), Some(&expected));
-                assert!(world.saw_stop.load(SeqCst), "{expected} at {blocked:?}");
+                assert_eq!(panic.downcast_ref(), Some(&panics));
                 let steps = world.steps(|step| !matches!(step, Setup | Read | Check(1)));
-                assert_eq!(steps, [Close(1, 2), Close(2, 1), Remove]);
+                let expected = [SawStop, Close(1, 2), Close(2, 1), Remove];
+                assert_eq!(steps, expected, "{panics} at {blocked:?}");
                 world.assert_settled();
             }
         });

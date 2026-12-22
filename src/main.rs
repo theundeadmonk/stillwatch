@@ -1282,7 +1282,8 @@ mod tests {
     /// Answers with the generated object, which is a number.
     struct Echo;
 
-    impl Backend<u32> for Echo {
+    impl Backend for Echo {
+        type Object = u32;
         type Marker = u32;
         fn read(&mut self) -> bool {
             true
