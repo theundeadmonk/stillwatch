@@ -10,7 +10,8 @@
 //! out of date and says nothing about the desktop user's account, a launch
 //! or a file version. Each package's listed version goes along with its name
 //! only so that `package_match` can check one against the other. Nothing is
-//! retained between calls, and a failure says only that there is no index.
+//! retained between calls. A failure says only whether the caller was in doubt
+//! or there was no complete list, never why.
 
 use super::{Apartment, TYPES};
 use crate::{
@@ -25,30 +26,51 @@ use windows::{
     core::{HSTRING, Interface, Result, RuntimeName},
 };
 
-/// Lists the packages of this process's own account once, or `None` if the
-/// thread may be impersonating or the pass had any known gap.
-///
-/// The process and thread must keep their security context during the call,
-/// which checks it only on entry.
-pub(super) fn read_own() -> Option<Index> {
-    unless_impersonating(current_thread_token(), enumerate)
+/// Why one call has no index. It carries no Windows error and no package data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadFailure {
+    /// Neither check put the caller in doubt, but there is no complete list.
+    /// This does not say whether another call could get one.
+    Unavailable,
+    /// The thread had a token, or a check could not rule one out, before or
+    /// after the listing. A later clean check does not undo this.
+    CallerUncertain,
 }
 
-/// Runs `enumerate` only if `probe` shows that the thread has no token. A
-/// token that did open is closed first.
-fn unless_impersonating<T>(
-    probe: Result<T>,
+/// A complete index, even an empty one, or why there is none.
+pub(super) type Listing = std::result::Result<Index, ReadFailure>;
+
+/// Lists the packages of this process's own account once.
+///
+/// The process and thread must keep their security context during the call.
+/// The thread is checked only before and after the listing, which cannot prove
+/// that, and a changed primary token goes unnoticed.
+pub(super) fn read_own() -> Listing {
+    scoped(current_thread_token, enumerate)
+}
+
+/// Runs `enumerate` once if `probe` first shows that the thread has no token,
+/// then requires the same again whatever came of it. A token that did open is
+/// closed at once.
+fn scoped<T>(
+    mut probe: impl FnMut() -> Result<T>,
     enumerate: impl FnOnce() -> Option<Index>,
-) -> Option<Index> {
-    if no_thread_token(probe) {
-        enumerate()
-    } else {
-        None
+) -> Listing {
+    if !no_thread_token(probe()) {
+        return Err(ReadFailure::CallerUncertain);
     }
+    let index = enumerate();
+    // Before looking at the index, as doubt overrides a failed listing too.
+    if !no_thread_token(probe()) {
+        return Err(ReadFailure::CallerUncertain);
+    }
+    index
+        .filter(Index::is_complete)
+        .ok_or(ReadFailure::Unavailable)
 }
 
 /// Every Windows error becomes `None` where it occurs, so no error object
-/// outlives the apartment.
+/// outlives the apartment. Both are gone when this returns.
 fn enumerate() -> Option<Index> {
     // Declared before every WinRT object, so it is dropped after all of them.
     let _apartment = Apartment::enter().ok()?;
@@ -103,28 +125,106 @@ fn components(version: PackageVersion) -> Version {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::package_scope::require_unelevated;
+    use super::{ReadFailure::*, *};
+    use crate::{
+        package_match::{Pass, Row},
+        package_scope::require_unelevated,
+    };
+    use std::cell::RefCell;
     use windows::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_CANT_OPEN_ANONYMOUS, ERROR_INVALID_HANDLE, ERROR_NO_TOKEN,
+        WIN32_ERROR,
     };
 
-    #[test]
-    fn only_a_missing_thread_token_reaches_the_enumeration() {
-        for refused in [
-            Ok(()),
-            Err(ERROR_ACCESS_DENIED),
-            Err(ERROR_CANT_OPEN_ANONYMOUS),
-            Err(ERROR_INVALID_HANDLE),
-        ] {
-            let probe = refused.map_err(|status| status.to_hresult().into());
-            let index = unless_impersonating(probe, || panic!("enumerated after a refusal"));
-            assert!(index.is_none());
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Probe,
+        /// An opened token was closed.
+        Close,
+        List,
+    }
+    use Step::*;
+
+    /// A generated token that opened.
+    struct Token<'a>(&'a RefCell<Vec<Step>>);
+
+    impl Drop for Token<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push(Close);
         }
-        let no_token = || Err::<(), _>(ERROR_NO_TOKEN.to_hresult().into());
-        let empty = || Index::read(|| Some(false), || None::<(HSTRING, _, _)>);
-        assert!(unless_impersonating(no_token(), empty).is_some());
-        assert!(unless_impersonating(no_token(), || None).is_none());
+    }
+
+    type Supply = fn() -> Option<Index>;
+
+    /// One package listed twice, with nothing else known about it.
+    fn repeated() -> Option<Index> {
+        let name: Vec<u16> = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe"
+            .encode_utf16()
+            .collect();
+        let row = || Row {
+            full_name: Some(&name),
+            version: None,
+            flags: [None; 4],
+        };
+        Some(Index::new(Pass::Finished, &[row(), row()]))
+    }
+
+    /// Every pair of checks around every kind of listing. Clean calls also
+    /// follow refused ones here, which must not matter.
+    #[test]
+    fn only_two_missing_thread_tokens_let_a_listing_count() {
+        // `None` is a token that opened.
+        const PROBES: [Option<WIN32_ERROR>; 5] = [
+            Some(ERROR_NO_TOKEN),
+            None,
+            Some(ERROR_ACCESS_DENIED),
+            Some(ERROR_CANT_OPEN_ANONYMOUS),
+            Some(ERROR_INVALID_HANDLE),
+        ];
+        // What each supplies, and whether a clean call then has any entries.
+        let listings: [(Supply, _); 4] = [
+            (|| Some(Index::new(Pass::Finished, &[])), Ok(false)),
+            (repeated, Ok(true)),
+            (|| None, Err(Unavailable)),
+            (
+                || Some(Index::new(Pass::Interrupted, &[])),
+                Err(Unavailable),
+            ),
+        ];
+        for (case, (listing, clean)) in listings.into_iter().enumerate() {
+            for entry in PROBES {
+                for exit in PROBES {
+                    let log = RefCell::new(Vec::new());
+                    let mut probes = [entry, exit].into_iter();
+                    let probe = || {
+                        log.borrow_mut().push(Probe);
+                        match probes.next().expect("at most two checks") {
+                            Some(status) => Err(status.to_hresult().into()),
+                            None => Ok(Token(&log)),
+                        }
+                    };
+                    let result = scoped(probe, || {
+                        log.borrow_mut().push(List);
+                        listing()
+                    });
+
+                    let (steps, expected): (&[Step], _) = match (entry, exit) {
+                        (Some(ERROR_NO_TOKEN), Some(ERROR_NO_TOKEN)) => {
+                            (&[Probe, List, Probe], clean)
+                        }
+                        (Some(ERROR_NO_TOKEN), None) => {
+                            (&[Probe, List, Probe, Close], Err(CallerUncertain))
+                        }
+                        (Some(ERROR_NO_TOKEN), _) => (&[Probe, List, Probe], Err(CallerUncertain)),
+                        (None, _) => (&[Probe, Close], Err(CallerUncertain)),
+                        _ => (&[Probe], Err(CallerUncertain)),
+                    };
+                    let found = result.map(|index| index.has_entries());
+                    assert_eq!(found, expected, "listing {case}, {entry:?}, {exit:?}");
+                    assert_eq!(*log.borrow(), steps, "listing {case}, {entry:?}, {exit:?}");
+                }
+            }
+        }
     }
 
     #[test]

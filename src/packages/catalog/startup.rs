@@ -9,8 +9,9 @@
 //! and only then lists its packages, once. A row whose process then has usable
 //! evidence is accepted only while that same subscription has reported no
 //! change. The pass is never renewed, so a change ends optional work even if
-//! later rows could have been checked again. A row that is written stays
-//! written whatever happens here.
+//! later rows could have been checked again. A failed listing ends it too, and
+//! doubt about the caller also stops the subscription's signal for good. A row
+//! that is written stays written whatever happens here.
 //!
 //! The subscription, the pass and every WinRT object stay on the worker. Only
 //! process objects go to it. It shares no more than a generation, its thread ID
@@ -25,9 +26,9 @@ use crate::{
     },
     inspect::Mode,
     package_freshness::{Correlation, Gate, Rejection, Signal},
-    package_match::{Evidence, Index},
+    package_match::Evidence,
     package_scope::{current_thread_token, no_thread_token},
-    packages::reader::read_own,
+    packages::reader::{Listing, ReadFailure, read_own},
     processes::Process,
 };
 use std::{
@@ -110,8 +111,8 @@ impl Reads for Inputs<'_> {
 /// The steps that read Windows, or a script in tests. All run on the worker.
 trait Steps {
     type Object;
-    /// Lists the packages of the calling account from the start.
-    fn list(&mut self) -> Option<Index>;
+    /// Lists the packages of the calling account from the start, once.
+    fn list(&mut self) -> Listing;
     /// Checks `object` once against the pass in `gate`.
     fn correlate(
         &mut self,
@@ -128,7 +129,7 @@ struct Own;
 
 impl Steps for Own {
     type Object = Process;
-    fn list(&mut self) -> Option<Index> {
+    fn list(&mut self) -> Listing {
         read_own()
     }
     fn correlate(
@@ -207,13 +208,34 @@ impl<'a, E: Events, S> Adapter<'a, E, S> {
     }
 }
 
+impl<E: Events, S: Steps> Adapter<'_, E, S> {
+    /// Replaces the pass with one new listing, or leaves none. `Unavailable`
+    /// is no advice to try again. Doubt about the caller stops the gate for
+    /// good. A missing or ended binding is `Stopped` without a listing.
+    fn refresh(&mut self) -> Result<(), Rejection> {
+        // The gate would refuse a stopped signal, but knows no missing one.
+        if self.inputs.generation() == ENDED {
+            return Err(Rejection::Stopped);
+        }
+        let signal = self.watch.subscription.signal.clone();
+        self.watch.refresh(|| match self.steps.list() {
+            Ok(index) => Some(index),
+            Err(ReadFailure::Unavailable) => None,
+            Err(ReadFailure::CallerUncertain) => {
+                // The gate checks this before anything else about the listing.
+                signal.stop();
+                None
+            }
+        })
+    }
+}
+
 impl<E: Events, S: Steps> Backend for Adapter<'_, E, S> {
     type Object = S::Object;
     type Marker = Checked;
 
     fn read(&mut self) -> bool {
-        // The gate would refuse a stopped signal, but knows no missing one.
-        self.inputs.generation() != ENDED && self.watch.refresh(|| self.steps.list()).is_ok()
+        self.refresh().is_ok()
     }
 
     fn check(&mut self, object: &S::Object) -> Result<Checked, Refusal> {
@@ -296,7 +318,7 @@ mod tests {
     use crate::{
         delivery::worker::{End, tests::bounded},
         package_freshness::Answer,
-        package_match::{Pass, Row, VersionCheck},
+        package_match::{Index, Pass, Row, VersionCheck},
         package_scope::require_unelevated,
     };
     use std::{
@@ -339,6 +361,8 @@ mod tests {
         fails: Option<Kind>,
         removes: bool,
         token: fn() -> WinResult<()>,
+        /// Why every listing fails while this is set.
+        unlisted: Mutex<Option<ReadFailure>>,
         /// The worker's clock reads, the gate's among them. Any others are 1.
         ticks: Mutex<VecDeque<u64>>,
         /// Happens during the first such step.
@@ -360,6 +384,7 @@ mod tests {
                 fails: None,
                 removes: true,
                 token: no_token,
+                unlisted: Mutex::default(),
                 ticks: Mutex::default(),
                 event: Mutex::default(),
                 signal: OnceLock::new(),
@@ -466,16 +491,19 @@ mod tests {
 
     impl Steps for &World {
         type Object = (u64, Reply);
-        /// Lists `NAME` alone.
-        fn list(&mut self) -> Option<Index> {
+        /// Lists `NAME` alone, unless listings fail.
+        fn list(&mut self) -> Listing {
             self.reach(List);
+            if let Some(failure) = *self.unlisted.lock().unwrap() {
+                return Err(failure);
+            }
             let name: Vec<u16> = NAME.encode_utf16().collect();
             let row = Row {
                 full_name: Some(&name),
                 version: None,
                 flags: [None; 4],
             };
-            Some(Index::new(Pass::Finished, &[row]))
+            Ok(Index::new(Pass::Finished, &[row]))
         }
         /// Replies only after the gate itself found `NAME`.
         fn correlate(
@@ -642,6 +670,7 @@ mod tests {
             steps: &world,
         };
         assert_eq!(inputs.generation(), ENDED);
+        assert_eq!(unbound.refresh(), Err(Rejection::Stopped));
         assert!(!unbound.read());
         assert_eq!(world.log(), []);
         assert!(unbound.remove());
@@ -665,6 +694,67 @@ mod tests {
         assert_eq!(inputs.generation(), 1);
         assert!(adapter.remove());
         assert_eq!(inputs.generation(), ENDED);
+    }
+
+    /// Asks the adapter directly, as the worker never lists again. All of it
+    /// is before the removal, which would stop the signal anyway.
+    #[test]
+    fn a_failed_replacement_leaves_no_answer_and_only_caller_doubt_stops_the_gate() {
+        for (failure, changes) in [
+            (ReadFailure::Unavailable, false),
+            (ReadFailure::Unavailable, true),
+            (ReadFailure::CallerUncertain, false),
+            (ReadFailure::CallerUncertain, true),
+        ] {
+            let (rejection, generation) = match failure {
+                ReadFailure::Unavailable => (Rejection::Unavailable, Ok(changes.into())),
+                ReadFailure::CallerUncertain => (Rejection::Stopped, Err(Rejection::Stopped)),
+            };
+            let case = format!("{failure:?}, change {changes}");
+            let (inputs, world) = (Inputs::new(&|| Some(1), &|| false), World::new());
+            let mut adapter = world.install(&inputs).expect("a first binding");
+            assert_eq!(adapter.refresh(), Ok(()), "{case}");
+            assert_eq!(adapter.watch.lookup(&key()), Ok(Answer::Unique), "{case}");
+
+            *world.unlisted.lock().unwrap() = Some(failure);
+            if changes {
+                *world.event.lock().unwrap() = Some((List, Box::new(Signal::change)));
+            }
+            assert_eq!(adapter.refresh(), Err(rejection), "{case}");
+            assert_eq!(adapter.watch.lookup(&key()), Err(rejection), "{case}");
+            assert_eq!(world.signal().generation(), generation, "{case}");
+            assert_eq!(world.log(), [List; 2], "{case}");
+
+            // Listings would succeed again, but only a live gate asks for one.
+            *world.unlisted.lock().unwrap() = None;
+            if generation.is_ok() {
+                assert_eq!(adapter.refresh(), Ok(()), "{case}");
+                assert_eq!(adapter.watch.lookup(&key()), Ok(Answer::Unique), "{case}");
+            } else {
+                assert_eq!(adapter.refresh(), Err(Rejection::Stopped), "{case}");
+                let asked = adapter.watch.refresh(|| panic!("a listing after a stop"));
+                assert_eq!(asked, Err(Rejection::Stopped), "{case}");
+                assert_eq!(world.log(), [List; 2], "{case}");
+            }
+            assert!(adapter.remove(), "{case}");
+        }
+    }
+
+    #[test]
+    fn either_failed_listing_ends_the_run_after_one_attempt() {
+        bounded(|| {
+            for failure in [ReadFailure::Unavailable, ReadFailure::CallerUncertain] {
+                let world = World {
+                    unlisted: Mutex::new(Some(failure)),
+                    ..World::new()
+                };
+                let run = world.run(&[agrees as Reply; 2]);
+                assert_eq!(world.log(), [Setup, List], "{failure:?}");
+                assert!(run.accepted.is_empty(), "{failure:?}");
+                let ended = (run.end, run.cleanup);
+                assert_eq!(ended, (End::ReadFailed, Cleanup::Clean), "{failure:?}");
+            }
+        });
     }
 
     #[test]
