@@ -13,6 +13,9 @@ mod package_identity;
 /// Matches those identities against a supplied list, also test-only.
 #[cfg(test)]
 mod package_match;
+/// Decides when to refresh such a list, also test-only.
+#[cfg(test)]
+mod package_schedule;
 /// Checks a process's account before such a match, also test-only.
 #[cfg(test)]
 mod package_scope;
