@@ -5,7 +5,8 @@
 //! no process, reads no package, account or system clock and writes nothing.
 //! Every such step is supplied, and only generated ones are.
 //!
-//! One owner models the optional work of one monitoring run on one thread.
+//! One owner models the optional work of one monitoring run on one thread. In
+//! `worker` the checks run on a second thread, under the same rules and bound.
 //! The ordinary report always comes first and never depends on that work. A
 //! row that was written gets a number, and the process object it came from may
 //! then move into one job with a ticket for that number. A job gives at most
@@ -17,7 +18,16 @@
 //! any output, and a result is only what a check said when it ran.
 
 use crate::inspect::Mode;
-use std::{cell::Cell, num::NonZeroU64};
+use std::{
+    cell::Cell,
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+};
+
+pub mod worker;
 
 /// State the owner reads but does not control. Any supplied step may change
 /// it.
@@ -59,44 +69,97 @@ pub struct Evidence<M> {
     pub generation: u64,
 }
 
-/// Optional work for one monitoring run. Tickets borrow it, so it outlives
-/// them, and its cells keep it and them on one thread.
-pub struct Owner<'a> {
-    reads: &'a dyn Reads,
-    limits: Limits,
-    /// Never cleared once set.
-    stopped: Cell<bool>,
-    last_tick: Cell<u64>,
-    /// The last number given to a written row, or zero.
-    last_id: Cell<u64>,
-    /// Tickets not yet dropped.
-    held: Cell<usize>,
+/// What every thread of one run shares.
+#[derive(Default)]
+struct Shared {
+    /// Permits not yet dropped. Only the owner's thread adds to it.
+    held: AtomicUsize,
+    /// Whether optional work ended. Never cleared once set.
+    stopped: AtomicBool,
 }
 
-/// One row's number and one of the owner's places, given back when dropped.
-struct Ticket<'a> {
-    owner: &'a Owner<'a>,
-    id: NonZeroU64,
-    start: u64,
-}
+impl Shared {
+    fn stop(&self) {
+        self.stopped.store(true, SeqCst);
+    }
 
-impl Drop for Ticket<'_> {
-    fn drop(&mut self) {
-        self.owner.held.set(self.owner.held.get() - 1);
+    fn stopped(&self) -> bool {
+        self.stopped.load(SeqCst)
+    }
+
+    fn held(&self) -> usize {
+        self.held.load(SeqCst)
     }
 }
 
-/// A process object waiting for its check. Fields drop in order, so the
+/// One of the run's places, given back when dropped.
+struct Permit(Arc<Shared>);
+
+impl Permit {
+    fn take(shared: &Arc<Shared>) -> Self {
+        shared.held.fetch_add(1, SeqCst);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, SeqCst);
+    }
+}
+
+/// When a pass was about to be read, and the generation it had then.
+#[derive(Clone, Copy)]
+struct Pass {
+    start: u64,
+    generation: u64,
+}
+
+/// One thread's view of a run, with every check of whether work may go on.
+struct Context<'a> {
+    reads: &'a dyn Reads,
+    limits: Limits,
+    shared: Arc<Shared>,
+    /// The last tick this thread knows of.
+    last_tick: Cell<u64>,
+    /// The only pass a worker uses, once read. Losing it stops the run.
+    pass: Cell<Option<Pass>>,
+}
+
+/// Optional work for one monitoring run. Jobs borrow it, so it outlives them,
+/// and its cells keep it and them on one thread.
+pub struct Owner<'a> {
+    context: Context<'a>,
+    /// The last number given to a written row, or zero.
+    last_id: Cell<u64>,
+}
+
+/// One written row's number, the tick from before its open and its place.
+struct Ticket {
+    id: NonZeroU64,
+    start: u64,
+    /// Held only to be dropped.
+    _permit: Permit,
+}
+
+/// The part of a job that may change threads. Fields drop in order, so the
 /// object is released before its place is.
-pub struct Job<'a, P> {
+struct Envelope<P> {
     object: P,
-    ticket: Ticket<'a>,
+    ticket: Ticket,
+}
+
+/// A process object waiting for its check on this thread.
+pub struct Job<'a, P> {
+    envelope: Envelope<P>,
+    context: &'a Context<'a>,
 }
 
 /// A provisional answer waiting to be accepted, still holding its place.
 pub struct Completion<'a, M> {
     evidence: Evidence<M>,
-    ticket: Ticket<'a>,
+    ticket: Ticket,
+    context: &'a Context<'a>,
 }
 
 /// What one startup visit did.
@@ -119,13 +182,9 @@ impl<'a> Owner<'a> {
             Mode::PathsOnly => false,
         };
         let positive = limits.tickets > 0 && limits.observation_age > 0 && limits.pass_age > 0;
-        (inspects && positive).then_some(Self {
-            reads,
-            limits,
-            stopped: Cell::new(false),
-            last_tick: Cell::new(0),
+        (inspects && positive).then(|| Self {
+            context: Context::new(reads, limits, Arc::default()),
             last_id: Cell::new(0),
-            held: Cell::new(0),
         })
     }
 
@@ -144,6 +203,7 @@ impl<'a> Owner<'a> {
         report: impl FnOnce(u32, &str) -> bool,
         eligible: impl FnOnce(&str) -> bool,
     ) -> Visit<'_, P> {
+        let context = &self.context;
         let mut visit = Visit {
             keep_listing: true,
             written: false,
@@ -151,14 +211,14 @@ impl<'a> Owner<'a> {
             job: None,
         };
         // Before the open, so that a slow inspection or write counts as age.
-        let start = self.sample();
+        let start = context.sample();
         let Some(object) = open(pid) else {
             return visit;
         };
         let Some(image) = image(&object) else {
             return visit;
         };
-        if self.cancelled() {
+        if context.cancelled() {
             visit.keep_listing = false;
             return visit;
         }
@@ -168,15 +228,18 @@ impl<'a> Owner<'a> {
         }
         visit.id = self.number();
         if let (Some(id), Some(start)) = (visit.id, start)
-            && self.live()
-            && self.held.get() < self.limits.tickets
+            && context.live()
+            && context.shared.held() < context.limits.tickets
             && eligible(&image)
-            && self.admits(start)
+            && context.admits(start)
         {
-            self.held.set(self.held.get() + 1);
-            let owner = self;
-            let ticket = Ticket { owner, id, start };
-            visit.job = Some(Job { object, ticket });
+            let ticket = Ticket {
+                id,
+                start,
+                _permit: Permit::take(&context.shared),
+            };
+            let envelope = Envelope { object, ticket };
+            visit.job = Some(Job { envelope, context });
         }
         visit
     }
@@ -187,12 +250,24 @@ impl<'a> Owner<'a> {
         self.last_id.set(id.get());
         Some(id)
     }
+}
+
+impl<'a> Context<'a> {
+    fn new(reads: &'a dyn Reads, limits: Limits, shared: Arc<Shared>) -> Self {
+        Self {
+            reads,
+            limits,
+            shared,
+            last_tick: Cell::new(0),
+            pass: Cell::new(None),
+        }
+    }
 
     /// Reads whether the run was cancelled, which also stops optional work.
     fn cancelled(&self) -> bool {
         let cancelled = self.reads.cancelled();
         if cancelled {
-            self.stopped.set(true);
+            self.shared.stop();
         }
         cancelled
     }
@@ -200,10 +275,10 @@ impl<'a> Owner<'a> {
     /// Whether optional work may go on. Every decision to go on reads this
     /// last, so a later change affects only the next one.
     fn live(&self) -> bool {
-        !self.cancelled() && !self.stopped.get()
+        !self.cancelled() && !self.shared.stopped()
     }
 
-    /// Reads the clock unless stopped. An unusable tick stops the owner.
+    /// Reads the clock unless stopped. An unusable tick stops the run.
     fn sample(&self) -> Option<u64> {
         if !self.live() {
             return None;
@@ -211,22 +286,40 @@ impl<'a> Owner<'a> {
         let tick = self.reads.tick().filter(|&t| t >= self.last_tick.get());
         match tick {
             Some(tick) => self.last_tick.set(tick),
-            None => self.stopped.set(true),
+            None => self.shared.stop(),
         }
         tick
     }
 
-    /// Whether an observation from `start` may take its next step now.
-    fn admits(&self, start: u64) -> bool {
-        let now = self.sample();
-        let young = younger(now, start, self.limits.observation_age);
-        self.live() && young
+    /// Whether `pass` holds at `now`. A worker has no other, so if its pass
+    /// does not, this stops the run.
+    fn holds(&self, pass: Pass, now: Option<u64>) -> bool {
+        let young = younger(now, pass.start, self.limits.pass_age);
+        let current = self.reads.generation() == pass.generation;
+        if !(young && current) && self.pass.get().is_some() {
+            self.shared.stop();
+        }
+        young && current
     }
 
-    /// The value of a supplied step, stopping the owner if it says so.
+    /// The current tick, unless optional work ended or ends with this read.
+    fn current(&self) -> Option<u64> {
+        let now = self.sample()?;
+        if let Some(pass) = self.pass.get() {
+            self.holds(pass, Some(now));
+        }
+        self.live().then_some(now)
+    }
+
+    /// Whether an observation from `start` may take its next step now.
+    fn admits(&self, start: u64) -> bool {
+        younger(self.current(), start, self.limits.observation_age)
+    }
+
+    /// The value of a supplied step, stopping the run if it says so.
     fn settle<T>(&self, result: Result<T, Refusal>) -> Option<T> {
         if matches!(result, Err(Refusal::Stop)) {
-            self.stopped.set(true);
+            self.shared.stop();
         }
         result.ok()
     }
@@ -245,17 +338,19 @@ impl<'a, P> Job<'a, P> {
         self,
         check: impl FnOnce(&P) -> Result<Evidence<M>, Refusal>,
     ) -> Option<Completion<'a, M>> {
-        let owner = self.ticket.owner;
-        if !owner.admits(self.ticket.start) {
+        let Self { envelope, context } = self;
+        if !context.admits(envelope.ticket.start) {
             return None;
         }
-        // `self` stays whole during the check, so a panic also releases the
-        // object first.
-        let evidence = owner.settle(check(&self.object));
-        drop(self.object);
+        // The envelope stays whole during the check, so a panic also releases
+        // the object first.
+        let evidence = context.settle(check(&envelope.object));
+        let Envelope { object, ticket } = envelope;
+        drop(object);
         Some(Completion {
             evidence: evidence?,
-            ticket: self.ticket,
+            ticket,
+            context,
         })
     }
 }
@@ -269,19 +364,25 @@ impl<M> Completion<'_, M> {
         self,
         validate: impl FnOnce(&Evidence<M>) -> Result<(), Refusal>,
     ) -> Option<(NonZeroU64, M)> {
-        let Self { evidence, ticket } = &self;
-        let owner = ticket.owner;
-        if !owner.live() {
+        let Self {
+            evidence,
+            ticket,
+            context,
+        } = &self;
+        if !context.live() {
             return None;
         }
-        let valid = owner.settle(validate(evidence)).is_some();
+        let valid = context.settle(validate(evidence)).is_some();
+        let pass = Pass {
+            start: evidence.pass_start,
+            generation: evidence.generation,
+        };
         // Read even after a discard, which must not hide a reason to stop.
-        let now = owner.sample();
-        let young = younger(now, ticket.start, owner.limits.observation_age)
-            && younger(now, evidence.pass_start, owner.limits.pass_age);
-        let current = owner.reads.generation() == evidence.generation;
-        let live = owner.live();
-        (live && valid && young && current).then_some((self.ticket.id, self.evidence.marker))
+        let now = context.sample();
+        let young = younger(now, ticket.start, context.limits.observation_age);
+        let holds = context.holds(pass, now);
+        let live = context.live();
+        (live && valid && young && holds).then_some((self.ticket.id, self.evidence.marker))
     }
 }
 
@@ -397,8 +498,16 @@ mod tests {
 
     impl Drop for Object<'_> {
         fn drop(&mut self) {
-            self.world.log(Close(self.number, self.owner.held.get()));
+            self.world.log(Close(self.number, held(self.owner)));
         }
+    }
+
+    fn held(owner: &Owner) -> usize {
+        owner.context.shared.held()
+    }
+
+    fn stopped(owner: &Owner) -> bool {
+        owner.context.shared.stopped()
     }
 
     fn owner(world: &World, tickets: usize) -> Owner<'_> {
@@ -519,7 +628,7 @@ mod tests {
         });
         assert_eq!(result, Some((NonZeroU64::MIN, 1)));
         assert_eq!(world.steps(), [Validate, Clock]);
-        assert_eq!(owner.held.get(), 0);
+        assert_eq!(held(&owner), 0);
     }
 
     #[test]
@@ -688,12 +797,12 @@ mod tests {
                 .collect();
             let admitted = good || phase > Reporting || event == Change;
             assert_eq!(closed, [Close(1, usize::from(admitted))], "{case}");
-            assert_eq!(owner.held.get(), 0, "{case}");
+            assert_eq!(held(&owner), 0, "{case}");
 
             // A stop is for good, even if its cause goes away. Later rows are
             // written and numbered all the same, without another clock read.
             let stops = matches!(event, Tick(None) | Cancel) || event == Tick(Some(START - 1));
-            assert_eq!(owner.stopped.get(), stops, "{case}");
+            assert_eq!(stopped(&owner), stops, "{case}");
             world.tick.set(Some(limit));
             world.cancelled.set(false);
             let next = owner.last_id.get() + 1;
@@ -742,7 +851,7 @@ mod tests {
             world.tick.set(Some(now));
             let result = accepted(completion.unwrap());
             assert_eq!(result, good.then_some((1, 7)), "{pass_start}");
-            assert!(!owner.stopped.get());
+            assert!(!stopped(&owner));
         }
     }
 
@@ -758,7 +867,7 @@ mod tests {
             assert!(second.evaluate::<u32>(|_| Err(refusal)).is_none());
             // Released while both places were still held.
             assert_eq!(world.steps().last(), Some(&Close(2, 2)));
-            assert_eq!(checked.stopped.get(), stops);
+            assert_eq!(stopped(&checked), stops);
             let result = first.accept(|_| {
                 assert!(!stops, "validated after a stop");
                 Ok(())
@@ -770,13 +879,13 @@ mod tests {
             let [first, second] = [1, 2].map(|number| row(&validated, &world, number).1.unwrap());
             let first = first.evaluate(answer).unwrap();
             assert!(first.accept(|_| Err(refusal)).is_none());
-            assert_eq!(validated.stopped.get(), stops);
+            assert_eq!(stopped(&validated), stops);
             let second = second.evaluate(|object| {
                 assert!(!stops, "checked after a stop");
                 answer(object)
             });
             assert_eq!(second.and_then(accepted), (!stops).then_some((2, 2)));
-            assert_eq!((checked.held.get(), validated.held.get()), (0, 0));
+            assert_eq!((held(&checked), held(&validated)), (0, 0));
         }
     }
 
@@ -792,7 +901,7 @@ mod tests {
                 Err(Discard)
             });
             assert_eq!(result, None);
-            assert!(owner.stopped.get(), "{event:?}");
+            assert!(stopped(&owner), "{event:?}");
         }
     }
 
@@ -849,7 +958,7 @@ mod tests {
             assert_eq!(world.steps().last(), Some(&Close(2, tickets)));
             assert!(offer().is_some());
             drop(jobs);
-            assert_eq!(owner.held.get(), 0);
+            assert_eq!(held(&owner), 0);
         }
     }
 
