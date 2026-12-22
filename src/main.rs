@@ -1,5 +1,8 @@
 mod candidates;
 mod cell;
+/// Ties a delayed check to the one startup row it is about, test-only.
+#[cfg(test)]
+mod delivery;
 mod failures;
 mod inspect;
 mod lifecycle;
@@ -218,39 +221,45 @@ fn report(pid: u32, native: &str) {
 /// Reports through this thread's inspector to `out`, cancelling `lifecycle`
 /// if `out` fails. Without an installed inspector nothing is looked up or
 /// written, and listening is cancelled: there is no fallback mode.
-fn deliver<C: Cleanup>(lifecycle: &Lifecycle<C>, out: &mut impl Write, pid: u32, native: &str) {
+///
+/// Returns whether `out` accepted a whole launch row, even if shutdown was
+/// requested meanwhile. Nothing is flushed, and a paths-only row never counts.
+fn deliver<C: Cleanup>(
+    lifecycle: &Lifecycle<C>,
+    out: &mut impl Write,
+    pid: u32,
+    native: &str,
+) -> bool {
     let found =
         INSPECTOR.with_borrow_mut(|slot| slot.as_mut().map(|inspector| inspector.lookup(native)));
     let Some(found) = found else {
         lifecycle.cancel();
-        return;
+        return false;
     };
     // Inspection can be slow, so check again before printing.
     if lifecycle.cancelled() {
-        return;
+        return false;
     }
     let sighting = match found {
         Ok(Some(sighting)) => sighting,
-        Ok(None) => return,
+        Ok(None) => return false,
         Err(Failure { path, reason }) => {
             warn(pid, &path, reason);
-            return;
+            return false;
         }
     };
     // Never panic across the native callback if stdout is closed.
     if writeln!(out, "{}", row(pid, &sighting)).is_err() {
         lifecycle.cancel();
-        return;
+        return false;
     }
-    if let Sighting::Launch(Launch {
-        path,
-        incomplete: true,
-        ..
-    }) = &sighting
-        && !lifecycle.cancelled()
-    {
-        warn(pid, path, Reason::Incomplete);
+    let Sighting::Launch(launch) = &sighting else {
+        return false;
+    };
+    if launch.incomplete && !lifecycle.cancelled() {
+        warn(pid, &launch.path, Reason::Incomplete);
     }
+    true
 }
 
 /// One tab-separated output line of nine fields, ten in file-permissions
@@ -589,8 +598,13 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
 
-    use crate::inspect::CHECKS;
-    use std::os::windows::ffi::OsStringExt;
+    use crate::{
+        candidates::tests::Fixture,
+        delivery::{Evidence, Limits, Owner, Reads},
+        inspect::CHECKS,
+        pe::{le32, listed_fixture},
+    };
+    use std::{io::Cursor, num::NonZeroU64, os::windows::ffi::OsStringExt};
     use windows::Win32::Foundation::ERROR_SUCCESS;
 
     /// Cleanup that touches no real ETW session, so tests never cancel the
@@ -963,7 +977,7 @@ mod tests {
             let lifecycle = Lifecycle::new(NoEtw);
             let (path, native) = missing();
             let mut out = Vec::new();
-            deliver(&lifecycle, &mut out, 1, &native);
+            assert!(!deliver(&lifecycle, &mut out, 1, &native));
             let expected = format!("1\ta.exe\t{path}\t-\t-\t-\t-\t-\tpath only\n");
             assert_eq!(String::from_utf8(out).unwrap(), expected);
             assert!(!lifecycle.cancelled());
@@ -977,7 +991,7 @@ mod tests {
             let checks = CHECKS.get();
             let mut out = Vec::new();
             for native in [missing().1, "C:\\a.exe:stream".into(), String::new()] {
-                deliver(&lifecycle, &mut out, 1, &native);
+                assert!(!deliver(&lifecycle, &mut out, 1, &native));
                 assert!(lifecycle.cancelled());
             }
             assert!(out.is_empty());
@@ -1053,17 +1067,17 @@ mod tests {
             let exe = std::env::current_exe().unwrap();
             let exe = exe.to_str().unwrap();
             let mut out = Vec::new();
-            deliver(&lifecycle, &mut out, 3, exe);
+            assert!(deliver(&lifecycle, &mut out, 3, exe));
             let line = String::from_utf8(std::mem::take(&mut out)).unwrap();
             let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split('\t').collect();
             assert_eq!(fields.len(), 9);
             assert_ne!(fields[3], "-");
             assert_eq!(fields[8], "new");
-            deliver(&lifecycle, &mut out, 4, exe);
+            assert!(!deliver(&lifecycle, &mut out, 4, exe));
             assert!(out.is_empty());
             assert_eq!(CHECKS.get(), checks + 2);
             // A missing file is a failed check, not a row.
-            deliver(&lifecycle, &mut out, 5, &missing().0);
+            assert!(!deliver(&lifecycle, &mut out, 5, &missing().0));
             assert!(out.is_empty());
             assert!(summary().unwrap().contains("File or path not found = 1"));
         });
@@ -1083,6 +1097,215 @@ mod tests {
             deliver(&lifecycle, &mut out, 3, "C:\\a.exe:stream");
             assert!(out.is_empty());
             assert_eq!(summary(), None);
+        });
+    }
+
+    /// Output that cancels the lifecycle whenever it accepts something.
+    struct Cancelling<'a>(&'a Lifecycle<NoEtw>, Vec<u8>);
+
+    impl Write for Cancelling<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.cancel();
+            self.1.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A generated image cut `extra` bytes past its machine field, which shows
+    /// its architecture but not its version details.
+    fn incomplete(extra: usize) -> Vec<u8> {
+        let mut image = listed_fixture();
+        // The PE header offset, then a signature and the machine field.
+        let header = le32(&image, 0x3c).unwrap() as usize;
+        image.truncate(header + 6 + extra);
+        image
+    }
+
+    #[test]
+    fn only_a_whole_launch_row_counts_as_written() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        for mode in [Mode::Full, Mode::FilePermissions, Mode::Permissions] {
+            // Reports a first launch to `out` with a new inspector.
+            fn first<W: Write + Send>(mode: Mode, exe: &str, mut out: W) -> (bool, bool, W) {
+                fresh(move || {
+                    assert!(install(Inspector::new(mode)));
+                    let lifecycle = Lifecycle::new(NoEtw);
+                    let written = deliver(&lifecycle, &mut out, 3, exe);
+                    (written, lifecycle.cancelled(), out)
+                })
+            }
+            let (written, cancelled, row) = first(mode, exe, Vec::new());
+            assert!(written && !cancelled);
+            // A row cut short, even by only its line break, does not count.
+            for left in [0, 3, row.len() - 1] {
+                let out = Cursor::new(vec![0; left].into_boxed_slice());
+                let (written, cancelled, short) = first(mode, exe, out);
+                assert!(!written && cancelled);
+                assert!(short.get_ref()[..] == row[..left], "{mode:?}, {left}");
+            }
+        }
+        // Nothing is written once shutdown was requested.
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            lifecycle.cancel();
+            let mut out = Vec::new();
+            assert!(!deliver(&lifecycle, &mut out, 3, exe));
+            assert!(out.is_empty());
+        });
+    }
+
+    #[test]
+    fn changed_and_incomplete_rows_count_as_written() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let folder = Fixture::new("incomplete");
+            let file = folder.path("a.exe");
+            let path = file.to_str().unwrap();
+            for (extra, change) in [(0, "\tnew\n"), (4, "\tchanged\n")] {
+                std::fs::write(&file, incomplete(extra)).unwrap();
+                let mut out = Vec::new();
+                assert!(deliver(&lifecycle, &mut out, 3, path));
+                assert!(String::from_utf8(out).unwrap().ends_with(change));
+            }
+            assert!(!lifecycle.cancelled());
+            // Shutdown during the write drops the diagnostic, not the row.
+            std::fs::write(&file, incomplete(8)).unwrap();
+            let mut out = Cancelling(&lifecycle, Vec::new());
+            assert!(deliver(&lifecycle, &mut out, 3, path));
+            assert!(out.1.ends_with(b"\tchanged\n"));
+            let summary = summary().unwrap();
+            assert!(summary.contains("incomplete version checks"), "{summary}");
+            assert!(summary.ends_with(" = 2.\n"), "{summary}");
+        });
+    }
+
+    /// Optional work that reads a real lifecycle, with a clock and a pass
+    /// that never change.
+    struct Session<'a>(&'a Lifecycle<NoEtw>);
+
+    impl Reads for Session<'_> {
+        fn tick(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn cancelled(&self) -> bool {
+            self.0.cancelled()
+        }
+    }
+
+    const LIMITS: Limits = Limits {
+        tickets: 1,
+        observation_age: 1,
+        pass_age: 1,
+    };
+
+    #[test]
+    fn real_rows_decide_which_startup_visit_may_be_checked() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let folder = Fixture::new("delivery");
+        let file = folder.path("a.exe");
+        let path = file.to_str().unwrap();
+        // One executable is listed twice at startup and seen again live.
+        // Another is first seen live, then changed and listed.
+        std::fs::write(&file, incomplete(0)).unwrap();
+        let rows = fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let session = Session(&lifecycle);
+            let owner = Owner::new(Mode::Full, LIMITS, &session).unwrap();
+            let mut out = Vec::new();
+            // The generated object is a number.
+            let startup = |out: &mut Vec<u8>, object: u32, image: &str| {
+                let visit = owner.startup(
+                    3,
+                    |_| Some(object),
+                    |_| Some(image.to_owned()),
+                    |pid, image| deliver(&lifecycle, out, pid, image),
+                    |_| true,
+                );
+                assert!(visit.keep_listing);
+                (visit.written, visit.id.map(NonZeroU64::get), visit.job)
+            };
+            let (written, id, job) = startup(&mut out, 10, exe);
+            assert!(written && id == Some(1));
+            let job = job.unwrap();
+            // The job stays blocked while everything else is reported.
+            let (written, id, repeat) = startup(&mut out, 20, exe);
+            assert!(!written && id.is_none() && repeat.is_none());
+            assert!(!deliver(&lifecycle, &mut out, 3, exe));
+            assert!(deliver(&lifecycle, &mut out, 3, path));
+            std::fs::write(&file, incomplete(4)).unwrap();
+            let (written, id, full) = startup(&mut out, 30, path);
+            assert!(written && id == Some(2) && full.is_none());
+            let completion = job.evaluate(|&object| {
+                Ok(Evidence {
+                    marker: object,
+                    pass_start: 1,
+                    generation: 1,
+                })
+            });
+            let result = completion.unwrap().accept(|_| Ok(()));
+            assert_eq!(result, Some((NonZeroU64::MIN, 10)));
+            out
+        });
+        // The same sightings without optional work.
+        std::fs::write(&file, incomplete(0)).unwrap();
+        let ordinary = fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let mut out = Vec::new();
+            for image in [exe, exe, exe, path] {
+                deliver(&lifecycle, &mut out, 3, image);
+            }
+            std::fs::write(&file, incomplete(4)).unwrap();
+            deliver(&lifecycle, &mut out, 3, path);
+            out
+        });
+        assert_eq!(rows.iter().filter(|&&byte| byte == b'\n').count(), 3);
+        assert!(rows == ordinary, "optional work changed the output");
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_write_offers_no_check_and_ends_the_listing() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        fn visit(lifecycle: &Lifecycle<NoEtw>, out: &mut impl Write, exe: &str, written: bool) {
+            assert!(install(Inspector::new(Mode::Full)));
+            let session = Session(lifecycle);
+            let owner = Owner::new(Mode::Full, LIMITS, &session).unwrap();
+            let mut list = || {
+                owner.startup(
+                    3,
+                    |_| Some(()),
+                    |_| Some(exe.to_owned()),
+                    |pid, image| deliver(lifecycle, out, pid, image),
+                    |_| panic!("offered after shutdown"),
+                )
+            };
+            // As in the monitor, only the next visit ends the listing.
+            let visit = list();
+            assert!(visit.keep_listing && visit.job.is_none());
+            assert_eq!((visit.written, visit.id.is_some()), (written, written));
+            let visit = list();
+            assert!(!visit.keep_listing && !visit.written && visit.id.is_none());
+        }
+        fresh(|| {
+            let lifecycle = Lifecycle::new(NoEtw);
+            visit(&lifecycle, &mut Closed, exe, false);
+        });
+        fresh(|| {
+            let lifecycle = Lifecycle::new(NoEtw);
+            let mut out = Cancelling(&lifecycle, Vec::new());
+            visit(&lifecycle, &mut out, exe, true);
+            assert!(out.1.ends_with(b"\tnew\n"));
         });
     }
 
@@ -1278,7 +1501,7 @@ mod tests {
             let exe = std::env::current_exe().unwrap();
             let exe = exe.to_str().unwrap();
             let mut out = Vec::new();
-            deliver(&lifecycle, &mut out, 3, exe);
+            assert!(deliver(&lifecycle, &mut out, 3, exe));
             let line = String::from_utf8(std::mem::take(&mut out)).unwrap();
             let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split('\t').collect();
             assert_eq!(fields.len(), 10, "{line}");
@@ -1293,12 +1516,12 @@ mod tests {
                 "run the tests from a local NTFS or other ACL-capable disk"
             );
             // An unchanged repeat is silent and reads no permissions.
-            deliver(&lifecycle, &mut out, 4, exe);
+            assert!(!deliver(&lifecycle, &mut out, 4, exe));
             assert!(out.is_empty());
             assert_eq!(permissions::READS.get(), reads + 1);
             assert_eq!(CHECKS.get(), checks + 2);
             // A missing file is the same failed check as in full mode.
-            deliver(&lifecycle, &mut out, 5, &missing().0);
+            assert!(!deliver(&lifecycle, &mut out, 5, &missing().0));
             assert!(out.is_empty());
             assert!(summary().unwrap().contains("File or path not found = 1"));
         });
@@ -1381,17 +1604,17 @@ mod tests {
             let exe = std::env::current_exe().unwrap();
             let exe = exe.to_str().unwrap();
             let mut out = Vec::new();
-            deliver(&lifecycle, &mut out, 3, exe);
+            assert!(deliver(&lifecycle, &mut out, 3, exe));
             let line = String::from_utf8(std::mem::take(&mut out)).unwrap();
             let fields: Vec<&str> = line.strip_suffix('\n').unwrap().split('\t').collect();
             assert_eq!(fields.len(), 11, "{line}");
             assert_eq!(fields[8], "new");
             // Expects the test executable on a local ACL-capable disk.
             assert_eq!(permissions::READS.get(), reads + 2);
-            deliver(&lifecycle, &mut out, 4, exe);
+            assert!(!deliver(&lifecycle, &mut out, 4, exe));
             assert!(out.is_empty());
             assert_eq!(permissions::READS.get(), reads + 2);
-            deliver(&lifecycle, &mut out, 5, &missing().0);
+            assert!(!deliver(&lifecycle, &mut out, 5, &missing().0));
             assert!(out.is_empty());
             assert!(summary().unwrap().contains("File or path not found = 1"));
         });
