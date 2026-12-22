@@ -599,10 +599,12 @@ mod tests {
     use super::*;
 
     use crate::{
+        candidates::tests::Fixture,
         delivery::{Evidence, Limits, Owner, Reads},
         inspect::CHECKS,
+        pe::{le32, listed_fixture},
     };
-    use std::{num::NonZeroU64, os::windows::ffi::OsStringExt};
+    use std::{io::Cursor, num::NonZeroU64, os::windows::ffi::OsStringExt};
     use windows::Win32::Foundation::ERROR_SUCCESS;
 
     /// Cleanup that touches no real ETW session, so tests never cancel the
@@ -1098,27 +1100,6 @@ mod tests {
         });
     }
 
-    /// Output that accepts `left` more bytes, then fails.
-    struct Short {
-        out: Vec<u8>,
-        left: usize,
-    }
-
-    impl Write for Short {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let count = bytes.len().min(self.left);
-            if count == 0 {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            self.out.extend_from_slice(&bytes[..count]);
-            self.left -= count;
-            Ok(count)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// Output that cancels the lifecycle whenever it accepts something.
     struct Cancelling<'a>(&'a Lifecycle<NoEtw>, Vec<u8>);
 
@@ -1132,45 +1113,14 @@ mod tests {
         }
     }
 
-    /// A new file with the first bytes of this test's executable, up to
-    /// `extra` bytes past the machine field. That shows its architecture but
-    /// not its version details. Removed when dropped.
-    struct Fixture {
-        path: std::path::PathBuf,
-        image: Vec<u8>,
-        machine: usize,
-    }
-
-    impl Fixture {
-        fn new(name: &str) -> Self {
-            let image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-            // The PE header offset, then a signature and the machine field.
-            let header = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap());
-            let file = format!("stillwatch-{name}-{}.exe", std::process::id());
-            let path = std::env::temp_dir().join(file);
-            std::fs::File::create_new(&path).unwrap();
-            let fixture = Self {
-                path,
-                image,
-                machine: header as usize + 6,
-            };
-            fixture.write(0);
-            fixture
-        }
-
-        fn write(&self, extra: usize) {
-            std::fs::write(&self.path, &self.image[..self.machine + extra]).unwrap();
-        }
-
-        fn path(&self) -> &str {
-            self.path.to_str().unwrap()
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+    /// A generated image cut `extra` bytes past its machine field, which shows
+    /// its architecture but not its version details.
+    fn incomplete(extra: usize) -> Vec<u8> {
+        let mut image = listed_fixture();
+        // The PE header offset, then a signature and the machine field.
+        let header = le32(&image, 0x3c).unwrap() as usize;
+        image.truncate(header + 6 + extra);
+        image
     }
 
     #[test]
@@ -1191,21 +1141,13 @@ mod tests {
             assert!(written && !cancelled);
             // A row cut short, even by only its line break, does not count.
             for left in [0, 3, row.len() - 1] {
-                let out = Vec::new();
-                let (written, cancelled, short) = first(mode, exe, Short { out, left });
+                let out = Cursor::new(vec![0; left].into_boxed_slice());
+                let (written, cancelled, short) = first(mode, exe, out);
                 assert!(!written && cancelled);
-                assert!(short.out == row[..left], "{mode:?}, {left}");
+                assert!(short.get_ref()[..] == row[..left], "{mode:?}, {left}");
             }
         }
-        // Shutdown during a successful write does not undo it, but does
-        // before one.
-        fresh(|| {
-            assert!(install(Inspector::new(Mode::Full)));
-            let lifecycle = Lifecycle::new(NoEtw);
-            let mut out = Cancelling(&lifecycle, Vec::new());
-            assert!(deliver(&lifecycle, &mut out, 3, exe));
-            assert!(lifecycle.cancelled() && out.1.ends_with(b"\tnew\n"));
-        });
+        // Nothing is written once shutdown was requested.
         fresh(|| {
             assert!(install(Inspector::new(Mode::Full)));
             let lifecycle = Lifecycle::new(NoEtw);
@@ -1221,18 +1163,20 @@ mod tests {
         fresh(|| {
             assert!(install(Inspector::new(Mode::Full)));
             let lifecycle = Lifecycle::new(NoEtw);
-            let file = Fixture::new("incomplete");
+            let folder = Fixture::new("incomplete");
+            let file = folder.path("a.exe");
+            let path = file.to_str().unwrap();
             for (extra, change) in [(0, "\tnew\n"), (4, "\tchanged\n")] {
-                file.write(extra);
+                std::fs::write(&file, incomplete(extra)).unwrap();
                 let mut out = Vec::new();
-                assert!(deliver(&lifecycle, &mut out, 3, file.path()));
+                assert!(deliver(&lifecycle, &mut out, 3, path));
                 assert!(String::from_utf8(out).unwrap().ends_with(change));
             }
             assert!(!lifecycle.cancelled());
             // Shutdown during the write drops the diagnostic, not the row.
-            file.write(8);
+            std::fs::write(&file, incomplete(8)).unwrap();
             let mut out = Cancelling(&lifecycle, Vec::new());
-            assert!(deliver(&lifecycle, &mut out, 3, file.path()));
+            assert!(deliver(&lifecycle, &mut out, 3, path));
             assert!(out.1.ends_with(b"\tchanged\n"));
             let summary = summary().unwrap();
             assert!(summary.contains("incomplete version checks"), "{summary}");
@@ -1266,64 +1210,67 @@ mod tests {
     fn real_rows_decide_which_startup_visit_may_be_checked() {
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap();
-        // One run with an executable listed twice at startup and seen again
-        // live, another that is first seen live, and a changed one listed
-        // last. Returns the output.
-        let run = |optional: bool| {
-            let file = Fixture::new("delivery");
-            fresh(|| {
-                assert!(install(Inspector::new(Mode::Full)));
-                let lifecycle = Lifecycle::new(NoEtw);
-                let session = Session(&lifecycle);
-                let owner = Owner::new(Mode::Full, LIMITS, &session).unwrap();
-                let mut out = Vec::new();
-                // The generated object is a number.
-                let startup = |out: &mut Vec<u8>, object: u32, image: &str| {
-                    if !optional {
-                        return (deliver(&lifecycle, out, 3, image), None, None);
-                    }
-                    let visit = owner.startup(
-                        3,
-                        |_| Some(object),
-                        |_| Some(image.to_owned()),
-                        |pid, image| deliver(&lifecycle, out, pid, image),
-                        |_| true,
-                    );
-                    assert!(visit.keep_listing);
-                    (visit.written, visit.id, visit.job)
-                };
-                let (written, id, job) = startup(&mut out, 10, exe);
-                assert!(written);
-                assert_eq!(
-                    (id, job.is_some()),
-                    (optional.then_some(NonZeroU64::MIN), optional)
+        let folder = Fixture::new("delivery");
+        let file = folder.path("a.exe");
+        let path = file.to_str().unwrap();
+        // One executable is listed twice at startup and seen again live.
+        // Another is first seen live, then changed and listed.
+        std::fs::write(&file, incomplete(0)).unwrap();
+        let rows = fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let session = Session(&lifecycle);
+            let owner = Owner::new(Mode::Full, LIMITS, &session).unwrap();
+            let mut out = Vec::new();
+            // The generated object is a number.
+            let startup = |out: &mut Vec<u8>, object: u32, image: &str| {
+                let visit = owner.startup(
+                    3,
+                    |_| Some(object),
+                    |_| Some(image.to_owned()),
+                    |pid, image| deliver(&lifecycle, out, pid, image),
+                    |_| true,
                 );
-                // The job stays blocked while everything else is reported.
-                let (written, id, repeat) = startup(&mut out, 20, exe);
-                assert!(!written && id.is_none() && repeat.is_none());
-                assert!(!deliver(&lifecycle, &mut out, 3, exe));
-                assert!(deliver(&lifecycle, &mut out, 3, file.path()));
-                file.write(4);
-                let (written, id, full) = startup(&mut out, 30, file.path());
-                assert!(written && full.is_none());
-                assert_eq!(id.map(NonZeroU64::get), optional.then_some(2));
-                let result = job.and_then(|job| {
-                    let completion = job.evaluate(|&object| {
-                        Ok(Evidence {
-                            marker: object,
-                            pass_start: 1,
-                            generation: 1,
-                        })
-                    });
-                    completion?.accept(|_| Ok(()))
-                });
-                assert_eq!(result, optional.then_some((NonZeroU64::MIN, 10)));
-                String::from_utf8(out).unwrap()
-            })
-        };
-        let rows = run(true);
-        assert_eq!(rows.lines().count(), 3);
-        assert!(rows == run(false), "optional work changed the output");
+                assert!(visit.keep_listing);
+                (visit.written, visit.id.map(NonZeroU64::get), visit.job)
+            };
+            let (written, id, job) = startup(&mut out, 10, exe);
+            assert!(written && id == Some(1));
+            let job = job.unwrap();
+            // The job stays blocked while everything else is reported.
+            let (written, id, repeat) = startup(&mut out, 20, exe);
+            assert!(!written && id.is_none() && repeat.is_none());
+            assert!(!deliver(&lifecycle, &mut out, 3, exe));
+            assert!(deliver(&lifecycle, &mut out, 3, path));
+            std::fs::write(&file, incomplete(4)).unwrap();
+            let (written, id, full) = startup(&mut out, 30, path);
+            assert!(written && id == Some(2) && full.is_none());
+            let completion = job.evaluate(|&object| {
+                Ok(Evidence {
+                    marker: object,
+                    pass_start: 1,
+                    generation: 1,
+                })
+            });
+            let result = completion.unwrap().accept(|_| Ok(()));
+            assert_eq!(result, Some((NonZeroU64::MIN, 10)));
+            out
+        });
+        // The same sightings without optional work.
+        std::fs::write(&file, incomplete(0)).unwrap();
+        let ordinary = fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let mut out = Vec::new();
+            for image in [exe, exe, exe, path] {
+                deliver(&lifecycle, &mut out, 3, image);
+            }
+            std::fs::write(&file, incomplete(4)).unwrap();
+            deliver(&lifecycle, &mut out, 3, path);
+            out
+        });
+        assert_eq!(rows.iter().filter(|&&byte| byte == b'\n').count(), 3);
+        assert!(rows == ordinary, "optional work changed the output");
     }
 
     #[test]

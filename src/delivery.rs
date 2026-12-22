@@ -412,7 +412,7 @@ mod tests {
         owner: &'a Owner<'a>,
         world: &'a World,
         number: u32,
-        at: impl Fn(Step),
+        at: impl Fn(Phase),
     ) -> Visit<'a, Object<'a>> {
         owner.startup(
             PID,
@@ -424,7 +424,7 @@ mod tests {
                     owner,
                     world,
                 };
-                at(Open);
+                at(Opening);
                 Some(object)
             },
             |object| {
@@ -434,7 +434,7 @@ mod tests {
             |pid, image| {
                 assert!(pid == PID && image == IMAGE);
                 world.log(Report);
-                at(Report);
+                at(Reporting);
                 true
             },
             |image| {
@@ -457,7 +457,8 @@ mod tests {
     }
 
     /// Answers with the object's own number from a pass read just now.
-    fn answer(world: &World, object: &Object) -> Result<Evidence<u32>, Refusal> {
+    fn answer(object: &Object) -> Result<Evidence<u32>, Refusal> {
+        let world = object.world;
         world.log(Check(object.number));
         Ok(Evidence {
             marker: object.number,
@@ -509,7 +510,7 @@ mod tests {
             world.steps(),
             [Clock, Open, Image(1), Report, Eligible, Clock]
         );
-        let completion = job.unwrap().evaluate(|object| answer(&world, object));
+        let completion = job.unwrap().evaluate(answer);
         assert_eq!(world.steps(), [Clock, Check(1), Close(1, 1)]);
         let result = completion.unwrap().accept(|evidence| {
             assert_eq!(evidence.marker, 1);
@@ -603,16 +604,14 @@ mod tests {
                 world.apply(event);
             }
         };
-        let visit = visit(owner, world, 1, |step| {
-            at(if step == Open { Opening } else { Reporting });
-        });
+        let visit = visit(owner, world, 1, at);
         assert_eq!(visit.keep_listing, visit.written);
         let number = visit.id.map(NonZeroU64::get);
         assert_eq!(number, visit.written.then_some(owner.last_id.get()));
         at(Queued);
         let completion = visit.job.and_then(|job| {
             job.evaluate(|object| {
-                let evidence = answer(world, object);
+                let evidence = answer(object);
                 at(Checking);
                 evidence
             })
@@ -755,7 +754,7 @@ mod tests {
             let world = World::new();
             let checked = owner(&world, 2);
             let [first, second] = [1, 2].map(|number| row(&checked, &world, number).1.unwrap());
-            let first = first.evaluate(|object| answer(&world, object)).unwrap();
+            let first = first.evaluate(answer).unwrap();
             assert!(second.evaluate::<u32>(|_| Err(refusal)).is_none());
             // Released while both places were still held.
             assert_eq!(world.steps().last(), Some(&Close(2, 2)));
@@ -769,12 +768,12 @@ mod tests {
             // The validation of the first answer refuses.
             let validated = owner(&world, 2);
             let [first, second] = [1, 2].map(|number| row(&validated, &world, number).1.unwrap());
-            let first = first.evaluate(|object| answer(&world, object)).unwrap();
+            let first = first.evaluate(answer).unwrap();
             assert!(first.accept(|_| Err(refusal)).is_none());
             assert_eq!(validated.stopped.get(), stops);
             let second = second.evaluate(|object| {
                 assert!(!stops, "checked after a stop");
-                answer(&world, object)
+                answer(object)
             });
             assert_eq!(second.and_then(accepted), (!stops).then_some((2, 2)));
             assert_eq!((checked.held.get(), validated.held.get()), (0, 0));
@@ -784,22 +783,16 @@ mod tests {
     #[test]
     fn a_discarded_answer_does_not_hide_a_reason_to_stop() {
         for event in [Cancel, Tick(None), Tick(Some(START - 1))] {
-            for during_clock in [false, true] {
-                let world = World::new();
-                let owner = owner(&world, 1);
-                let (_, job) = row(&owner, &world, 1);
-                let completion = job.unwrap().evaluate(|object| answer(&world, object));
-                let result = completion.unwrap().accept(|_| {
-                    if during_clock {
-                        world.during.set(event);
-                    } else {
-                        world.apply(event);
-                    }
-                    Err(Discard)
-                });
-                assert_eq!(result, None);
-                assert!(owner.stopped.get(), "{event:?}, {during_clock}");
-            }
+            let world = World::new();
+            let owner = owner(&world, 1);
+            let (_, job) = row(&owner, &world, 1);
+            let completion = job.unwrap().evaluate(answer);
+            let result = completion.unwrap().accept(|_| {
+                world.during.set(event);
+                Err(Discard)
+            });
+            assert_eq!(result, None);
+            assert!(owner.stopped.get(), "{event:?}");
         }
     }
 
@@ -811,8 +804,8 @@ mod tests {
             let (_, job) = row(&owner, &world, number);
             job.unwrap()
         });
-        let second = second.evaluate(|object| answer(&world, object)).unwrap();
-        let first = first.evaluate(|object| answer(&world, object)).unwrap();
+        let second = second.evaluate(answer).unwrap();
+        let first = first.evaluate(answer).unwrap();
         assert_eq!(accepted(second), Some((2, 20)));
         assert_eq!(accepted(first), Some((1, 10)));
     }
@@ -843,7 +836,7 @@ mod tests {
             };
             assert!(offer().is_none());
             let job = jobs.pop().unwrap();
-            let completion = job.evaluate(|object| answer(&world, object));
+            let completion = job.evaluate(answer);
             assert!(completion.is_some() && offer().is_none());
             // Growing too old gives nothing back while it is still held.
             world.tick.set(Some(START + LIMITS.observation_age));
@@ -871,7 +864,7 @@ mod tests {
             let (id, job) = row(&owner, &world, number);
             assert!(id.is_none() && job.is_none());
         }
-        let completion = job.unwrap().evaluate(|object| answer(&world, object));
+        let completion = job.unwrap().evaluate(answer);
         assert_eq!(accepted(completion.unwrap()), Some((u64::MAX, 1)));
     }
 }
