@@ -14,6 +14,9 @@
 //! leave a stale answer until the pass expires. Only the signal may be used from
 //! other threads. The gate stays on the thread that made it.
 
+/// Copies one live process start with its unverified identity evidence.
+mod live;
+
 use super::{
     package_identity::Identity,
     package_match::{Evidence, Finding, Index},
