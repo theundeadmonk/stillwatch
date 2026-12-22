@@ -3,8 +3,7 @@
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`
 //! and nothing in the monitor, the commands or the output uses it. It opens
 //! no process, reads no package, account or system clock and writes nothing.
-//! Every such step is supplied. Only `packages::catalog::startup` supplies
-//! real ones, also just in tests.
+//! Every such step is supplied by the caller.
 //!
 //! One owner models the optional work of one monitoring run on one thread. In
 //! `worker` the checks run on a second thread, under the same rules and bound.

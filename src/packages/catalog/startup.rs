@@ -31,10 +31,7 @@ use crate::{
     processes::Process,
 };
 use std::{num::NonZeroU64, sync::OnceLock};
-use windows::{
-    Win32::Foundation::HANDLE,
-    core::{Owned, Result as WinResult},
-};
+use windows::core::Result as WinResult;
 
 /// One stable monotonic clock for both threads, the gate and the worker. Like
 /// `Cancelled`, it must not block, call back into the run or change the
@@ -82,7 +79,6 @@ impl Reads for Inputs<'_> {
 /// The steps that read Windows, or a script in tests. All run on the worker.
 trait Steps {
     type Object;
-    type Token;
     /// Lists the packages of the calling account from the start.
     fn list(&mut self) -> Option<Index>;
     /// Checks `object` once against the pass in `gate`.
@@ -91,8 +87,9 @@ trait Steps {
         object: &Self::Object,
         gate: &mut Gate<Clock>,
     ) -> Result<Correlation, Rejection>;
-    /// Tries to open the token the thread has only while impersonating.
-    fn thread_token(&mut self) -> WinResult<Self::Token>;
+    /// Tries to open the token the thread has only while impersonating, and
+    /// closes it again.
+    fn thread_token(&mut self) -> WinResult<()>;
 }
 
 /// The real steps.
@@ -100,7 +97,6 @@ struct Own;
 
 impl Steps for Own {
     type Object = Process;
-    type Token = Owned<HANDLE>;
     fn list(&mut self) -> Option<Index> {
         read_own()
     }
@@ -111,8 +107,8 @@ impl Steps for Own {
     ) -> Result<Correlation, Rejection> {
         process.correlate(gate)
     }
-    fn thread_token(&mut self) -> WinResult<Owned<HANDLE>> {
-        current_thread_token()
+    fn thread_token(&mut self) -> WinResult<()> {
+        current_thread_token().map(drop)
     }
 }
 
@@ -157,14 +153,13 @@ struct Adapter<'a, E: Events, S> {
 
 impl<'a, E: Events, S> Adapter<'a, E, S> {
     /// Lets `inputs` read the generation of the new `watch`. If they already
-    /// have a signal, the new watch is closed again. The error says what is
-    /// left of the subscription.
+    /// have a signal, the new watch is closed again and the error says what is
+    /// left of it.
     fn install(
         inputs: &'a Inputs<'a>,
-        watch: Result<Watch<Clock<'a>, E>, Detached>,
+        watch: Watch<Clock<'a>, E>,
         steps: S,
     ) -> Result<Self, Cleanup> {
-        let watch = watch?;
         let signal = watch.subscription.signal.clone();
         if inputs.signal.set(signal).is_err() {
             return Err(watch.close().into());
@@ -244,7 +239,7 @@ fn run<R, T>(
 ) -> Outcome<R, T> {
     let inputs = Inputs::new(clock, cancelled);
     Plan::new(mode, limits, &inputs).run(
-        || Adapter::install(&inputs, Watch::open(limits.pass_age, clock), Own),
+        || Adapter::install(&inputs, Watch::open(limits.pass_age, clock)?, Own),
         observe,
         |producer| listing(producer.map(Starts)),
         after_close,
@@ -253,11 +248,16 @@ fn run<R, T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{super::Kind, *};
+    use super::{
+        super::{
+            Kind,
+            tests::{key, no_token},
+        },
+        *,
+    };
     use crate::{
         delivery::worker::{End, tests::bounded},
         package_freshness::Answer,
-        package_identity::{Identity, Outcome as Name, Source, full_name},
         package_match::VersionCheck,
         package_scope::require_unelevated,
     };
@@ -268,8 +268,9 @@ mod tests {
         sync::Mutex,
         time::{Duration, Instant},
     };
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_TOKEN};
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
+    /// The name in `key`.
     const NAME: &str = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe";
     const LIMITS: Limits = Limits {
         tickets: 8,
@@ -279,10 +280,6 @@ mod tests {
 
     fn inputs() -> Inputs<'static> {
         Inputs::new(&|| Some(1), &|| false)
-    }
-
-    fn no_token() -> WinResult<()> {
-        Err(ERROR_NO_TOKEN.to_hresult().into())
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,7 +361,7 @@ mod tests {
             &'a self,
             inputs: &'a Inputs<'a>,
         ) -> Result<Adapter<'a, &'a Self, &'a Self>, Cleanup> {
-            Adapter::install(inputs, self.watch(inputs), self)
+            Adapter::install(inputs, self.watch(inputs)?, self)
         }
 
         /// Offers one object for each of `replies` through the real plan, and
@@ -421,7 +418,6 @@ mod tests {
 
     impl Steps for &World {
         type Object = (u64, Reply);
-        type Token = ();
         /// Lists `NAME` alone.
         fn list(&mut self) -> Option<Index> {
             self.reach(List);
@@ -441,12 +437,7 @@ mod tests {
             gate: &mut Gate<Clock>,
         ) -> Result<Correlation, Rejection> {
             self.reach(Check(number));
-            let name: Vec<u16> = NAME.encode_utf16().chain([0]).collect();
-            let found = gate.lookup(&Identity {
-                source: Source::Startup,
-                outcome: Name::Present(full_name(&name).expect("a valid name")),
-            })?;
-            assert_eq!(found, Answer::Unique);
+            assert_eq!(gate.lookup(&key())?, Answer::Unique);
             reply()
         }
         fn thread_token(&mut self) -> WinResult<()> {
@@ -576,8 +567,7 @@ mod tests {
         // The first is still the one that is read. A change between the
         // worker's sample and the gate's leaves a good pass, but not one with
         // the generation the worker compares.
-        let sampled = inputs.generation();
-        assert_eq!(sampled, 0);
+        assert_eq!(inputs.generation(), 0);
         world.signal().change();
         assert!(adapter.read());
         assert_eq!(inputs.generation(), 1);

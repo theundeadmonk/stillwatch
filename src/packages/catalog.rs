@@ -273,7 +273,7 @@ mod tests {
     type Clock = fn() -> Option<u64>;
     const CLOCK: Clock = || Some(1);
 
-    fn no_token() -> windows::core::Result<()> {
+    pub(super) fn no_token() -> windows::core::Result<()> {
         Err(ERROR_NO_TOKEN.to_hresult().into())
     }
 
@@ -281,7 +281,7 @@ mod tests {
         Some(Index::new(Pass::Finished, &[]))
     }
 
-    fn key() -> Identity {
+    pub(super) fn key() -> Identity {
         let name: Vec<u16> = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe\0"
             .encode_utf16()
             .collect();
