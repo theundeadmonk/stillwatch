@@ -600,11 +600,17 @@ mod tests {
 
     use crate::{
         candidates::tests::Fixture,
-        delivery::{Evidence, Limits, Owner, Reads},
+        delivery::{
+            Evidence, Limits, Owner, Reads, Refusal,
+            worker::{
+                Backend, Cleanup as Removal, End, Plan,
+                tests::{bounded, wait},
+            },
+        },
         inspect::CHECKS,
         pe::{le32, listed_fixture},
     };
-    use std::{io::Cursor, num::NonZeroU64, os::windows::ffi::OsStringExt};
+    use std::{io::Cursor, num::NonZeroU64, os::windows::ffi::OsStringExt, sync::mpsc::channel};
     use windows::Win32::Foundation::ERROR_SUCCESS;
 
     /// Cleanup that touches no real ETW session, so tests never cancel the
@@ -1271,6 +1277,100 @@ mod tests {
         });
         assert_eq!(rows.iter().filter(|&&byte| byte == b'\n').count(), 3);
         assert!(rows == ordinary, "optional work changed the output");
+    }
+
+    /// Answers with the generated object, which is a number.
+    struct Echo;
+
+    impl Backend<u32> for Echo {
+        type Marker = u32;
+        fn read(&mut self) -> bool {
+            true
+        }
+        fn check(&mut self, &object: &u32) -> std::result::Result<u32, Refusal> {
+            Ok(object)
+        }
+        fn validate(&mut self, _: &u32) -> std::result::Result<(), Refusal> {
+            Ok(())
+        }
+        fn remove(self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_blocked_worker_delays_and_changes_no_ordinary_row() {
+        bounded(|| {
+            let exe = std::env::current_exe().unwrap();
+            let exe = exe.to_str().unwrap();
+            let folder = Fixture::new("worker");
+            let [listed, live] = ["a.exe", "b.exe"].map(|name| folder.path(name));
+            for file in [&listed, &live] {
+                std::fs::write(file, incomplete(0)).unwrap();
+            }
+            let [listed, live] = [&listed, &live].map(|file| file.to_str().unwrap());
+
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let session = Session(&lifecycle);
+            let limits = Limits {
+                tickets: 2,
+                ..LIMITS
+            };
+            let (arrive, arrived) = channel();
+            let (release, released) = channel::<()>();
+            let out = RefCell::new(Vec::new());
+            let mut accepted = Vec::new();
+            let outcome = Plan::new(Mode::Full, limits, &session).run(
+                move || {
+                    arrive.send(()).unwrap();
+                    wait(&released);
+                    Ok(Echo)
+                },
+                |id, marker| accepted.push((id.get(), marker)),
+                |producer| {
+                    let producer = producer.unwrap();
+                    for (object, image) in [(10, exe), (20, listed)] {
+                        let visited = producer.startup(
+                            3,
+                            |_| Some(object),
+                            |_| Some(image.to_owned()),
+                            |pid, image| deliver(&lifecycle, &mut *out.borrow_mut(), pid, image),
+                            |_| true,
+                        );
+                        assert!(visited.keep_listing && visited.written);
+                        if object == 10 {
+                            wait(&arrived);
+                        }
+                    }
+                },
+                || {
+                    // Setup is still blocked, with the second job behind it.
+                    let out = &mut *out.borrow_mut();
+                    assert!(!deliver(&lifecycle, out, 3, exe));
+                    assert!(deliver(&lifecycle, out, 3, live));
+                    drop(release);
+                },
+            );
+            assert_eq!(
+                (outcome.end, outcome.cleanup),
+                (End::Drained, Removal::Clean)
+            );
+            assert_eq!(accepted, [(1, 10), (2, 20)]);
+
+            // The same sightings without a worker.
+            let ordinary = fresh(|| {
+                assert!(install(Inspector::new(Mode::Full)));
+                let mut out = Vec::new();
+                for image in [exe, listed, exe, live] {
+                    deliver(&lifecycle, &mut out, 3, image);
+                }
+                out
+            });
+            let out = out.into_inner();
+            assert_eq!(out.iter().filter(|&&byte| byte == b'\n').count(), 3);
+            assert!(out == ordinary, "the worker changed the output");
+        });
     }
 
     #[test]
