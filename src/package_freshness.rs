@@ -93,7 +93,8 @@ impl Signal {
         self.0.store(STOPPED, SeqCst);
     }
 
-    fn generation(&self) -> Result<u64, Rejection> {
+    /// The current generation, or `Stopped` for good.
+    pub(super) fn generation(&self) -> Result<u64, Rejection> {
         match self.0.load(SeqCst) {
             STOPPED => Err(Rejection::Stopped),
             generation => Ok(generation),

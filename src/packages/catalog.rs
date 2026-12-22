@@ -2,13 +2,17 @@
 //! calling account's packages.
 //!
 //! This module is test-only. Its parent declares it behind `#[cfg(test)]`
-//! and nothing in the monitor, the commands or the output uses it. It lists
-//! no packages itself and reads nothing about a reported change.
+//! and nothing in the monitor, the commands or the output uses it. It reads
+//! nothing about a reported change. Only `startup` lists packages, through
+//! `reader`.
 //!
 //! Every notification is only a hint to discard the pass. Windows may send
 //! one early, late, repeatedly or never, so an answer still describes one
 //! past listing and never current registration, and only the age limit bounds
 //! a missed change.
+
+/// Checks written startup rows against one such pass, on the delivery worker.
+mod startup;
 
 use super::Apartment;
 use crate::{
@@ -269,7 +273,7 @@ mod tests {
     type Clock = fn() -> Option<u64>;
     const CLOCK: Clock = || Some(1);
 
-    fn no_token() -> windows::core::Result<()> {
+    pub(super) fn no_token() -> windows::core::Result<()> {
         Err(ERROR_NO_TOKEN.to_hresult().into())
     }
 
@@ -277,7 +281,7 @@ mod tests {
         Some(Index::new(Pass::Finished, &[]))
     }
 
-    fn key() -> Identity {
+    pub(super) fn key() -> Identity {
         let name: Vec<u16> = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe\0"
             .encode_utf16()
             .collect();
