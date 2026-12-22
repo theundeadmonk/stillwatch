@@ -4,6 +4,10 @@
 //! package folder, manifest, file or app list is opened, and package text
 //! is untrusted.
 
+/// Indexes the same listing for `package_match`, also test-only.
+#[cfg(test)]
+mod reader;
+
 use crate::cell::escape;
 use std::{
     io::{self, Write},
