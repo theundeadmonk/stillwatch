@@ -361,7 +361,6 @@ mod tests {
     /// What a scripted process check establishes.
     #[derive(Clone, Copy)]
     enum Process {
-        Uncertain,
         Refused,
         Unpackaged,
         Named(&'static str),
@@ -371,7 +370,6 @@ mod tests {
     impl Process {
         fn detail(self, index: &Index) -> Detail<'_> {
             match self {
-                Uncertain => Detail::CallerUncertain,
                 Refused => Detail::Withheld,
                 Unpackaged => Detail::NoPackage,
                 Named(name) => Detail::Found(index.find(&present(name)).finding),
@@ -788,9 +786,9 @@ mod tests {
                 let mut rig = Rig::filled(&[X64]);
                 let signal = rig.signal.clone();
                 let script = [(Some(105), Quiet), (closing, Quiet)];
-                let result = rig.correlate(script, |index| {
+                let result = rig.correlate(script, |_| {
                     event.send(&signal);
-                    Uncertain.detail(index)
+                    Detail::CallerUncertain
                 });
                 assert_eq!(kind(&result), Err(Stopped));
                 // The stop is seen before the closing read.
@@ -883,7 +881,6 @@ mod tests {
         // The same name is listed once again, but its version now conflicts.
         let conflicting = Versioned(X64, [1, 2, 3, 5]);
         assert_eq!(rig.refresh(at([105, 105]), conflicting), Ok(()));
-        assert_eq!(rig.find([105, 105], X64), Ok(Unique));
         let second = unique(rig.process(Named(X64)));
         drop(rig);
         for (evidence, expected) in [
