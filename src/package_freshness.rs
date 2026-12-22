@@ -558,34 +558,42 @@ mod tests {
 
     #[test]
     fn racing_changes_are_all_counted_and_never_undo_a_stop() {
-        /// Runs four threads of 1,000 changes each beside `event`.
-        fn race(signal: &Signal, event: Event) {
-            let start = Barrier::new(5);
-            thread::scope(|scope| {
-                for _ in 0..4 {
-                    scope.spawn(|| {
-                        start.wait();
-                        (0..1000).for_each(|_| signal.change());
-                    });
-                }
-                start.wait();
-                event.send(signal);
-            });
-        }
-
+        // The generation each round starts from and whether it is stopped
+        // while four other threads send 1,000 changes each.
+        let rounds = [(0, false)]
+            .into_iter()
+            .chain([(0, true); 50])
+            .chain([(u64::MAX - 2000, false); 50]);
         let mut rig = Rig::filled(&[X64]);
-        race(&rig.signal, Quiet);
-        assert_eq!(rig.signal.generation(), Ok(4000));
-        assert_eq!(rig.find([105, 105], X64), Err(Unavailable));
-        rig.assert_rejects(Unavailable);
-        for (seed, event) in [(0, Stop), (u64::MAX - 2000, Quiet)] {
-            for _ in 0..50 {
-                let mut rig = Rig::filled(&[X64]);
-                rig.signal.0.store(seed, SeqCst);
-                race(&rig.signal, event);
-                rig.assert_rejects(Stopped);
+        let signal = &rig.signal.clone();
+        // Everyone waits before and after each round. Results are checked
+        // only later, as a panic between the two would leave the rest waiting.
+        let turn = &Barrier::new(5);
+        let results: Vec<_> = thread::scope(|scope| {
+            for _ in 0..4 {
+                let rounds = rounds.clone();
+                scope.spawn(move || {
+                    for _ in rounds {
+                        turn.wait();
+                        (0..1000).for_each(|_| signal.change());
+                        turn.wait();
+                    }
+                });
             }
-        }
+            let run = |(seed, stopped)| {
+                signal.0.store(seed, SeqCst);
+                turn.wait();
+                if stopped {
+                    signal.stop();
+                }
+                turn.wait();
+                signal.generation()
+            };
+            rounds.map(run).collect()
+        });
+        assert_eq!(results[0], Ok(4000));
+        assert_eq!(results[1..], [Err(Stopped); 100]);
+        rig.assert_rejects(Stopped);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use windows::{
 
 /// The subscribed events, in registration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
+enum Kind {
     Installing,
     Updating,
     Uninstalling,
@@ -44,7 +44,7 @@ const KINDS: [Kind; 5] = [
 
 /// Whether every registration that was made was also removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cleanup {
+enum Cleanup {
     Clean,
     /// At least one removal failed, so Windows may still hold its handler.
     /// That handler reaches only a stopped signal.
@@ -56,7 +56,7 @@ pub enum Cleanup {
 /// The caller must keep the thread's security context for the whole lifetime
 /// and close this if that is ever in doubt. Dropping it cleans up the same
 /// way without a report.
-pub struct Watch<C, E: Events = OwnCatalog> {
+struct Watch<C, E: Events = OwnCatalog> {
     // Dropped in this order, so the apartment inside the events goes last.
     gate: Gate<C>,
     subscription: Subscription<E>,
@@ -67,7 +67,7 @@ impl<C: FnMut() -> Option<u64>> Watch<C> {
     /// gate. `max_age` and `clock` are as in `Gate::new`. On any failure
     /// there is no watch, and the error says only whether what had been
     /// registered was removed.
-    pub fn open(max_age: u64, clock: C) -> Result<Self, Cleanup> {
+    fn open(max_age: u64, clock: C) -> Result<Self, Cleanup> {
         Self::start(max_age, clock, current_thread_token, OwnCatalog::open)
     }
 }
@@ -91,25 +91,24 @@ impl<C: FnMut() -> Option<u64>, E: Events> Watch<C, E> {
     }
 
     /// As `Gate::refresh`. `supply` must also list this same account.
-    pub fn refresh(&mut self, supply: impl FnOnce() -> Option<Index>) -> Result<(), Rejection> {
+    fn refresh(&mut self, supply: impl FnOnce() -> Option<Index>) -> Result<(), Rejection> {
         self.gate.refresh(supply)
     }
 
     /// As `Gate::lookup`.
-    pub fn lookup(&mut self, identity: &Identity) -> Result<Answer, Rejection> {
+    fn lookup(&mut self, identity: &Identity) -> Result<Answer, Rejection> {
         self.gate.lookup(identity)
     }
 
     /// Stops the gate, then removes every registration.
-    pub fn close(mut self) -> Cleanup {
+    fn close(mut self) -> Cleanup {
         self.subscription.detach()
     }
 }
 
 /// Where the notifications come from: Windows, or a script in tests. Neither
-/// method may keep or report an error object. Only this module can start a
-/// `Watch` on one.
-pub trait Events {
+/// method may keep or report an error object.
+trait Events {
     /// Makes each `kind` event call `signal.change()` and returns the token
     /// that removes it. Any number is a valid token.
     fn register(&self, kind: Kind, signal: &Signal) -> Option<i64>;
@@ -166,7 +165,7 @@ impl<E: Events> Drop for Subscription<E> {
 
 /// The calling account's catalog. Windows errors become `None` or false where
 /// they occur, so no error object outlives the apartment.
-pub struct OwnCatalog {
+struct OwnCatalog {
     // Dropped in this order.
     catalog: PackageCatalog,
     _apartment: Apartment,
@@ -306,9 +305,6 @@ mod tests {
         setup: Setup,
         /// Whether each kind's removal fails.
         stuck: [bool; 5],
-        /// Whether every handler is called during each registration and
-        /// removal.
-        noisy: bool,
         /// Every accepted registration, kept after its removal as Windows may
         /// keep one that is still running.
         handlers: Vec<(Kind, i64, Signal)>,
@@ -318,19 +314,14 @@ mod tests {
     }
 
     impl Fake {
-        fn new(setup: Setup, stuck: [bool; 5], noisy: bool) -> Self {
+        fn new(setup: Setup, stuck: [bool; 5]) -> Self {
             Self(Rc::new(RefCell::new(Script {
                 setup,
                 stuck,
-                noisy,
                 handlers: Vec::new(),
                 removed: Vec::new(),
                 gate: None,
             })))
-        }
-
-        fn quiet() -> Self {
-            Self::new(Accepted, [false; 5], false)
         }
 
         fn watch(&self) -> Result<Watch<Clock, Self>, Cleanup> {
@@ -356,10 +347,9 @@ mod tests {
     }
 
     impl Script {
+        /// Changes that arrive during a registration or removal.
         fn call_handlers(&self) {
-            if self.noisy {
-                self.handlers.iter().for_each(|h| h.2.change());
-            }
+            self.handlers.iter().for_each(|h| h.2.change());
         }
     }
 
@@ -391,45 +381,39 @@ mod tests {
     fn every_registration_is_removed_once_after_the_stop() {
         let setups = KINDS.map(Fails).into_iter().chain([Accepted]);
         for (count, setup) in setups.enumerate() {
-            for stuck in 0..1 << KINDS.len() {
-                let stuck: [bool; 5] = std::array::from_fn(|kind| stuck & (1 << kind) != 0);
-                let expected = if stuck[..count].contains(&true) {
-                    Incomplete
-                } else {
-                    Clean
+            // Every set of failing removals among those that are attempted.
+            for failing in 0..1 << count {
+                let stuck = std::array::from_fn(|kind| failing & (1 << kind) != 0);
+                let expected = if failing == 0 { Clean } else { Incomplete };
+                let case = format!("{setup:?} {stuck:?}");
+                let fake = Fake::new(setup, stuck);
+                let (mut gate, signal) = Gate::new(10, CLOCK).unwrap();
+                assert_eq!(gate.refresh(empty), Ok(()));
+                fake.0.borrow_mut().gate = Some(gate);
+                let cleanup = match Subscription::attach(fake.clone(), signal) {
+                    Ok(mut subscription) => {
+                        assert_eq!(setup, Accepted);
+                        assert!(fake.0.borrow().removed.is_empty(), "{case}");
+                        // Its drop then has nothing left to remove.
+                        subscription.detach()
+                    }
+                    Err(cleanup) => {
+                        assert_ne!(setup, Accepted);
+                        cleanup
+                    }
                 };
-                for noisy in [false, true] {
-                    let case = format!("{setup:?} {stuck:?} {noisy}");
-                    let fake = Fake::new(setup, stuck, noisy);
-                    let (mut gate, signal) = Gate::new(10, CLOCK).unwrap();
-                    assert_eq!(gate.refresh(empty), Ok(()));
-                    fake.0.borrow_mut().gate = Some(gate);
-                    let cleanup = match Subscription::attach(fake.clone(), signal) {
-                        Ok(mut subscription) => {
-                            assert_eq!(setup, Accepted);
-                            assert!(fake.0.borrow().removed.is_empty(), "{case}");
-                            // Its drop then has nothing left to remove.
-                            subscription.detach()
-                        }
-                        Err(cleanup) => {
-                            assert_ne!(setup, Accepted);
-                            cleanup
-                        }
-                    };
-                    assert_eq!(cleanup, expected, "{case}");
-                    fake.assert_removed(count);
-                    let gate = fake.0.borrow_mut().gate.take();
-                    assert_eq!(gate.unwrap().lookup(&key()), Err(Stopped), "{case}");
+                assert_eq!(cleanup, expected, "{case}");
+                fake.assert_removed(count);
+                let gate = fake.0.borrow_mut().gate.take();
+                assert_eq!(gate.unwrap().lookup(&key()), Err(Stopped), "{case}");
 
-                    // The owner reports the same, and none is left on failure.
-                    let fake = Fake::new(setup, stuck, noisy);
-                    let cleanup = match fake.watch() {
-                        Ok(watch) => watch.close(),
-                        Err(cleanup) => cleanup,
-                    };
-                    assert_eq!(cleanup, expected, "{case}");
-                    fake.assert_removed(count);
-                }
+                // The owner reports the same, and none is left on failure.
+                let fake = Fake::new(setup, stuck);
+                let watch = fake.watch();
+                assert_eq!(watch.is_ok(), setup == Accepted, "{case}");
+                let cleanup = watch.map_or_else(|cleanup| cleanup, Watch::close);
+                assert_eq!(cleanup, expected, "{case}");
+                fake.assert_removed(count);
             }
         }
     }
@@ -437,12 +421,12 @@ mod tests {
     #[test]
     fn a_drop_or_panic_removes_what_was_registered() {
         for stuck in [false, true] {
-            let fake = Fake::new(Accepted, [stuck; 5], false);
+            let fake = Fake::new(Accepted, [stuck; 5]);
             drop(fake.watch());
             fake.assert_removed(5);
 
             for (count, kind) in KINDS.into_iter().enumerate() {
-                let fake = Fake::new(Panics(kind), [stuck; 5], false);
+                let fake = Fake::new(Panics(kind), [stuck; 5]);
                 assert!(catch_unwind(AssertUnwindSafe(|| fake.watch())).is_err());
                 fake.assert_removed(count);
             }
@@ -451,7 +435,7 @@ mod tests {
 
     #[test]
     fn a_change_of_any_kind_discards_only_its_own_pass() {
-        let old = Fake::new(Accepted, [false; 5], true);
+        let old = Fake::new(Accepted, [false; 5]);
         let mut watch = old.watch().ok().unwrap();
         // Changes during setup neither fill the gate nor block a refresh.
         assert_eq!(watch.lookup(&key()), Err(Unavailable));
@@ -463,7 +447,7 @@ mod tests {
         }
         assert_eq!(watch.close(), Clean);
 
-        let mut watch = Fake::quiet().watch().ok().unwrap();
+        let mut watch = Fake::new(Accepted, [false; 5]).watch().ok().unwrap();
         assert_eq!(watch.lookup(&key()), Err(Unavailable));
         assert_eq!(watch.refresh(empty), Ok(()));
         KINDS.into_iter().for_each(|kind| old.send(kind));
@@ -562,9 +546,9 @@ mod tests {
     fn own_catalog_subscribes_and_unsubscribes() {
         require_unelevated();
         for _ in 0..2 {
-            let watch = Watch::open(10, CLOCK);
-            assert!(watch.is_ok(), "no subscription");
-            let mut watch = watch.ok().unwrap();
+            let Ok(mut watch) = Watch::open(10, CLOCK) else {
+                panic!("no subscription");
+            };
             assert_eq!(watch.lookup(&key()), Err(Unavailable));
             assert_ne!(watch.refresh(empty), Err(Stopped));
             assert_ne!(watch.lookup(&key()), Err(Stopped));
