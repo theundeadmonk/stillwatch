@@ -123,6 +123,11 @@ impl Index {
         Self(Some(entries))
     }
 
+    /// Whether this is a usable pass, even one without records.
+    pub(super) fn is_complete(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Whether this is a usable pass with at least one record.
     pub fn has_entries(&self) -> bool {
         self.0.as_ref().is_some_and(|entries| !entries.is_empty())
