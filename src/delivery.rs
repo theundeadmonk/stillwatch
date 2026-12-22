@@ -174,7 +174,7 @@ impl<'a> Owner<'a> {
             Mode::PathsOnly => false,
         };
         let positive = limits.tickets > 0 && limits.observation_age > 0 && limits.pass_age > 0;
-        (inspects && positive).then_some(Self {
+        (inspects && positive).then(|| Self {
             context: Context::new(reads, limits, Arc::default()),
             last_id: Cell::new(0),
         })

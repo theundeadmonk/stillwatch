@@ -471,6 +471,9 @@ pub mod tests {
         last: Mutex<Option<Step>>,
         log: Mutex<Vec<Step>>,
         shared: OnceLock<Arc<Shared>>,
+        /// Whether `UntilStopped` saw the stop, as a panic may hide that it
+        /// did not.
+        saw_stop: AtomicBool,
     }
 
     impl World {
@@ -486,6 +489,7 @@ pub mod tests {
                 last: Mutex::default(),
                 log: Mutex::default(),
                 shared: OnceLock::new(),
+                saw_stop: AtomicBool::new(false),
             }
         }
 
@@ -537,6 +541,7 @@ pub mod tests {
                             assert!(Instant::now() < deadline, "never stopped");
                             thread::yield_now();
                         }
+                        self.saw_stop.store(true, SeqCst);
                     }
                 }
             }
@@ -1174,6 +1179,7 @@ pub mod tests {
                     "listing"
                 };
                 assert_eq!(panic.downcast_ref(), Some(&expected));
+                assert!(world.saw_stop.load(SeqCst), "{expected} at {blocked:?}");
                 let steps = world.steps(|step| !matches!(step, Setup | Read | Check(1)));
                 assert_eq!(steps, [Close(1, 2), Close(2, 1), Remove]);
                 world.assert_settled();
