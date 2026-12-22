@@ -30,13 +30,22 @@ use crate::{
     packages::reader::read_own,
     processes::Process,
 };
-use std::{num::NonZeroU64, sync::OnceLock};
+use std::{
+    num::NonZeroU64,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    thread::{self, ThreadId},
+};
 use windows::core::Result as WinResult;
 
 /// One stable monotonic clock for both threads, the gate and the worker. Like
 /// `Cancelled`, it must not block, call back into the run or change the
 /// thread's identity.
 type Clock<'a> = &'a (dyn Fn() -> Option<u64> + Sync);
+/// The same clock as `Inputs` checks it, for the gate.
+type GateClock<'a> = Box<dyn FnMut() -> Option<u64> + 'a>;
 /// Whether the monitoring run was cancelled, which is permanent.
 type Cancelled<'a> = &'a (dyn Fn() -> bool + Sync);
 
@@ -48,9 +57,18 @@ const ENDED: u64 = u64::MAX;
 struct Inputs<'a> {
     clock: Clock<'a>,
     cancelled: Cancelled<'a>,
-    /// The signal of this run's only subscription, set once by `install`.
+    /// Set once, by `install`.
+    binding: OnceLock<Binding>,
+}
+
+/// The worker of one run and its only subscription.
+struct Binding {
     /// `Reads` gives out no more than its generation.
-    signal: OnceLock<Signal>,
+    signal: Signal,
+    worker: ThreadId,
+    /// The latest tick the worker got, whether for the gate or for itself. Each
+    /// also compares its own ticks, but neither sees the other's.
+    last_tick: AtomicU64,
 }
 
 impl<'a> Inputs<'a> {
@@ -58,17 +76,31 @@ impl<'a> Inputs<'a> {
         Self {
             clock,
             cancelled,
-            signal: OnceLock::new(),
+            binding: OnceLock::new(),
         }
+    }
+
+    fn gate_clock(&'a self) -> GateClock<'a> {
+        Box::new(|| self.tick())
     }
 }
 
 impl Reads for Inputs<'_> {
+    /// `None` also for a tick before the worker's last one, on the worker only.
+    /// The listing thread reads the clock independently, so the order in which
+    /// the two threads get here says nothing.
     fn tick(&self) -> Option<u64> {
-        (self.clock)()
+        let tick = (self.clock)()?;
+        let binding = self.binding.get();
+        let own = binding.filter(|binding| binding.worker == thread::current().id());
+        let last = own.map_or(0, |binding| binding.last_tick.fetch_max(tick, SeqCst));
+        (tick >= last).then_some(tick)
     }
     fn generation(&self) -> u64 {
-        let generation = self.signal.get().map(Signal::generation);
+        let generation = self
+            .binding
+            .get()
+            .map(|binding| binding.signal.generation());
         generation.and_then(Result::ok).unwrap_or(ENDED)
     }
     fn cancelled(&self) -> bool {
@@ -85,7 +117,7 @@ trait Steps {
     fn correlate(
         &mut self,
         object: &Self::Object,
-        gate: &mut Gate<Clock>,
+        gate: &mut Gate<GateClock>,
     ) -> Result<Correlation, Rejection>;
     /// Tries to open the token the thread has only while impersonating, and
     /// closes it again.
@@ -103,7 +135,7 @@ impl Steps for Own {
     fn correlate(
         &mut self,
         process: &Process,
-        gate: &mut Gate<Clock>,
+        gate: &mut Gate<GateClock>,
     ) -> Result<Correlation, Rejection> {
         process.correlate(gate)
     }
@@ -147,21 +179,25 @@ impl From<Detached> for Cleanup {
 /// The worker's side of one run.
 struct Adapter<'a, E: Events, S> {
     inputs: &'a Inputs<'a>,
-    watch: Watch<Clock<'a>, E>,
+    watch: Watch<GateClock<'a>, E>,
     steps: S,
 }
 
 impl<'a, E: Events, S> Adapter<'a, E, S> {
-    /// Lets `inputs` read the generation of the new `watch`. If they already
-    /// have a signal, the new watch is closed again and the error says what is
-    /// left of it.
+    /// Binds `inputs` to the new `watch`, whose clock is their `gate_clock`, and
+    /// to this thread, the worker. If they already have a binding, the new watch
+    /// is closed again and the error says what is left of it.
     fn install(
         inputs: &'a Inputs<'a>,
-        watch: Watch<Clock<'a>, E>,
+        watch: Watch<GateClock<'a>, E>,
         steps: S,
     ) -> Result<Self, Cleanup> {
-        let signal = watch.subscription.signal.clone();
-        if inputs.signal.set(signal).is_err() {
+        let binding = Binding {
+            signal: watch.subscription.signal.clone(),
+            worker: thread::current().id(),
+            last_tick: AtomicU64::new(0),
+        };
+        if inputs.binding.set(binding).is_err() {
             return Err(watch.close().into());
         }
         Ok(Self {
@@ -239,7 +275,10 @@ fn run<R, T>(
 ) -> Outcome<R, T> {
     let inputs = Inputs::new(clock, cancelled);
     Plan::new(mode, limits, &inputs).run(
-        || Adapter::install(&inputs, Watch::open(limits.pass_age, clock)?, Own),
+        || {
+            let watch = Watch::open(limits.pass_age, inputs.gate_clock())?;
+            Adapter::install(&inputs, watch, Own)
+        },
         observe,
         |producer| listing(producer.map(Starts)),
         after_close,
@@ -262,6 +301,7 @@ mod tests {
         package_scope::require_unelevated,
     };
     use std::{
+        collections::VecDeque,
         panic::resume_unwind,
         path::Path,
         process,
@@ -272,6 +312,8 @@ mod tests {
 
     /// The name in `key`.
     const NAME: &str = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe";
+    const PID: u32 = 4244;
+    const IMAGE: &str = "image";
     const LIMITS: Limits = Limits {
         tickets: 8,
         observation_age: 10,
@@ -302,6 +344,8 @@ mod tests {
         fails: Option<Kind>,
         removes: bool,
         token: fn() -> WinResult<()>,
+        /// The worker's clock reads, the gate's among them. Any others are 1.
+        ticks: Mutex<VecDeque<u64>>,
         /// Happens during the first such step.
         event: Mutex<Option<(Step, Event)>>,
         signal: OnceLock<Signal>,
@@ -321,6 +365,7 @@ mod tests {
                 fails: None,
                 removes: true,
                 token: no_token,
+                ticks: Mutex::default(),
                 event: Mutex::default(),
                 signal: OnceLock::new(),
                 log: Mutex::default(),
@@ -352,9 +397,11 @@ mod tests {
 
         fn watch<'a>(
             &'a self,
-            inputs: &Inputs<'a>,
-        ) -> Result<Watch<Clock<'a>, &'a Self>, Detached> {
-            Watch::start(LIMITS.pass_age, inputs.clock, no_token, || Some(self))
+            inputs: &'a Inputs<'a>,
+        ) -> Result<Watch<GateClock<'a>, &'a Self>, Detached> {
+            Watch::start(LIMITS.pass_age, inputs.gate_clock(), no_token, || {
+                Some(self)
+            })
         }
 
         fn install<'a>(
@@ -367,7 +414,13 @@ mod tests {
         /// Offers one object for each of `replies` through the real plan, and
         /// requires every row to be written.
         fn run(&self, replies: &[Reply]) -> Run {
-            let inputs = inputs();
+            let listing = thread::current().id();
+            let clock = || {
+                let worker = thread::current().id() != listing;
+                let scripted = worker.then(|| self.ticks.lock().unwrap().pop_front());
+                scripted.flatten().or(Some(1))
+            };
+            let inputs = Inputs::new(&clock, &|| false);
             let mut accepted = Vec::new();
             let outcome = Plan::new(Mode::Full, LIMITS, &inputs).run(
                 || {
@@ -381,9 +434,9 @@ mod tests {
                     let mut rows = Vec::new();
                     for (number, &reply) in (1..).zip(replies) {
                         let visited = producer.startup(
-                            4244,
+                            PID,
                             |_| Some((number, reply)),
-                            |_| Some("image".to_owned()),
+                            |_| Some(IMAGE.to_owned()),
                             |_, _| {
                                 rows.push(number);
                                 true
@@ -434,7 +487,7 @@ mod tests {
         fn correlate(
             &mut self,
             &(number, reply): &(u64, Reply),
-            gate: &mut Gate<Clock>,
+            gate: &mut Gate<GateClock>,
         ) -> Result<Correlation, Rejection> {
             self.reach(Check(number));
             assert_eq!(gate.lookup(&key())?, Answer::Unique);
@@ -539,6 +592,51 @@ mod tests {
                 assert_eq!(world.signal().generation(), Err(Rejection::Stopped));
             }
         });
+    }
+
+    /// Each reads for the first job, the pass before and after, the check, the
+    /// lookup before and after, and the acceptance.
+    #[test]
+    fn a_clock_that_steps_back_between_the_gate_and_the_worker_ends_the_run() {
+        bounded(|| {
+            for (ticks, accepted, end) in [
+                ([1, 1, 3, 3, 4, 4, 5, 5], 1, End::Drained),
+                // Back at the acceptance, after the pass had expired for the
+                // worker but not for the gate.
+                ([1, 1, 3, 3, 4, 4, 11, 5], 0, End::Stopped),
+                // Back at the lookup, but not behind the gate's own last read.
+                ([1, 1, 3, 3, 4, 3, 3, 4], 0, End::Stopped),
+            ] {
+                let world = World {
+                    ticks: Mutex::new(ticks.into()),
+                    ..World::new()
+                };
+                let run = world.run(&[agrees]);
+                assert_eq!((run.accepted.len(), run.end), (accepted, end), "{ticks:?}");
+                assert_eq!(run.cleanup, Cleanup::Clean);
+            }
+        });
+    }
+
+    #[test]
+    fn only_the_worker_must_not_read_an_earlier_tick() {
+        let now = AtomicU64::new(5);
+        let clock = || Some(now.load(SeqCst));
+        let (inputs, world) = (Inputs::new(&clock, &|| false), World::new());
+        let adapter = world.install(&inputs).expect("a first binding");
+        let mut gate_clock = inputs.gate_clock();
+        assert_eq!((inputs.tick(), gate_clock()), (Some(5), Some(5)));
+        now.store(4, SeqCst);
+        assert_eq!((inputs.tick(), gate_clock()), (None, None));
+        // Another thread may be late, and does not move the worker's last tick.
+        let other = |tick| {
+            now.store(tick, SeqCst);
+            thread::scope(|scope| scope.spawn(|| inputs.tick()).join().unwrap())
+        };
+        assert_eq!((other(4), other(9)), (Some(4), Some(9)));
+        now.store(6, SeqCst);
+        assert_eq!((gate_clock(), inputs.tick()), (Some(6), Some(6)));
+        assert!(adapter.remove());
     }
 
     #[test]
@@ -656,9 +754,9 @@ mod tests {
         });
     }
 
-    /// The real runner. It opens this process but never the catalog.
+    /// The real runner, which reads nothing of Windows here.
     #[test]
-    fn a_run_without_viable_work_opens_no_catalog() {
+    fn a_run_that_is_bypassed_or_lists_nothing_opens_no_catalog() {
         bounded(|| {
             let no_tickets = Limits {
                 tickets: 0,
@@ -679,37 +777,51 @@ mod tests {
                 assert_eq!(outcome.cleanup, Cleanup::NotNeeded);
             }
 
-            let own = process::id();
-            // (cancelled, process, writes, whether it is reported, end)
-            for (cancelled, pid, writes, reported, end) in [
-                (false, own, true, true, End::Drained),
-                (false, own, false, true, End::Drained),
-                (false, u32::MAX, true, false, End::Drained),
-                (true, own, true, false, End::Stopped),
+            let outcome = run(
+                Mode::Full,
+                LIMITS,
+                &|| panic!("a clock read"),
+                &|| false,
+                |_, _| panic!("an answer"),
+                |starts| starts.is_some(),
+                || (),
+            );
+            assert!(outcome.listing);
+            assert_eq!(outcome.end, End::Drained);
+            assert_eq!(outcome.cleanup, Cleanup::NotNeeded);
+        });
+    }
+
+    #[test]
+    fn a_row_that_is_not_viable_opens_no_catalog() {
+        bounded(|| {
+            for (cancelled, writes, eligible, end) in [
+                (false, false, true, End::Drained),
+                (false, true, false, End::Drained),
+                (true, true, true, End::Stopped),
             ] {
-                let mut reports = 0;
-                let outcome = run(
-                    Mode::Full,
-                    LIMITS,
-                    &|| Some(1),
-                    &|| cancelled,
+                let world = World::new();
+                let cancelled = || cancelled;
+                let inputs = Inputs::new(&|| Some(1), &cancelled);
+                let outcome = Plan::new(Mode::Full, LIMITS, &inputs).run(
+                    || world.install(&inputs),
                     |_, _| panic!("an answer"),
-                    |starts| {
-                        let report = |_, _: &str| {
-                            reports += 1;
-                            writes
-                        };
-                        // Not eligible, whether written or not.
-                        starts.expect("a producer").startup(pid, report, |_| false)
+                    |producer| {
+                        producer.expect("a producer").startup(
+                            PID,
+                            |_| Some((1, agrees as Reply)),
+                            |_| Some(IMAGE.to_owned()),
+                            |_, _| writes,
+                            |_| eligible,
+                        )
                     },
                     || (),
                 );
                 let visited = outcome.listing;
-                assert_eq!(visited.keep_listing, !cancelled);
-                assert_eq!(visited.written, reported && writes);
-                assert_eq!(visited.id.is_some(), visited.written);
-                assert_eq!(reports, u32::from(reported));
+                assert_eq!(visited.keep_listing, !cancelled());
+                assert_eq!(visited.written, writes && !cancelled());
                 assert_eq!((outcome.end, outcome.cleanup), (end, Cleanup::NotNeeded));
+                assert!(world.signal.get().is_none());
             }
         });
     }

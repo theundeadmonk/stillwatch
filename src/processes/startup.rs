@@ -13,8 +13,8 @@
 //! they said at the time. It proves nothing about the file on disk, ownership
 //! or current registration, and its ID and name are not for a later lookup.
 //!
-//! `observe` makes both reads at once and closes the handle before it
-//! returns. A caller that checks the package later keeps the `Process` itself
+//! `observe` makes both reads in one call, one after the other, and closes the
+//! handle before it returns. A caller that checks the package later keeps the `Process` itself
 //! until then, on whichever thread does it.
 
 use crate::package_freshness::{Correlation, Gate, Rejection};
