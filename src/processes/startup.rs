@@ -14,8 +14,8 @@
 //! or current registration, and its ID and name are not for a later lookup.
 //!
 //! `observe` makes both reads in one call, one after the other, and closes the
-//! handle before it returns. A caller that checks the package later keeps the `Process` itself
-//! until then, on whichever thread does it.
+//! handle before it returns. A caller that checks the package later keeps the
+//! `Process` itself until then, on whichever thread does it.
 
 use crate::package_freshness::{Correlation, Gate, Rejection};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

@@ -13,9 +13,9 @@
 //! written whatever happens here.
 //!
 //! The subscription, the pass and every WinRT object stay on the worker. Only
-//! process objects go to it and only a generation is shared. An accepted answer
-//! says what one check found when it ran. It is no permission to publish it
-//! later.
+//! process objects go to it. It shares no more than a generation, its thread ID
+//! and its last tick. An accepted answer says what one check found when it ran.
+//! It is no permission to publish it later.
 
 use super::{Cleanup as Detached, Events, Watch};
 use crate::{
@@ -97,11 +97,10 @@ impl Reads for Inputs<'_> {
         (tick >= last).then_some(tick)
     }
     fn generation(&self) -> u64 {
-        let generation = self
-            .binding
+        self.binding
             .get()
-            .map(|binding| binding.signal.generation());
-        generation.and_then(Result::ok).unwrap_or(ENDED)
+            .and_then(|binding| binding.signal.generation().ok())
+            .unwrap_or(ENDED)
     }
     fn cancelled(&self) -> bool {
         (self.cancelled)()
@@ -297,7 +296,7 @@ mod tests {
     use crate::{
         delivery::worker::{End, tests::bounded},
         package_freshness::Answer,
-        package_match::VersionCheck,
+        package_match::{Pass, Row, VersionCheck},
         package_scope::require_unelevated,
     };
     use std::{
@@ -319,10 +318,6 @@ mod tests {
         observation_age: 10,
         pass_age: 10,
     };
-
-    fn inputs() -> Inputs<'static> {
-        Inputs::new(&|| Some(1), &|| false)
-    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
@@ -474,14 +469,13 @@ mod tests {
         /// Lists `NAME` alone.
         fn list(&mut self) -> Option<Index> {
             self.reach(List);
-            let mut left = [true, false].into_iter();
-            Index::read(
-                || left.next(),
-                || {
-                    let name: Vec<u16> = NAME.encode_utf16().collect();
-                    Some((name, None, [None; 4]))
-                },
-            )
+            let name: Vec<u16> = NAME.encode_utf16().collect();
+            let row = Row {
+                full_name: Some(&name),
+                version: None,
+                flags: [None; 4],
+            };
+            Some(Index::new(Pass::Finished, &[row]))
         }
         /// Replies only after the gate itself found `NAME`.
         fn correlate(
@@ -641,7 +635,7 @@ mod tests {
 
     #[test]
     fn a_pass_needs_the_only_binding_of_its_run() {
-        let (inputs, world) = (inputs(), World::new());
+        let (inputs, world) = (Inputs::new(&|| Some(1), &|| false), World::new());
         let mut unbound = Adapter {
             inputs: &inputs,
             watch: world.watch(&inputs).expect("a watch"),
@@ -684,9 +678,8 @@ mod tests {
                     run.end
                 };
                 assert_eq!(ended(World::new()), End::Drained);
-                let fails = Some(Kind::Staging);
                 let partial = World {
-                    fails,
+                    fails: Some(Kind::Staging),
                     ..World::new()
                 };
                 assert_eq!(ended(partial), End::SetupFailed);
@@ -762,33 +755,27 @@ mod tests {
                 tickets: 0,
                 ..LIMITS
             };
-            for (mode, limits) in [(Mode::PathsOnly, LIMITS), (Mode::Full, no_tickets)] {
+            for (mode, limits, end) in [
+                (Mode::PathsOnly, LIMITS, End::Bypassed),
+                (Mode::Full, no_tickets, End::Bypassed),
+                (Mode::Full, LIMITS, End::Drained),
+            ] {
+                let works = end == End::Drained;
                 let outcome = run(
                     mode,
                     limits,
                     &|| panic!("a clock read"),
-                    &|| panic!("a cancellation read"),
+                    &|| {
+                        assert!(works, "a cancellation read");
+                        false
+                    },
                     |_, _| panic!("an answer"),
-                    |starts| starts.is_none(),
+                    |starts| starts.is_some() == works,
                     || 7,
                 );
                 assert!(outcome.listing && outcome.after_close == 7);
-                assert_eq!(outcome.end, End::Bypassed);
-                assert_eq!(outcome.cleanup, Cleanup::NotNeeded);
+                assert_eq!((outcome.end, outcome.cleanup), (end, Cleanup::NotNeeded));
             }
-
-            let outcome = run(
-                Mode::Full,
-                LIMITS,
-                &|| panic!("a clock read"),
-                &|| false,
-                |_, _| panic!("an answer"),
-                |starts| starts.is_some(),
-                || (),
-            );
-            assert!(outcome.listing);
-            assert_eq!(outcome.end, End::Drained);
-            assert_eq!(outcome.cleanup, Cleanup::NotNeeded);
         });
     }
 
