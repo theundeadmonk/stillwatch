@@ -144,10 +144,9 @@ mod tests {
     #[ignore = "reads the calling account's package list, unelevated accounts with packages only"]
     fn own_package_list_is_complete() {
         require_unelevated();
-        let index = read_own();
-        let complete = index.as_ref().is_some_and(|index| index.has_entries());
-        assert!(complete, "no complete and nonempty package list");
-        let agrees = index.is_some_and(|index| index.has_agreeing_version());
+        let index = read_own().expect("no complete package list");
+        assert!(index.has_entries(), "an empty package list");
+        let agrees = index.has_agreeing_version();
         assert!(agrees, "no listed version agrees with its full name");
     }
 }

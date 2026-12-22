@@ -9,14 +9,14 @@
 //! A result describes one observation and one supplied pass only. A unique
 //! match does not establish the account, that the package is registered now,
 //! which application ran, who owns the executable or its file version. No
-//! match does not mean uninstalled or unpackaged. Full names are compared
-//! whole, ignoring ASCII case, and never parsed, trimmed or rewritten. Types
-//! that can hold a name do not implement `Debug`.
+//! match does not mean uninstalled or unpackaged. Matching compares full
+//! names whole, ignoring ASCII case, and never parses, trims or rewrites
+//! them. Types that can hold a name do not implement `Debug`.
 //!
-//! Each entry also keeps whether the version its record listed separately
-//! equals the one Windows decodes from its name. That is a consistency check
-//! between two copies that may share one source, made once per record. It
-//! never affects matching and no lookup result exposes it.
+//! Separately, while a pass is indexed, Windows decodes the version in each
+//! name whose record also listed one, and the entry keeps whether the two
+//! are equal. That is a consistency check between copies that may share one
+//! source. It never affects matching and no lookup result exposes it.
 
 use super::package_identity::{
     FullName, Identity, Outcome, Source, UNITS, Version, basic_version, full_name,
@@ -191,11 +191,8 @@ impl Index {
     /// Whether this is a usable pass with at least one record whose listed
     /// version agrees with its name. For the reader's opt-in check only.
     pub(super) fn has_agreeing_version(&self) -> bool {
-        self.0.as_ref().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| matches!(entry.version, VersionCheck::Agrees(_)))
-        })
+        let mut entries = self.0.iter().flatten();
+        entries.any(|entry| matches!(entry.version, VersionCheck::Agrees(_)))
     }
 
     pub fn find(&self, identity: &Identity) -> Match<'_> {
@@ -317,10 +314,7 @@ mod tests {
 
     /// The spelling and flags of a unique match.
     fn unique<'a>(index: &'a Index, name: &str) -> Option<(&'a str, Flags)> {
-        match find(index, name) {
-            Finding::Unique(entry) => Some((entry.full_name.as_str(), entry.flags)),
-            _ => None,
-        }
+        checked(index, name).map(|(name, _, flags)| (name, flags))
     }
 
     /// A generated record: its name, listed version and flags.
@@ -646,10 +640,10 @@ mod tests {
                 let listed = rows.map(|(name, version, flags, _)| (name, version, flags));
                 for index in versioned(&listed) {
                     for (name, _, flags, check) in rows {
-                        for observed in [name.to_ascii_uppercase(), name.to_ascii_lowercase()] {
-                            assert!(checked(&index, &observed) == Some((name, check, flags)));
+                        let (upper, lower) = (name.to_ascii_uppercase(), name.to_ascii_lowercase());
+                        for observed in [name, &upper, &lower] {
+                            assert!(checked(&index, observed) == Some((name, check, flags)));
                         }
-                        assert!(checked(&index, name) == Some((name, check, flags)));
                     }
                 }
             }
