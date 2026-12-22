@@ -16,7 +16,8 @@
 //! Separately, while a pass is indexed, Windows decodes the version in each
 //! name whose record also listed one, and the entry keeps whether the two
 //! are equal. That is a consistency check between copies that may share one
-//! source. It never affects matching and no lookup result exposes it.
+//! source. It never affects matching. Only `Entry::evidence` exposes it, as
+//! part of a copy of the whole row.
 
 use super::package_identity::{
     FullName, Identity, Outcome, Source, UNITS, Version, basic_version, full_name,
@@ -54,10 +55,19 @@ pub struct Entry {
     version: VersionCheck,
 }
 
+/// An owned copy of one entry, so that its version check never goes anywhere
+/// without the name and flags from the same row. The name is opaque: any
+/// version text in it does not stand in for a missing number.
+pub struct Evidence {
+    pub full_name: String,
+    pub flags: Flags,
+    pub version: VersionCheck,
+}
+
 /// How a record's listed version compares with the one in its own name. Only
 /// agreement keeps a number, so this does not implement `Debug` either.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum VersionCheck {
+pub enum VersionCheck {
     /// The record had no readable version.
     Missing,
     /// Windows did not decode the name's version.
@@ -98,6 +108,15 @@ impl Entry {
             flags,
             version: VersionCheck::new(version, || basic_version(&field)),
         })
+    }
+
+    /// Copies the row for `Gate::correlate`, without decoding it again.
+    pub(super) fn evidence(&self) -> Evidence {
+        Evidence {
+            full_name: self.full_name.as_str().to_owned(),
+            flags: self.flags,
+            version: self.version,
+        }
     }
 }
 
@@ -610,6 +629,31 @@ mod tests {
         // The listed number does not stand in for a failed decode.
         let failed = VersionCheck::new(Some([1, 2, 3, 4]), || None);
         assert!(failed == VersionCheck::DecodeFailed);
+    }
+
+    #[test]
+    fn a_copied_row_outlives_its_pass_unchanged() {
+        let upper = X64.to_ascii_uppercase();
+        let flags = [Some(false), None, Some(true), None];
+        for version in [
+            VersionCheck::Missing,
+            // No generated name produces this one by itself.
+            VersionCheck::DecodeFailed,
+            VersionCheck::Conflict,
+            VersionCheck::Agrees([1, 2, 3, 4]),
+        ] {
+            let mut entry = Entry::new(&units(&upper), None, flags).expect("a valid name");
+            entry.version = version;
+            let index = Index::finished(vec![entry]);
+            let Finding::Unique(entry) = find(&index, X64) else {
+                panic!("not unique");
+            };
+            let evidence = entry.evidence();
+            drop(index);
+            assert!(evidence.full_name == upper);
+            assert_eq!(evidence.flags, flags);
+            assert!(evidence.version == version);
+        }
     }
 
     #[test]
