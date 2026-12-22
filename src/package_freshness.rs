@@ -36,8 +36,8 @@ pub enum Answer {
     Unique,
     Ambiguous,
     NotListed,
-    /// The pass is usable but the observation has no name to look up. The
-    /// caller's own observation says why.
+    /// The pass is usable but the observation has no usable name. The caller's
+    /// own observation says why.
     Unmatchable,
 }
 
@@ -173,7 +173,7 @@ impl<C: FnMut() -> Option<u64>> Gate<C> {
 mod tests {
     use super::{
         super::package_identity::{Outcome, Source, full_name},
-        super::package_match::{Pass, Row},
+        super::package_match::Pass,
         Answer::*,
         Rejection::*,
         *,
@@ -185,7 +185,7 @@ mod tests {
     const NEWER: &str = "Contoso.Example_1.2.3.5_x64__8wekyb3d8bbwe";
 
     /// What arrives on the signal at one point.
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug)]
     enum Event {
         Quiet,
         Changes(usize),
@@ -219,22 +219,15 @@ mod tests {
     }
     use Supply::*;
 
-    fn units(name: &str) -> Vec<u16> {
-        name.encode_utf16().collect()
-    }
-
     /// Reads a new generated pass through the matcher's own reader.
     fn read(names: &[&str]) -> Option<Index> {
-        let mut names = names.iter().map(|name| units(name));
-        let next = Cell::new(None);
+        let taken = Cell::new(0);
         Index::read(
+            || Some(taken.get() < names.len()),
             || {
-                let name = names.next();
-                let more = name.is_some();
-                next.set(name);
-                Some(more)
+                let name = names[taken.replace(taken.get() + 1)];
+                Some((name.encode_utf16().collect::<Vec<_>>(), [Some(false); 4]))
             },
-            || next.take().map(|name| (name, [Some(false); 4])),
         )
     }
 
@@ -310,13 +303,7 @@ mod tests {
                 match supply {
                     Clean(names) => read(names),
                     Failed => None,
-                    Incomplete => Some(Index::new(
-                        Pass::Finished,
-                        &[Row {
-                            full_name: None,
-                            flags: [None; 4],
-                        }],
-                    )),
+                    Incomplete => Some(Index::new(Pass::Interrupted, &[])),
                 }
             });
             assert_eq!(self.gate.view.is_some(), result.is_ok());
@@ -485,14 +472,10 @@ mod tests {
             for (name, answer) in [(X64, Unique), (NEWER, NotListed)] {
                 let case = format!("{max_age} {refresh:?} {lookup:?}");
                 let mut rig = Rig::new(max_age);
-                let expected = if stored { Ok(()) } else { Err(Unavailable) };
+                let expected = stored.then_some(()).ok_or(Unavailable);
                 let result = rig.refresh(at(refresh), Clean(&[X64]));
                 assert_eq!(result, expected, "{case}");
-                let expected = if answered {
-                    Ok(answer)
-                } else {
-                    Err(Unavailable)
-                };
+                let expected = answered.then_some(answer).ok_or(Unavailable);
                 assert_eq!(rig.find(lookup, name), expected, "{case}");
             }
         }
