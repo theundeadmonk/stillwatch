@@ -14,7 +14,7 @@
 //! that can hold a name do not implement `Debug`.
 
 use super::package_identity::{FullName, Identity, Outcome, Source, UNITS, full_name};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, ops::Deref};
 
 /// Most rows in a usable pass, counting duplicates and unusable rows.
 const ROWS: usize = 8192;
@@ -89,8 +89,43 @@ impl Index {
                 flags: row.flags,
             });
         }
+        Self::finished(entries)
+    }
+
+    /// Reads one pass record by record, keeping only validated entries.
+    /// `advance` reports whether there is a current record, `current` reads
+    /// it, and `None` from either is a failure. An unknown flag is not one.
+    ///
+    /// `None` unless `advance` reports the end after at most `ROWS` records,
+    /// all with usable names, so an index from here is never incomplete.
+    /// Nothing is read after a failure or past the limit.
+    pub fn read<K: Deref<Target = [u16]>>(
+        mut advance: impl FnMut() -> Option<bool>,
+        mut current: impl FnMut() -> Option<(K, Flags)>,
+    ) -> Option<Self> {
+        let mut entries = Vec::new();
+        while advance()? {
+            if entries.len() == ROWS {
+                return None;
+            }
+            let (name, flags) = current()?;
+            entries.push(Entry {
+                full_name: listed_name(&name)?,
+                flags,
+            });
+        }
+        Some(Self::finished(entries))
+    }
+
+    /// Sorts the validated entries of a whole pass for lookup.
+    fn finished(mut entries: Vec<Entry>) -> Self {
         entries.sort_unstable_by(|a, b| order(a.full_name.as_str(), b.full_name.as_str()));
         Self(Some(entries))
+    }
+
+    /// Whether this is a usable pass with at least one record.
+    pub fn has_entries(&self) -> bool {
+        self.0.as_ref().is_some_and(|entries| !entries.is_empty())
     }
 
     pub fn find(&self, identity: &Identity) -> Match<'_> {
@@ -150,6 +185,7 @@ fn bounded_ascii(name: &[u16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     const X64: &str = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe";
     const X86: &str = "Contoso.Example_1.2.3.4_x86__8wekyb3d8bbwe";
@@ -225,6 +261,130 @@ mod tests {
             Finding::Unique(entry) => Some((entry.full_name.as_str(), entry.flags)),
             _ => None,
         }
+    }
+
+    /// One position of a generated listing for `Index::read`.
+    enum Step {
+        Record(Vec<u16>, Flags),
+        /// Reading the record here fails.
+        NoCurrent,
+        /// Moving here fails.
+        NoAdvance,
+    }
+
+    fn records(names: &[&str]) -> Vec<Step> {
+        names
+            .iter()
+            .map(|name| Step::Record(units(name), MAIN))
+            .collect()
+    }
+
+    /// Reads `steps` and returns how often `advance` and `current` ran.
+    fn read(steps: &[Step]) -> (Option<Index>, usize, usize) {
+        let (advanced, taken) = (Cell::new(0), Cell::new(0));
+        let index = Index::read(
+            || {
+                advanced.set(advanced.get() + 1);
+                match steps.get(taken.get()) {
+                    None => Some(false),
+                    Some(Step::NoAdvance) => None,
+                    Some(_) => Some(true),
+                }
+            },
+            || {
+                let step = &steps[taken.replace(taken.get() + 1)];
+                match step {
+                    Step::Record(name, flags) => Some((name.as_slice(), *flags)),
+                    _ => None,
+                }
+            },
+        );
+        (index, advanced.get(), taken.get())
+    }
+
+    #[test]
+    fn a_read_pass_finds_what_a_supplied_one_does() {
+        let upper = X64.to_ascii_uppercase();
+        let mixed = [Some(true), None, Some(true), Some(false)];
+        let cases: [&[(&str, Flags)]; 4] = [
+            &[],
+            &[(X64, mixed)],
+            &[(X86, UNKNOWN), (&upper, mixed), (NEWER, [Some(true); 4])],
+            &[(X64, MAIN), (NEWER, mixed), (&upper, MAIN)],
+        ];
+        let expected = [
+            ["not listed", "not listed", "not listed"],
+            ["unique", "not listed", "not listed"],
+            ["unique", "unique", "unique"],
+            ["ambiguous", "not listed", "unique"],
+        ];
+        for (rows, expected) in cases.into_iter().zip(expected) {
+            let steps: Vec<Step> = rows
+                .iter()
+                .map(|(name, flags)| Step::Record(units(name), *flags))
+                .collect();
+            let supplied: Vec<_> = rows
+                .iter()
+                .map(|(name, flags)| (Some(units(name)), *flags))
+                .collect();
+            let supplied = index_flags(Pass::Finished, &supplied);
+            let (index, advanced, taken) = read(&steps);
+            let index = index.expect("a clean pass");
+            assert_eq!((advanced, taken), (rows.len() + 1, rows.len()));
+            assert_eq!(index.has_entries(), !rows.is_empty());
+            for (name, expected) in [X64, X86, NEWER].into_iter().zip(expected) {
+                assert_eq!(found(&index, name), expected);
+                assert_eq!(found(&supplied, name), expected);
+                assert!(unique(&index, name) == unique(&supplied, name));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_read_leaves_no_index_and_stops_at_once() {
+        for prefix in [&[][..], &[X64], &[X86, X64]] {
+            for (failure, reads) in [
+                (Step::NoAdvance, 0),
+                (Step::NoCurrent, 1),
+                (Step::Record(Vec::new(), MAIN), 1),
+                (Step::Record(units("Contoso.Example_1.2.3.4_x64"), MAIN), 1),
+                (Step::Record(vec![u16::from(b'a'); UNITS], MAIN), 1),
+            ] {
+                let mut steps = records(prefix);
+                steps.push(failure);
+                steps.extend(records(&[NEWER]));
+                let (index, advanced, taken) = read(&steps);
+                assert!(index.is_none());
+                assert_eq!((advanced, taken), (prefix.len() + 1, prefix.len() + reads));
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_read_needs_the_end_right_after_it() {
+        // Repeats count towards the limit too.
+        let mut steps = records(&[X64; ROWS]);
+        let (index, advanced, taken) = read(&steps);
+        assert_eq!(index.map(|i| found(&i, X64)), Some("ambiguous"));
+        assert_eq!((advanced, taken), (ROWS + 1, ROWS));
+        for extra in [Step::Record(units(X86), MAIN), Step::NoAdvance] {
+            steps.push(extra);
+            let (index, advanced, taken) = read(&steps);
+            assert!(index.is_none());
+            assert_eq!((advanced, taken), (ROWS + 1, ROWS));
+            steps.pop();
+        }
+    }
+
+    #[test]
+    fn a_read_pass_keeps_nothing_from_an_earlier_one() {
+        let first = read(&records(&[X64])).0.expect("a clean pass");
+        let second = read(&records(&[NEWER])).0.expect("a clean pass");
+        assert_eq!(found(&second, X64), "not listed");
+        assert_eq!(found(&second, NEWER), "unique");
+        assert!(read(&[Step::NoAdvance]).0.is_none());
+        // The caller's old index still answers from its own pass.
+        assert_eq!(found(&first, X64), "unique");
     }
 
     #[test]

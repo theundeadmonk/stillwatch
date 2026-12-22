@@ -23,8 +23,8 @@ use windows::{
     Win32::{
         Foundation::{E_HANDLE, ERROR_NO_TOKEN, HANDLE},
         Security::{
-            EqualSid, GetTokenInformation, IsValidSid, PSID, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
-            TOKEN_USER, TokenUser,
+            EqualSid, GetTokenInformation, IsValidSid, PSID, SECURITY_MAX_SID_SIZE,
+            TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
         },
         Storage::Packaging::Appx::GetPackageFullNameFromToken,
         System::Threading::{
@@ -80,13 +80,13 @@ pub enum Decision<'a> {
 /// `PROCESS_QUERY_LIMITED_INFORMATION` that stays open for the call. It is
 /// borrowed and never closed.
 pub unsafe fn check(process: HANDLE, index: Option<&Index>) -> Decision<'_> {
-    // SAFETY: the caller keeps `process` valid, and the current process and
-    // thread pseudo-handles always are. On success each open call stores a
-    // new handle that only `open` receives. `decide` passes only live tokens
-    // opened here with TOKEN_QUERY, and `name` holds `length` units.
+    // SAFETY: the caller keeps `process` valid, and the current process
+    // pseudo-handle always is. On success each open call stores a new
+    // handle that only `open` receives. `decide` passes only live tokens
+    // opened with TOKEN_QUERY, and `name` holds `length` units.
     decide(
         index,
-        || unsafe { open(|token| OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, false, token)) },
+        current_thread_token,
         || unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) },
         || unsafe { open(|token| OpenProcessToken(process, TOKEN_QUERY, token)) },
         |token, user| unsafe { read_user(**token, user) },
@@ -113,11 +113,8 @@ fn decide<'a, T>(
     let Some(index) = index else {
         return Decision::Withheld;
     };
-    // Only an explicit absence shows that the thread is not impersonating. A
-    // token that did open is closed here.
-    match thread() {
-        Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => {}
-        _ => return Decision::Withheld,
+    if !no_thread_token(thread()) {
+        return Decision::Withheld;
     }
     let Ok(caller) = caller() else {
         return Decision::Withheld;
@@ -147,6 +144,50 @@ fn decide<'a, T>(
         }
         _ => Decision::Withheld,
     }
+}
+
+/// Opens the calling thread's own token, which it has only while it is
+/// impersonating. The access check uses the thread's own context.
+pub(super) fn current_thread_token() -> Result<Owned<HANDLE>> {
+    // SAFETY: the pseudo-handle is always valid, and on success the call
+    // stores a new token handle that only `open` receives.
+    unsafe { open(|token| OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, false, token)) }
+}
+
+/// Whether `probe`, an attempt to open the thread's token, shows that the
+/// thread is not impersonating. Only an explicit absence does. A token that
+/// did open is closed here.
+pub(super) fn no_thread_token<T>(probe: Result<T>) -> bool {
+    probe.is_err_and(|error| error.code() == ERROR_NO_TOKEN.to_hresult())
+}
+
+/// Panics unless this process is known to be unelevated. For opt-in tests
+/// that read real account data. The messages hold no Windows error text.
+pub(super) fn require_unelevated() {
+    // SAFETY: the pseudo-handle is always valid, and on success the call
+    // stores a new token handle that only `open` receives.
+    let token = unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) };
+    let Ok(token) = token else {
+        panic!("could not open this process's token");
+    };
+    let mut elevation = TOKEN_ELEVATION::default();
+    let size = size_of::<TOKEN_ELEVATION>() as u32;
+    let mut bytes = 0;
+    // SAFETY: the token is open and `elevation` has `size` bytes.
+    let read = unsafe {
+        GetTokenInformation(
+            *token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size,
+            &mut bytes,
+        )
+    };
+    assert!(
+        read.is_ok() && bytes == size,
+        "could not read this process's elevation"
+    );
+    assert!(elevation.TokenIsElevated == 0, "run this test unelevated");
 }
 
 /// Owns the token `query` opens. A success without a usable handle is an
@@ -275,7 +316,6 @@ mod tests {
             APPMODEL_ERROR_NO_PACKAGE, ERROR_ACCESS_DENIED, ERROR_CANT_OPEN_ANONYMOUS,
             ERROR_INVALID_HANDLE, ERROR_SUCCESS, INVALID_HANDLE_VALUE, WIN32_ERROR,
         },
-        Security::{TOKEN_ELEVATION, TokenElevation},
         System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     };
 
@@ -720,29 +760,7 @@ mod tests {
     #[test]
     #[ignore = "reads this process's own account and package identity, unelevated and unpackaged only"]
     fn own_unpackaged_process_has_no_package() {
-        // SAFETY: the pseudo-handle is always valid, and on success the call
-        // stores a new token handle that only `open` receives.
-        let token =
-            unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) }
-                .expect("this process's token opens");
-        let mut elevation = TOKEN_ELEVATION::default();
-        let size = size_of::<TOKEN_ELEVATION>() as u32;
-        let mut bytes = 0;
-        // SAFETY: the token is open and `elevation` has `size` bytes.
-        unsafe {
-            GetTokenInformation(
-                *token,
-                TokenElevation,
-                Some((&raw mut elevation).cast()),
-                size,
-                &mut bytes,
-            )
-        }
-        .expect("this process's elevation is readable");
-        assert_eq!(bytes, size);
-        assert_eq!(elevation.TokenIsElevated, 0, "run this test unelevated");
-        drop(token);
-
+        require_unelevated();
         let empty = index(Pass::Finished, &[]);
         let pid = std::process::id();
         // SAFETY: the new handle is owned here and outlives the check.
