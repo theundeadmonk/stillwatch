@@ -1,5 +1,10 @@
-//! Checking that one running process has the same user account as
-//! Stillwatch and a package full name listed once in one supplied pass.
+//! Checking that one process has the same user account as Stillwatch and one
+//! consistent package full name.
+//!
+//! `check` then looks that name up once in one supplied pass. `qualify` takes
+//! no pass and only says whether a candidate qualifies, is to be skipped or
+//! must end the work because the caller is in doubt. Both read the account and
+//! names through `probe`.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`
 //! and nothing in the monitor, the commands or the output uses it. It opens
@@ -93,6 +98,37 @@ impl<'a> From<Detail<'a>> for Decision<'a> {
     }
 }
 
+/// What one process observation is worth to an owner that may want a fresh
+/// pass. It names no process, package, account or reason, authorizes no output
+/// and does not show that a package is listed or installed.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qualification {
+    /// The accounts matched and two package reads on the held process object
+    /// gave the same name. The process may no longer be running.
+    Qualified,
+    /// Ignore this candidate only. This does not mean that it has no package,
+    /// nor that the caller's own account was readable.
+    Skip,
+    /// The caller is in doubt, so its owner must end this optional work.
+    Stop,
+}
+
+/// What the steps shared by `check` and `qualify` established, for immediate
+/// use. It does not implement `Debug`, as it can hold a name.
+enum Probe {
+    /// As `Detail::CallerUncertain`.
+    CallerUncertain,
+    /// The target's account or package identity was refused, unreadable or
+    /// inconsistent.
+    Withheld,
+    /// As `Decision::NoPackage`.
+    NoPackage,
+    /// The accounts matched and both identity reads gave the same name. This
+    /// is the process's own read.
+    Named(Identity),
+}
+
 /// Checks the process behind `process` once against `index`, a pass its
 /// supplier asserts is timely and for this process's own account. `None`
 /// means there is no such pass. An `Index` cannot prove either property.
@@ -117,12 +153,65 @@ pub unsafe fn check(process: HANDLE, index: Option<&Index>) -> Decision<'_> {
 ///
 /// As for `check`.
 pub(super) unsafe fn check_detail(process: HANDLE, index: Option<&Index>) -> Detail<'_> {
+    // SAFETY: the caller keeps the same promise.
+    look_up(index, || unsafe { probe(process) })
+}
+
+/// Whether the process behind `process` has this process's own account and
+/// one consistent package name. No pass is involved.
+///
+/// The thread is checked for impersonation on entry and again at the end. Two
+/// samples cannot show that nothing changed in between, so the caller must
+/// still not change the thread's identity during the call.
+///
+/// # Safety
+///
+/// As for `check`.
+pub(super) unsafe fn qualify(process: HANDLE) -> Qualification {
+    // SAFETY: the caller keeps the same promise.
+    conclude(|| unsafe { probe(process) }, current_thread_token)
+}
+
+/// Looks a verified name up once in `index`. Without one, `probe` never runs.
+fn look_up(index: Option<&Index>, probe: impl FnOnce() -> Probe) -> Detail<'_> {
+    let Some(index) = index else {
+        return Detail::Withheld;
+    };
+    match probe() {
+        Probe::CallerUncertain => Detail::CallerUncertain,
+        Probe::Withheld => Detail::Withheld,
+        Probe::NoPackage => Detail::NoPackage,
+        Probe::Named(identity) => Detail::Found(index.find(&identity).finding),
+    }
+}
+
+/// Reduces `probe` to a qualification, which stands only if `thread`, a second
+/// attempt to open the thread's token, still finds none. Everything `probe`
+/// read is dropped before that attempt.
+fn conclude<T>(probe: impl FnOnce() -> Probe, thread: impl FnOnce() -> Result<T>) -> Qualification {
+    let provisional = match probe() {
+        Probe::CallerUncertain => return Qualification::Stop,
+        Probe::Named(_) => Qualification::Qualified,
+        Probe::Withheld | Probe::NoPackage => Qualification::Skip,
+    };
+    if no_thread_token(thread()) {
+        provisional
+    } else {
+        Qualification::Stop
+    }
+}
+
+/// The account and identity steps of one check, with the real Windows calls.
+///
+/// # Safety
+///
+/// As for `check`.
+unsafe fn probe(process: HANDLE) -> Probe {
     // SAFETY: the caller keeps `process` valid, and the current process
     // pseudo-handle always is. On success each open call stores a new
     // handle that only `open` receives. `decide` passes only live tokens
     // opened with TOKEN_QUERY, and `name` holds `length` units.
     decide(
-        index,
         current_thread_token,
         || unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) },
         || unsafe { open(|token| OpenProcessToken(process, TOKEN_QUERY, token)) },
@@ -136,49 +225,45 @@ pub(super) unsafe fn check_detail(process: HANDLE, index: Option<&Index>) -> Det
     )
 }
 
-/// The order of one check. Each step runs at most once per token and only if
-/// every step before it succeeded.
-fn decide<'a, T>(
-    index: Option<&'a Index>,
+/// The order of the shared steps. Each runs at most once per token and only
+/// if every step before it succeeded. Both tokens are dropped on return.
+fn decide<T>(
     thread: impl FnOnce() -> Result<T>,
     caller: impl FnOnce() -> Result<T>,
     target: impl FnOnce() -> Result<T>,
     user: impl Fn(&T, &mut User) -> Option<u32>,
     token_package: impl FnOnce(&T) -> Outcome,
     process_package: impl FnOnce() -> Identity,
-) -> Detail<'a> {
-    let Some(index) = index else {
-        return Detail::Withheld;
-    };
+) -> Probe {
     if !no_thread_token(thread()) {
-        return Detail::CallerUncertain;
+        return Probe::CallerUncertain;
     }
     let Ok(caller) = caller() else {
-        return Detail::CallerUncertain;
+        return Probe::CallerUncertain;
     };
     let Ok(target) = target() else {
-        return Detail::Withheld;
+        return Probe::Withheld;
     };
     match same_user(&caller, &target, user) {
         Some(true) => {}
-        Some(false) => return Detail::Withheld,
-        None => return Detail::CallerUncertain,
+        Some(false) => return Probe::Withheld,
+        None => return Probe::CallerUncertain,
     }
     let token_package = token_package(&target);
     if !matches!(token_package, Outcome::Present(_) | Outcome::NoPackage) {
-        return Detail::Withheld;
+        return Probe::Withheld;
     }
     let identity = process_package();
     match (&token_package, &identity.outcome) {
-        (Outcome::NoPackage, Outcome::NoPackage) => Detail::NoPackage,
+        (Outcome::NoPackage, Outcome::NoPackage) => Probe::NoPackage,
         (Outcome::Present(token), Outcome::Present(process))
             if token.as_str().is_ascii()
                 && process.as_str().is_ascii()
                 && token.as_str().eq_ignore_ascii_case(process.as_str()) =>
         {
-            Detail::Found(index.find(&identity).finding)
+            Probe::Named(identity)
         }
-        _ => Detail::Withheld,
+        _ => Probe::Withheld,
     }
 }
 
@@ -374,6 +459,11 @@ mod tests {
         "process package",
     ];
 
+    /// `steps`, then the second thread probe that only `qualify` makes.
+    fn then_exit(steps: &[&'static str]) -> Vec<&'static str> {
+        [steps, &["exit thread"]].concat()
+    }
+
     /// Whether a generated open succeeds.
     type Opened = std::result::Result<(), WIN32_ERROR>;
 
@@ -416,6 +506,8 @@ mod tests {
         target_user: Option<Vec<u32>>,
         token_package: Package,
         process_package: Package,
+        /// The second thread probe, which only `qualify` makes.
+        exit: Opened,
     }
 
     impl Scene {
@@ -429,6 +521,7 @@ mod tests {
                 target_user: Some(sid(&[21, 1, 2, 3, 1001])),
                 token_package: package.clone(),
                 process_package: package,
+                exit: Err(ERROR_NO_TOKEN),
             }
         }
 
@@ -437,9 +530,23 @@ mod tests {
             (detail.into(), steps)
         }
 
-        /// Runs the check and returns the steps taken. Every token opened
-        /// must have been dropped by then.
+        /// Runs the check and returns the steps taken.
         fn detail<'a>(&self, index: Option<&'a Index>) -> (Detail<'a>, Vec<&'static str>) {
+            self.steps(|probe, _| look_up(index, probe))
+        }
+
+        /// Qualifies the target and returns the steps taken.
+        fn qualify(&self) -> (Qualification, Vec<&'static str>) {
+            self.steps(|probe, exit| conclude(probe, exit))
+        }
+
+        /// Runs `check` on the generated shared steps and second thread probe,
+        /// and returns the steps taken. Every token opened must have been
+        /// dropped by then, and before that second probe.
+        fn steps<R>(
+            &self,
+            check: impl for<'t> FnOnce(&dyn Fn() -> Probe, &dyn Fn() -> Result<Token<'t>>) -> R,
+        ) -> (R, Vec<&'static str>) {
             let steps = RefCell::new(Vec::new());
             let step = |name| steps.borrow_mut().push(name);
             let live = Cell::new(0);
@@ -449,48 +556,57 @@ mod tests {
                 live.set(live.get() + 1);
                 Ok(Token { name, live: &live })
             };
-            let detail = decide(
-                index,
-                || token("thread", self.thread),
-                || token("caller", self.caller),
-                || token("target", self.target),
-                |token, user| {
-                    let (name, sid) = match token.name {
-                        "caller" => ("caller user", &self.caller_user),
-                        _ => ("target user", &self.target_user),
-                    };
-                    step(name);
-                    sid.as_ref().map(|sid| fill(user, 0, sid))
-                },
-                |token| {
-                    assert_eq!(token.name, "target");
-                    step("token package");
-                    self.token_package.outcome()
-                },
-                || {
-                    step("process package");
-                    Identity {
-                        source: Source::Startup,
-                        outcome: self.process_package.outcome(),
-                    }
-                },
-            );
+            let probe = || {
+                decide(
+                    || token("thread", self.thread),
+                    || token("caller", self.caller),
+                    || token("target", self.target),
+                    |token, user| {
+                        let (name, sid) = match token.name {
+                            "caller" => ("caller user", &self.caller_user),
+                            _ => ("target user", &self.target_user),
+                        };
+                        step(name);
+                        sid.as_ref().map(|sid| fill(user, 0, sid))
+                    },
+                    |token| {
+                        assert_eq!(token.name, "target");
+                        step("token package");
+                        self.token_package.outcome()
+                    },
+                    || {
+                        step("process package");
+                        Identity {
+                            source: Source::Startup,
+                            outcome: self.process_package.outcome(),
+                        }
+                    },
+                )
+            };
+            let result = check(&probe, &|| {
+                assert_eq!(live.get(), 0);
+                token("exit thread", self.exit)
+            });
             assert_eq!(live.get(), 0);
-            (detail, steps.take())
+            (result, steps.take())
         }
 
         /// Requires a withheld decision after exactly the first `steps` steps,
         /// put down to the caller only if the last one was about the caller.
+        /// Qualifying must stop there for the caller and skip the target.
         fn withheld_after(&self, steps: usize) {
             let index = index(Pass::Finished, &[X64]);
             let (detail, taken) = self.detail(Some(&index));
             assert_eq!(taken, ALL[..steps]);
-            let expected = match ALL[steps - 1] {
-                "thread" | "caller" | "caller user" => "caller uncertain",
-                _ => "withheld",
+            let (expected, qualified) = match ALL[steps - 1] {
+                "thread" | "caller" | "caller user" => {
+                    ("caller uncertain", (Qualification::Stop, taken))
+                }
+                _ => ("withheld", (Qualification::Skip, then_exit(&taken))),
             };
             assert_eq!(detail_kind(&detail), expected);
             assert_eq!(kind(&detail.into()), "withheld");
+            assert_eq!(self.qualify(), qualified);
         }
     }
 
@@ -573,6 +689,31 @@ mod tests {
         assert!(entry.full_name.as_str() == upper);
         assert_eq!(entry.flags, FLAGS);
         assert_eq!(steps, ALL);
+        let qualified = (Qualification::Qualified, then_exit(&ALL));
+        assert_eq!(scene.qualify(), qualified);
+    }
+
+    #[test]
+    fn only_a_missing_thread_token_at_the_end_keeps_a_qualification() {
+        let mut other_user = Scene::new(Package::named(X64));
+        other_user.target_user = Some(sid(&[21, 1, 2, 3, 1002]));
+        for (mut scene, expected, steps) in [
+            (Scene::new(Package::named(X64)), Qualification::Qualified, 7),
+            (Scene::new(Package::none()), Qualification::Skip, 7),
+            (other_user, Qualification::Skip, 5),
+        ] {
+            let steps = then_exit(&ALL[..steps]);
+            assert_eq!(scene.qualify(), (expected, steps.clone()));
+            for exit in [
+                Ok(()),
+                Err(ERROR_ACCESS_DENIED),
+                Err(ERROR_CANT_OPEN_ANONYMOUS),
+                Err(ERROR_INVALID_HANDLE),
+            ] {
+                scene.exit = exit;
+                assert_eq!(scene.qualify(), (Qualification::Stop, steps.clone()));
+            }
+        }
     }
 
     #[test]
@@ -708,6 +849,7 @@ mod tests {
             assert_eq!(steps, ALL);
             assert_eq!(detail_kind(&detail), "withheld");
             assert_eq!(kind(&detail.into()), "withheld");
+            assert_eq!(scene.qualify(), (Qualification::Skip, then_exit(&ALL)));
         }
     }
 
@@ -720,6 +862,10 @@ mod tests {
         let unpackaged = Scene::new(Package::none());
         let mut other_user = same.clone();
         other_user.target_user = Some(sid(&[21, 1, 2, 3, 1002]));
+        let mut impersonating = same.clone();
+        impersonating.thread = Ok(());
+        let mut impersonating_late = same.clone();
+        impersonating_late.exit = Ok(());
         for _ in 0..2 {
             for (scene, index, expected) in [
                 (&same, Some(&listed), "eligible"),
@@ -731,6 +877,16 @@ mod tests {
                 (&same, None, "withheld"),
             ] {
                 assert_eq!(kind(&scene.run(index).0), expected);
+            }
+            for (scene, expected) in [
+                (&same, Qualification::Qualified),
+                (&other_user, Qualification::Skip),
+                (&newer, Qualification::Qualified),
+                (&impersonating, Qualification::Stop),
+                (&unpackaged, Qualification::Skip),
+                (&impersonating_late, Qualification::Stop),
+            ] {
+                assert_eq!(scene.qualify().0, expected);
             }
         }
     }
