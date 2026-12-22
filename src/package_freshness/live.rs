@@ -318,13 +318,6 @@ mod tests {
         fn number(number: u64) -> Self {
             Self::new(&number.to_le_bytes())
         }
-
-        fn unreadable(self) -> Self {
-            Self {
-                readable: false,
-                ..self
-            }
-        }
     }
 
     fn terminated(text: &str) -> Vec<u16> {
@@ -365,6 +358,15 @@ mod tests {
 
         fn named(package: &str) -> Self {
             Self::new(Outcome::Present(name(package)))
+        }
+
+        /// Claims `package`, or has an empty field for an empty string.
+        fn claiming(package: &str) -> Self {
+            if package.is_empty() {
+                Self::new(Outcome::EmptyEvent)
+            } else {
+                Self::named(package)
+            }
         }
 
         fn version(version: u8) -> Self {
@@ -428,15 +430,6 @@ mod tests {
         }
     }
 
-    /// The package name in `observation`, or an empty string for an empty
-    /// field. `None` without evidence.
-    fn claim(observation: &Observation) -> Option<&str> {
-        match &observation.instance.as_ref()?.package {
-            Claim::Named(name) => Some(name.as_str()),
-            Claim::Empty => Some(""),
-        }
-    }
-
     #[test]
     fn other_events_are_refused_without_a_read() {
         let mut provider = Start::named(X64);
@@ -456,13 +449,14 @@ mod tests {
 
     #[test]
     fn a_version_4_start_is_copied_whole_with_one_read_of_each_part() {
-        for (package, claimed) in [
-            (Outcome::Present(name(X64)), X64),
-            (Outcome::EmptyEvent, ""),
-        ] {
-            let observation = Start::new(package).complete();
-            assert!(claim(&observation) == Some(claimed));
+        for claimed in [X64, ""] {
+            let observation = Start::claiming(claimed).complete();
             let instance = observation.instance.as_ref().expect("evidence");
+            let package = match &instance.package {
+                Claim::Named(name) => name.as_str(),
+                Claim::Empty => "",
+            };
+            assert!(package == claimed);
             assert_eq!((instance.sequence, instance.created), (SEQUENCE, CREATED));
             assert!(observation.into_ordinary() == (PID, IMAGE.to_owned()));
         }
@@ -490,10 +484,13 @@ mod tests {
     fn unreadable_ordinary_data_is_no_observation() {
         const X: u16 = b'x' as u16;
         let mut pid = Start::named(X64);
-        pid.pid = pid.pid.unreadable();
+        pid.pid.readable = false;
         assert!(pid.capture(1).is_none());
         for image in [
-            Field::text(IMAGE).unreadable(),
+            Field {
+                readable: false,
+                ..Field::text(IMAGE)
+            },
             // No terminator within the buffer, and a field larger than it.
             Field::units(&[X; UNITS]),
             Field::text(&"x".repeat(UNITS)),
@@ -724,10 +721,14 @@ mod tests {
             self.decide_during(observation, candidate, || {})
         }
 
+        /// Decides on an unchanged `X64` start and its matching candidate.
+        fn decide_matching(&mut self) -> (Option<Package>, Calls) {
+            self.decide(Start::named(X64).complete(), Some(candidate(Named(X64))))
+        }
+
         /// Requires that a matching candidate is verified as `X64`.
         fn assert_usable(&mut self) {
-            let (package, calls) =
-                self.decide(Start::named(X64).complete(), Some(candidate(Named(X64))));
+            let (package, calls) = self.decide_matching();
             assert!(kind(&package) == Some(X64));
             assert_eq!(calls, CHECKED);
         }
@@ -803,13 +804,11 @@ mod tests {
             ("", Refused, &[X64], None),
         ];
         for (case, (claimed, process, listed, expected)) in cases.into_iter().enumerate() {
-            let start = if claimed.is_empty() {
-                Start::new(Outcome::EmptyEvent)
-            } else {
-                Start::named(claimed)
-            };
             let mut rig = Rig::listing(listed);
-            let (package, calls) = rig.decide(start.complete(), Some(candidate(process)));
+            let (package, calls) = rig.decide(
+                Start::claiming(claimed).complete(),
+                Some(candidate(process)),
+            );
             assert!(kind(&package) == expected, "case {case}");
             assert_eq!(calls, CHECKED, "case {case}");
         }
@@ -824,8 +823,7 @@ mod tests {
             (None, VersionCheck::Missing),
         ] {
             let mut rig = Rig::versioned(&[(X64, listed)]);
-            let (package, _) =
-                rig.decide(Start::named(X64).complete(), Some(candidate(Named(X64))));
+            let (package, _) = rig.decide_matching();
             let Some(Package::Verified(evidence)) = package else {
                 panic!("not verified");
             };
@@ -847,8 +845,7 @@ mod tests {
         for (case, (change, expected)) in before.into_iter().enumerate() {
             let mut rig = Rig::listing(&[X64]);
             change(&mut rig);
-            let (package, calls) =
-                rig.decide(Start::named(X64).complete(), Some(candidate(Named(X64))));
+            let (package, calls) = rig.decide_matching();
             assert!(package.is_none(), "case {case}");
             assert_eq!(calls, expected, "case {case}");
         }
@@ -863,15 +860,12 @@ mod tests {
             (|_, tick| tick.set(110), CHECKED),
             (|signal, _| signal.stop(), [1, 1, 1]),
         ];
-        for (claimed, process) in [
-            (Outcome::Present as fn(_) -> _, Named(X64)),
-            (|_| Outcome::EmptyEvent, Unpackaged),
-        ] {
+        for (claimed, process) in [(X64, Named(X64)), ("", Unpackaged)] {
             for (case, (event, expected)) in during.into_iter().enumerate() {
                 let mut rig = Rig::listing(&[X64]);
                 let (signal, tick) = (rig.signal.clone(), rig.tick.clone());
                 let (package, calls) = rig.decide_during(
-                    Start::new(claimed(name(X64))).complete(),
+                    Start::claiming(claimed).complete(),
                     Some(candidate(process)),
                     || event(&signal, &tick),
                 );
