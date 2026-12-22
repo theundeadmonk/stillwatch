@@ -4,6 +4,9 @@ mod failures;
 mod inspect;
 mod lifecycle;
 mod native;
+/// Limits how long one supplied list may answer matches, also test-only.
+#[cfg(test)]
+mod package_freshness;
 /// A package identity reader kept test-only until a consumer is approved.
 #[cfg(test)]
 mod package_identity;
