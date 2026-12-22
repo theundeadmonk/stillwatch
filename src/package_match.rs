@@ -306,19 +306,20 @@ mod tests {
     fn a_read_pass_finds_what_a_supplied_one_does() {
         let upper = X64.to_ascii_uppercase();
         let mixed = [Some(true), None, Some(true), Some(false)];
-        let cases: [&[(&str, Flags)]; 4] = [
-            &[],
-            &[(X64, mixed)],
-            &[(X86, UNKNOWN), (&upper, mixed), (NEWER, [Some(true); 4])],
-            &[(X64, MAIN), (NEWER, mixed), (&upper, MAIN)],
+        // Each listing, then what it holds for X64, X86 and NEWER.
+        let cases: [(&[(&str, Flags)], _); 4] = [
+            (&[], ["not listed"; 3]),
+            (&[(X64, mixed)], ["unique", "not listed", "not listed"]),
+            (
+                &[(X86, UNKNOWN), (&upper, mixed), (NEWER, [Some(true); 4])],
+                ["unique"; 3],
+            ),
+            (
+                &[(X64, MAIN), (NEWER, mixed), (&upper, MAIN)],
+                ["ambiguous", "not listed", "unique"],
+            ),
         ];
-        let expected = [
-            ["not listed", "not listed", "not listed"],
-            ["unique", "not listed", "not listed"],
-            ["unique", "unique", "unique"],
-            ["ambiguous", "not listed", "unique"],
-        ];
-        for (rows, expected) in cases.into_iter().zip(expected) {
+        for (rows, expected) in cases {
             let steps: Vec<Step> = rows
                 .iter()
                 .map(|(name, flags)| Step::Record(units(name), *flags))

@@ -38,10 +38,11 @@ fn unless_impersonating<T>(
     probe: Result<T>,
     enumerate: impl FnOnce() -> Option<Index>,
 ) -> Option<Index> {
-    if !no_thread_token(probe) {
-        return None;
+    if no_thread_token(probe) {
+        enumerate()
+    } else {
+        None
     }
-    enumerate()
 }
 
 /// Every Windows error becomes `None` where it occurs, so no error object
