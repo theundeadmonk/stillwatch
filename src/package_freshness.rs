@@ -253,7 +253,8 @@ mod tests {
             || Some(taken.get() < names.len()),
             || {
                 let name = names[taken.replace(taken.get() + 1)];
-                Some((name.encode_utf16().collect::<Vec<_>>(), [Some(false); 4]))
+                let name = name.encode_utf16().collect::<Vec<_>>();
+                Some((name, None, [Some(false); 4]))
             },
         )
     }

@@ -12,8 +12,15 @@
 //! match does not mean uninstalled or unpackaged. Full names are compared
 //! whole, ignoring ASCII case, and never parsed, trimmed or rewritten. Types
 //! that can hold a name do not implement `Debug`.
+//!
+//! Each entry also keeps whether the version its record listed separately
+//! equals the one Windows decodes from its name. That is a consistency check
+//! between two copies that may share one source, made once per record. It
+//! never affects matching and no lookup result exposes it.
 
-use super::package_identity::{FullName, Identity, Outcome, Source, UNITS, full_name};
+use super::package_identity::{
+    FullName, Identity, Outcome, Source, UNITS, Version, basic_version, full_name,
+};
 use std::{cmp::Ordering, ops::Deref};
 
 /// Most rows in a usable pass, counting duplicates and unusable rows.
@@ -35,6 +42,8 @@ pub type Flags = [Option<bool>; 4];
 pub struct Row<'a> {
     /// UTF-16 content without a terminator, or `None` if it was unreadable.
     pub full_name: Option<&'a [u16]>,
+    /// The version listed beside the name, or `None` if it was unreadable.
+    pub version: Option<Version>,
     pub flags: Flags,
 }
 
@@ -42,6 +51,54 @@ pub struct Row<'a> {
 pub struct Entry {
     pub full_name: FullName,
     pub flags: Flags,
+    version: VersionCheck,
+}
+
+/// How a record's listed version compares with the one in its own name. Only
+/// agreement keeps a number, so this does not implement `Debug` either.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VersionCheck {
+    /// The record had no readable version.
+    Missing,
+    /// Windows did not decode the name's version.
+    DecodeFailed,
+    /// At least one component differs.
+    Conflict,
+    Agrees(Version),
+}
+
+impl VersionCheck {
+    /// Runs `decode` only if there is a listed version to compare.
+    fn new(listed: Option<Version>, decode: impl FnOnce() -> Option<Version>) -> Self {
+        let Some(listed) = listed else {
+            return Self::Missing;
+        };
+        match decode() {
+            None => Self::DecodeFailed,
+            Some(decoded) if decoded == listed => Self::Agrees(listed),
+            Some(_) => Self::Conflict,
+        }
+    }
+}
+
+impl Entry {
+    /// Copies a supplied name with a terminator, validates it as an observed
+    /// one would be and checks `version` against that same copy. `None` only
+    /// if the name is unusable.
+    fn new(name: &[u16], version: Option<Version>, flags: Flags) -> Option<Self> {
+        if !bounded_ascii(name) {
+            return None;
+        }
+        let mut field = [0; UNITS];
+        field[..name.len()].copy_from_slice(name);
+        // An invalid name returns here, before any decoding.
+        let full_name = full_name(&field[..=name.len()])?;
+        Some(Self {
+            full_name,
+            flags,
+            version: VersionCheck::new(version, || basic_version(&field)),
+        })
+    }
 }
 
 /// One pass, sorted by full name, or `None` if it cannot establish
@@ -74,45 +131,43 @@ pub enum Finding<'a> {
 
 impl Index {
     /// Any unusable name makes the whole pass incomplete, as it could hide a
-    /// match or a duplicate. An unknown flag does not.
+    /// match or a duplicate. An unknown flag or version does not.
     pub fn new(pass: Pass, rows: &[Row]) -> Self {
         if pass == Pass::Interrupted || rows.len() > ROWS {
             return Self(None);
         }
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
-            let Some(full_name) = row.full_name.and_then(listed_name) else {
+            let entry = row
+                .full_name
+                .and_then(|name| Entry::new(name, row.version, row.flags));
+            let Some(entry) = entry else {
                 return Self(None);
             };
-            entries.push(Entry {
-                full_name,
-                flags: row.flags,
-            });
+            entries.push(entry);
         }
         Self::finished(entries)
     }
 
     /// Reads one pass record by record, keeping only validated entries.
     /// `advance` reports whether there is a current record, `current` reads
-    /// it, and `None` from either is a failure. An unknown flag is not one.
+    /// it, and `None` from either is a failure. An unknown flag or version is
+    /// not one.
     ///
     /// `None` unless `advance` reports the end after at most `ROWS` records,
     /// all with usable names, so an index from here is never incomplete.
     /// Nothing is read after a failure or past the limit.
     pub fn read<K: Deref<Target = [u16]>>(
         mut advance: impl FnMut() -> Option<bool>,
-        mut current: impl FnMut() -> Option<(K, Flags)>,
+        mut current: impl FnMut() -> Option<(K, Option<Version>, Flags)>,
     ) -> Option<Self> {
         let mut entries = Vec::new();
         while advance()? {
             if entries.len() == ROWS {
                 return None;
             }
-            let (name, flags) = current()?;
-            entries.push(Entry {
-                full_name: listed_name(&name)?,
-                flags,
-            });
+            let (name, version, flags) = current()?;
+            entries.push(Entry::new(&name, version, flags)?);
         }
         Some(Self::finished(entries))
     }
@@ -131,6 +186,16 @@ impl Index {
     /// Whether this is a usable pass with at least one record.
     pub fn has_entries(&self) -> bool {
         self.0.as_ref().is_some_and(|entries| !entries.is_empty())
+    }
+
+    /// Whether this is a usable pass with at least one record whose listed
+    /// version agrees with its name. For the reader's opt-in check only.
+    pub(super) fn has_agreeing_version(&self) -> bool {
+        self.0.as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry.version, VersionCheck::Agrees(_)))
+        })
     }
 
     pub fn find(&self, identity: &Identity) -> Match<'_> {
@@ -171,17 +236,6 @@ fn order(a: &str, b: &str) -> Ordering {
     a.cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
-/// Copies a supplied name with a terminator and validates it as an observed
-/// one would be.
-fn listed_name(name: &[u16]) -> Option<FullName> {
-    if !bounded_ascii(name) {
-        return None;
-    }
-    let mut field = [0; UNITS];
-    field[..name.len()].copy_from_slice(name);
-    full_name(&field[..=name.len()])
-}
-
 /// True for at most 127 ASCII units. The length is checked first.
 fn bounded_ascii(name: &[u16]) -> bool {
     name.len() < UNITS && name.iter().all(|unit| *unit < 0x80)
@@ -211,6 +265,7 @@ mod tests {
             .iter()
             .map(|(name, flags)| Row {
                 full_name: name.as_deref(),
+                version: None,
                 flags: *flags,
             })
             .collect();
@@ -268,6 +323,54 @@ mod tests {
         }
     }
 
+    /// A generated record: its name, listed version and flags.
+    type Listed<'a> = (&'a str, Option<Version>, Flags);
+
+    /// The same finished pass from each constructor.
+    fn versioned(rows: &[Listed]) -> [Index; 2] {
+        let names: Vec<_> = rows.iter().map(|(name, ..)| units(name)).collect();
+        let supplied: Vec<Row> = rows
+            .iter()
+            .zip(&names)
+            .map(|(&(_, version, flags), name)| Row {
+                full_name: Some(name),
+                version,
+                flags,
+            })
+            .collect();
+        let taken = Cell::new(0);
+        let read = Index::read(
+            || Some(taken.get() < rows.len()),
+            || {
+                let (name, version, flags) = rows[taken.replace(taken.get() + 1)];
+                Some((units(name), version, flags))
+            },
+        );
+        [
+            Index::new(Pass::Finished, &supplied),
+            read.expect("a clean pass"),
+        ]
+    }
+
+    /// The spelling, version check and flags of a unique match.
+    fn checked<'a>(index: &'a Index, name: &str) -> Option<(&'a str, VersionCheck, Flags)> {
+        match find(index, name) {
+            Finding::Unique(entry) => Some((entry.full_name.as_str(), entry.version, entry.flags)),
+            _ => None,
+        }
+    }
+
+    /// A valid name of 127 units, the most accepted.
+    fn longest() -> String {
+        let name = format!(
+            "Contoso.{}_65535.65535.65535.65535_neutral_{}_8wekyb3d8bbwe",
+            "a".repeat(42),
+            "r".repeat(30)
+        );
+        assert_eq!(name.len(), 127);
+        name
+    }
+
     /// One position of a generated listing for `Index::read`.
     enum Step {
         Record(Vec<u16>, Flags),
@@ -299,7 +402,7 @@ mod tests {
             || {
                 let step = &steps[taken.replace(taken.get() + 1)];
                 match step {
-                    Step::Record(name, flags) => Some((name.as_slice(), *flags)),
+                    Step::Record(name, flags) => Some((name.as_slice(), None, *flags)),
                     _ => None,
                 }
             },
@@ -441,9 +544,15 @@ mod tests {
         assert_eq!(kind(&canonical.find_name(zero)), "not listed");
         // Windows may or may not accept this spelling in a list.
         let index = index(Pass::Finished, &[zero]);
-        if listed_name(&units(zero)).is_some() {
+        if Entry::new(&units(zero), None, MAIN).is_some() {
             assert!(unique(&index, zero) == Some((zero, MAIN)));
             assert_eq!(found(&index, X64), "not listed");
+            // Nor do equal numbers merge the two when both are listed.
+            let version = Some([1, 2, 3, 4]);
+            for index in versioned(&[(zero, version, MAIN), (X64, version, UNKNOWN)]) {
+                assert!(unique(&index, zero) == Some((zero, MAIN)));
+                assert!(unique(&index, X64) == Some((X64, UNKNOWN)));
+            }
         } else {
             assert_eq!(found(&index, X64), "incomplete");
         }
@@ -469,6 +578,117 @@ mod tests {
             let supplied = [(Some(units(X86)), MAIN), (Some(units(X64)), flags)];
             let index = index_flags(Pass::Finished, &supplied);
             assert!(unique(&index, X64) == Some((X64, flags)));
+        }
+    }
+
+    #[test]
+    fn only_equal_versions_keep_a_number() {
+        let named = |version: &str| format!("Contoso.Example_{version}_x64__8wekyb3d8bbwe");
+        for (name, version) in [
+            (named("0.0.0.0"), [0; 4]),
+            (named("1.2.32768.65535"), [1, 2, 32768, 65535]),
+            (longest(), [u16::MAX; 4]),
+        ] {
+            let mut cases = vec![
+                (Some(version), VersionCheck::Agrees(version)),
+                (None, VersionCheck::Missing),
+            ];
+            for component in 0..4 {
+                let mut other = version;
+                other[component] ^= 1;
+                cases.push((Some(other), VersionCheck::Conflict));
+            }
+            for (listed, expected) in cases {
+                for index in versioned(&[(&name, listed, UNKNOWN)]) {
+                    // The row itself stays, whatever its version.
+                    assert!(checked(&index, &name) == Some((name.as_str(), expected, UNKNOWN)));
+                    let agrees = expected == VersionCheck::Agrees(version);
+                    assert_eq!(index.has_agreeing_version(), agrees);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_is_decoded_only_to_compare_it() {
+        let missing = VersionCheck::new(None, || panic!("decoded without a listed version"));
+        assert!(missing == VersionCheck::Missing);
+        // The listed number does not stand in for a failed decode.
+        let failed = VersionCheck::new(Some([1, 2, 3, 4]), || None);
+        assert!(failed == VersionCheck::DecodeFailed);
+    }
+
+    #[test]
+    fn a_version_check_stays_with_its_own_row() {
+        let old = [1, 2, 3, 4];
+        let resource = RESOURCE.to_ascii_uppercase();
+        let mut rows = [
+            (X64, Some(old), MAIN, VersionCheck::Agrees(old)),
+            (X86, None, UNKNOWN, VersionCheck::Missing),
+            // The other row's version.
+            (NEWER, Some(old), [Some(true); 4], VersionCheck::Conflict),
+            (
+                &resource,
+                Some(old),
+                [Some(false), None, Some(true), None],
+                VersionCheck::Agrees(old),
+            ),
+            (
+                LOOKALIKE,
+                Some([1, 2, 3, 5]),
+                [None, Some(true), None, Some(false)],
+                VersionCheck::Conflict,
+            ),
+        ];
+        for _ in 0..2 {
+            for _ in 0..rows.len() {
+                rows.rotate_left(1);
+                let listed = rows.map(|(name, version, flags, _)| (name, version, flags));
+                for index in versioned(&listed) {
+                    for (name, _, flags, check) in rows {
+                        for observed in [name.to_ascii_uppercase(), name.to_ascii_lowercase()] {
+                            assert!(checked(&index, &observed) == Some((name, check, flags)));
+                        }
+                        assert!(checked(&index, name) == Some((name, check, flags)));
+                    }
+                }
+            }
+            rows.reverse();
+        }
+    }
+
+    #[test]
+    fn a_failed_version_check_does_not_settle_a_duplicate() {
+        let upper = X64.to_ascii_uppercase();
+        let good = (X64, Some([1, 2, 3, 4]), MAIN);
+        for version in [None, Some([1, 2, 3, 5])] {
+            let bad = (upper.as_str(), version, MAIN);
+            for rows in [[good, bad], [bad, good]] {
+                for index in versioned(&rows) {
+                    assert_eq!(found(&index, X64), "ambiguous");
+                }
+            }
+        }
+        // A failed decode, which no generated name produces by itself.
+        for undecoded in [0, 1] {
+            let mut entries = [X64, &upper].map(|name| {
+                Entry::new(&units(name), Some([1, 2, 3, 4]), MAIN).expect("a valid name")
+            });
+            entries[undecoded].version = VersionCheck::DecodeFailed;
+            assert_eq!(found(&Index::finished(entries.into()), X64), "ambiguous");
+        }
+    }
+
+    #[test]
+    fn a_replacement_pass_keeps_no_earlier_version() {
+        let version = Some([1, 2, 3, 4]);
+        let first = versioned(&[(X64, version, MAIN), (X86, version, MAIN)]);
+        let second = versioned(&[(X86, None, MAIN), (NEWER, version, MAIN)]);
+        for (first, second) in first.iter().zip(&second) {
+            let agrees = VersionCheck::Agrees([1, 2, 3, 4]);
+            assert!(checked(first, X86) == Some((X86, agrees, MAIN)));
+            assert_eq!(found(second, X64), "not listed");
+            assert!(checked(second, X86) == Some((X86, VersionCheck::Missing, MAIN)));
         }
     }
 
@@ -531,12 +751,7 @@ mod tests {
 
     #[test]
     fn names_are_bounded_and_ascii_whatever_windows_accepts() {
-        let longest = format!(
-            "Contoso.{}_65535.65535.65535.65535_neutral_{}_8wekyb3d8bbwe",
-            "a".repeat(42),
-            "r".repeat(30)
-        );
-        assert_eq!(longest.len(), 127);
+        let longest = longest();
         let fits = index(Pass::Finished, &[&longest]);
         assert!(unique(&fits, &longest) == Some((longest.as_str(), MAIN)));
         let over = index(Pass::Finished, &[&format!("{longest}e")]);

@@ -16,6 +16,10 @@
 //! calls: no caching, retries, queues, logging or persistence. Results that
 //! can hold a name do not implement `Debug`.
 //!
+//! `basic_version` serves the consistency check in `package_match`. It has
+//! Windows decode the version number inside a name, which says nothing about
+//! whether such a package exists.
+//!
 //! Remaining limits: the startup reader never reopens a process by ID, and
 //! the event reader accepts only start event versions 2 to 4. A later
 //! consumer must keep each sighting's result before any repeat suppression
@@ -25,7 +29,10 @@ use std::ops::RangeInclusive;
 use windows::{
     Win32::{
         Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_SUCCESS, HANDLE, WIN32_ERROR},
-        Storage::Packaging::Appx::{GetPackageFullName, VerifyPackageFullName},
+        Storage::Packaging::Appx::{
+            GetPackageFullName, PACKAGE_ID, PACKAGE_INFORMATION_BASIC, PackageIdFromFullName,
+            VerifyPackageFullName,
+        },
         System::Diagnostics::Etw::{
             EVENT_HEADER, EVENT_RECORD, PROPERTY_DATA_DESCRIPTOR, TdhGetProperty,
             TdhGetPropertySize,
@@ -48,6 +55,17 @@ const FIELD_BYTES: RangeInclusive<u32> = 2..=(UNITS * 2) as u32;
 /// act as the terminator. It is not NUL, though it can still decode as part
 /// of a surrogate pair.
 const SENTINEL: u16 = 0xDC00;
+
+/// Major, minor, build and revision, in that order.
+pub type Version = [u16; 4];
+
+/// Room for one decoded `PACKAGE_ID` and the strings Windows puts after it.
+/// The 1 KiB is this module's own limit; a name needing more is not decoded.
+type IdBuffer = [u64; 128];
+/// Accepted sizes in bytes of a decoded `PACKAGE_ID` with its strings.
+const ID_BYTES: RangeInclusive<usize> = size_of::<PACKAGE_ID>()..=size_of::<IdBuffer>();
+const _: () = assert!(size_of::<PACKAGE_ID>() <= size_of::<IdBuffer>());
+const _: () = assert!(align_of::<PACKAGE_ID>() <= align_of::<IdBuffer>());
 
 /// Where an identity was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,11 +246,67 @@ fn validate(field: &[u16], empty: Outcome) -> Outcome {
     Outcome::Present(FullName(name))
 }
 
+/// The version number Windows decodes from the full name in `name`, up to
+/// its first NUL, with one `PackageIdFromFullName` call. `None` if there is
+/// no NUL or the call did not clearly succeed.
+pub(super) fn basic_version(name: &[u16; UNITS]) -> Option<Version> {
+    let mut id = [0; _];
+    let (status, bytes) = basic_id(name, &mut id)?;
+    accepted_version(status, bytes, &id)
+}
+
+/// Decodes `name` into `id` and returns the status and reported size in
+/// bytes, or `None` without a call if `name` has no terminator.
+fn basic_id(name: &[u16; UNITS], id: &mut IdBuffer) -> Option<(WIN32_ERROR, u32)> {
+    if !name.contains(&0) {
+        return None;
+    }
+    let mut bytes = size_of::<IdBuffer>() as u32;
+    // SAFETY: `name` is terminated within its array and borrowed for the
+    // call. `id` is writable for `bytes` bytes and aligned for PACKAGE_ID.
+    let status = unsafe {
+        PackageIdFromFullName(
+            PCWSTR(name.as_ptr()),
+            PACKAGE_INFORMATION_BASIC,
+            &mut bytes,
+            Some(id.as_mut_ptr().cast()),
+        )
+    };
+    Some((status, bytes))
+}
+
+/// The version in `id`, read only after a success of a plausible size. The
+/// reported size is never used to allocate, retry or index.
+fn accepted_version(status: WIN32_ERROR, bytes: u32, id: &IdBuffer) -> Option<Version> {
+    if status != ERROR_SUCCESS || !ID_BYTES.contains(&(bytes as usize)) {
+        return None;
+    }
+    let id = id.as_ptr().cast::<PACKAGE_ID>();
+    // SAFETY: the buffer is initialized and holds a whole PACKAGE_ID, whose
+    // packed version is copied out without a reference to it. Any bits are
+    // valid for its four integers. No pointer in the structure is read.
+    let version = unsafe {
+        (&raw const (*id).version)
+            .read_unaligned()
+            .Anonymous
+            .Anonymous
+    };
+    Some([
+        version.Major,
+        version.Minor,
+        version.Build,
+        version.Revision,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND},
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+            ERROR_NOT_FOUND,
+        },
         System::Threading::GetCurrentProcess,
     };
 
@@ -254,6 +328,13 @@ mod tests {
     /// `name` in UTF-16 with one terminator.
     fn field(name: &str) -> Vec<u16> {
         name.encode_utf16().chain([0]).collect()
+    }
+
+    /// `name` in a decoder's input array, padded with NULs.
+    fn padded(name: &str) -> [u16; UNITS] {
+        let mut units = field(name);
+        units.resize(UNITS, 0);
+        units.try_into().expect("a name that fits")
     }
 
     fn present(identity: &Identity) -> Option<&str> {
@@ -510,6 +591,50 @@ mod tests {
         assert!(matches!(identity.outcome, Outcome::Unavailable));
         let (identity, _) = event_with(&header(2), Err(ERROR_NOT_FOUND.0), 0, &[]);
         assert!(matches!(identity.outcome, Outcome::Unavailable));
+    }
+
+    #[test]
+    fn windows_decodes_each_version_component_in_order() {
+        // Four different numbers, as Windows stores them in reverse.
+        for (version, expected) in [
+            ("1.2.32768.65535", [1, 2, 32768, 65535]),
+            ("0.0.0.0", [0; 4]),
+        ] {
+            let name = format!("Contoso.Example_{version}_x64__8wekyb3d8bbwe");
+            assert_eq!(basic_version(&padded(&name)), Some(expected));
+        }
+        assert_eq!(basic_version(&padded(&longest())), Some([u16::MAX; 4]));
+    }
+
+    #[test]
+    fn names_windows_cannot_decode_have_no_version() {
+        for name in ["", "Contoso.Example", "Contoso.Example_1.2.3.4_x64"] {
+            assert_eq!(basic_version(&padded(name)), None);
+        }
+        // A valid name that fills the array never reaches Windows.
+        let mut unterminated = padded(&longest());
+        unterminated[UNITS - 1] = u16::from(b'e');
+        assert!(basic_id(&unterminated, &mut [0; _]).is_none());
+        assert_eq!(basic_version(&unterminated), None);
+    }
+
+    #[test]
+    fn a_decoded_version_needs_success_and_a_plausible_size() {
+        let mut id = [0; _];
+        let (status, bytes) = basic_id(&padded(CONTOSO_X86), &mut id).expect("a terminated name");
+        let version = Some([1, 2, 3, 4]);
+        assert_eq!(accepted_version(status, bytes, &id), version);
+        // The same decoded data under other reported results.
+        let (least, most) = (*ID_BYTES.start() as u32, *ID_BYTES.end() as u32);
+        for bytes in [least, most] {
+            assert_eq!(accepted_version(ERROR_SUCCESS, bytes, &id), version);
+        }
+        for bytes in [0, least - 1, most + 1, u32::MAX] {
+            assert_eq!(accepted_version(ERROR_SUCCESS, bytes, &id), None);
+        }
+        for status in [ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER] {
+            assert_eq!(accepted_version(status, bytes, &id), None);
+        }
     }
 
     /// Depends on how the test process was started, so it is opt-in.

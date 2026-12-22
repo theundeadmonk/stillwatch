@@ -8,16 +8,18 @@
 //! An index means that Windows finished one listing of the types in `TYPES`
 //! without a known gap. It is not a snapshot of one moment, may already be
 //! out of date and says nothing about the desktop user's account, a launch
-//! or a file version. Nothing is retained between calls, and a failure says
-//! only that there is no index.
+//! or a file version. Each package's listed version goes along with its name
+//! only so that `package_match` can check one against the other. Nothing is
+//! retained between calls, and a failure says only that there is no index.
 
 use super::{Apartment, TYPES};
 use crate::{
+    package_identity::Version,
     package_match::{Flags, Index},
     package_scope::{current_thread_token, no_thread_token},
 };
 use windows::{
-    ApplicationModel::Package,
+    ApplicationModel::{Package, PackageVersion},
     Management::Deployment::PackageManager,
     Win32::System::WinRT::RoActivateInstance,
     core::{HSTRING, Interface, Result, RuntimeName},
@@ -74,17 +76,29 @@ fn enumerate() -> Option<Index> {
     )
 }
 
-/// Reads only the full name and type flags of `package`. An unreadable flag
-/// stays unknown; an unreadable name is `None`.
-fn record(package: &Package) -> Option<(HSTRING, Flags)> {
-    let full_name = package.Id().ok()?.FullName().ok()?;
+/// Reads only the full name, version and type flags of `package`, the first
+/// two from one identity object. An unreadable version or flag stays unknown;
+/// an unreadable name is `None`.
+fn record(package: &Package) -> Option<(HSTRING, Option<Version>, Flags)> {
+    let id = package.Id().ok()?;
+    let full_name = id.FullName().ok()?;
+    let version = id.Version().ok().map(components);
     let flags = [
         package.IsFramework().ok(),
         package.IsBundle().ok(),
         package.IsResourcePackage().ok(),
         package.IsOptional().ok(),
     ];
-    Some((full_name, flags))
+    Some((full_name, version, flags))
+}
+
+fn components(version: PackageVersion) -> Version {
+    [
+        version.Major,
+        version.Minor,
+        version.Build,
+        version.Revision,
+    ]
 }
 
 #[cfg(test)]
@@ -108,17 +122,32 @@ mod tests {
             assert!(index.is_none());
         }
         let no_token = || Err::<(), _>(ERROR_NO_TOKEN.to_hresult().into());
-        let empty = || Index::read(|| Some(false), || None::<(HSTRING, Flags)>);
+        let empty = || Index::read(|| Some(false), || None::<(HSTRING, _, _)>);
         assert!(unless_impersonating(no_token(), empty).is_some());
         assert!(unless_impersonating(no_token(), || None).is_none());
     }
 
-    /// Reads real package registrations, so it is opt-in.
+    #[test]
+    fn listed_version_components_keep_their_order() {
+        let version = PackageVersion {
+            Major: 1,
+            Minor: 2,
+            Build: 32768,
+            Revision: 65535,
+        };
+        assert_eq!(components(version), [1, 2, 32768, 65535]);
+    }
+
+    /// Reads real package registrations, so it is opt-in. One agreeing
+    /// version shows only that the check works, not that all rows agree.
     #[test]
     #[ignore = "reads the calling account's package list, unelevated accounts with packages only"]
     fn own_package_list_is_complete() {
         require_unelevated();
-        let complete = read_own().is_some_and(|index| index.has_entries());
+        let index = read_own();
+        let complete = index.as_ref().is_some_and(|index| index.has_entries());
         assert!(complete, "no complete and nonempty package list");
+        let agrees = index.is_some_and(|index| index.has_agreeing_version());
+        assert!(agrees, "no listed version agrees with its full name");
     }
 }

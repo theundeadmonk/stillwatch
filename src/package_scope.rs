@@ -482,6 +482,7 @@ mod tests {
             .iter()
             .map(|name| Row {
                 full_name: Some(name),
+                version: None,
                 flags: FLAGS,
             })
             .collect();
