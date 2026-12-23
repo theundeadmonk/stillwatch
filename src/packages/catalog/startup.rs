@@ -358,7 +358,7 @@ mod tests {
         package_freshness::Answer,
         package_match::{Index, Pass, Row, VersionCheck},
         package_scope::require_unelevated,
-        processes::for_each_pid,
+        processes::{Walk, for_each_pid},
     };
     use std::{
         collections::VecDeque,
@@ -1130,11 +1130,13 @@ mod tests {
                         visited = Some(starts.startup(pid, report, |_| true));
                         false
                     });
-                    walked.map(|()| visited)
+                    walked.map(|walk| (walk, visited))
                 },
                 || (),
             );
-            let visited = outcome.listing.expect("a list of process IDs");
+            let (walk, visited) = outcome.listing.expect("a list of process IDs");
+            // The visit of this process ends the walk, wherever it is listed.
+            assert_eq!(walk, Walk::Interrupted);
             let visited = visited.expect("this process in that list");
             assert_eq!(rows, [(own, true)]);
             assert!(visited.keep_listing && visited.written);
