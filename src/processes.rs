@@ -29,14 +29,13 @@ const MAX_PROCESSES: usize = 1 << 16;
 
 /// How a walk over one list of process IDs ended.
 ///
-/// It covers only the IDs that were listed. That list is cut at
-/// `MAX_PROCESSES`, and processes come and go while it is walked. It does not
-/// say whether a process could be queried or was reported.
+/// The list is cut at `MAX_PROCESSES` and may be out of date. Neither state
+/// says whether a process could be queried or was reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Walk {
-    /// Every listed ID was visited and every visit asked for more. If
-    /// cancellation matters afterwards, check it separately. It may have been
-    /// requested during the last visit.
+    /// Every listed ID was visited and every visit asked for more. A
+    /// cancellation requested during the last visit is not seen here, so check
+    /// for it separately if it matters.
     Exhausted,
     /// Cancellation was seen before a listing attempt or a visit, or a visit
     /// returned false, even for the last ID.
@@ -180,8 +179,8 @@ mod tests {
     fn a_walk_is_exhausted_only_if_every_visit_asked_for_more() {
         use Walk::{Exhausted, Interrupted};
         const NEVER: usize = usize::MAX;
-        // The visits after which cancellation is requested, the visit that
-        // returns false, and what follows for the listed IDs.
+        // Cancellation is requested after `cancel_after` visits, and visit
+        // number `stop_at`, counted from 1, returns false.
         for (ids, cancel_after, stop_at, visits, end) in [
             (&[][..], NEVER, NEVER, 0, Exhausted),
             (&[4, 8, 12], NEVER, NEVER, 3, Exhausted),
@@ -237,7 +236,7 @@ mod tests {
 
     #[test]
     fn lists_and_visits_nothing_if_already_cancelled() {
-        // No listing was made, unlike one that found nothing.
+        // `None`, not an empty list, as nothing was listed.
         assert_eq!(process_ids(&|| true), Ok(None));
         let walked = for_each_pid(|| true, |_| panic!("visited"));
         assert_eq!(walked, Ok(Walk::Interrupted));
