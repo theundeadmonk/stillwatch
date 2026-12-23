@@ -11,7 +11,10 @@
 //! never replaces it. Nothing here can interrupt a supplied step, so a blocked
 //! one delays the join for as long as it blocks.
 
-use super::{Context, Envelope, Evidence, Job, Limits, Owner, Pass, Reads, Refusal, Shared, Visit};
+use super::{
+    Context, Envelope, Evidence, Job, Limits, Owner, Pass, Reads, Refusal, Shared, StopOnDrop,
+    Visit,
+};
 use crate::inspect::Mode;
 use std::{
     io, iter,
@@ -123,15 +126,6 @@ impl<P> Producer<'_, P> {
             written,
             id,
         }
-    }
-}
-
-/// Ends optional work when dropped.
-struct StopOnDrop<'a>(&'a Shared);
-
-impl Drop for StopOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.stop();
     }
 }
 

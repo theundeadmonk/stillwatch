@@ -162,6 +162,16 @@ impl Schedule {
         Some(schedule)
     }
 
+    /// The tick from which a lone demand no longer waits for a second one, as of
+    /// the last step. `None` unless exactly one demand is waiting, which
+    /// [`Next::Idle`] alone does not say.
+    pub fn pair_until(&self) -> Option<u64> {
+        match self.state {
+            Some(State::Interested { until }) => Some(until),
+            _ => None,
+        }
+    }
+
     /// Stops the schedule for good.
     pub fn stop(&mut self) {
         self.state = None;
@@ -836,6 +846,25 @@ mod tests {
         // Expired, so only a fresh pair counts.
         assert_eq!(rest(&mut late, Wake, at(561, 0)), Idle);
         assert_eq!(pair(&mut late, 561, 0), WakeAt(571));
+    }
+
+    #[test]
+    fn only_a_lone_demand_has_a_pairing_deadline() {
+        let mut schedule = schedule(POLICY);
+        assert_eq!(schedule.pair_until(), None);
+        for (event, tick, until) in [
+            (Demand, 5, Some(105)),
+            (Wake, 6, Some(105)),
+            // A second demand, and then a new first one.
+            (Demand, 7, None),
+            (Discard, 8, None),
+            (Demand, 9, Some(109)),
+        ] {
+            rest(&mut schedule, event, at(tick, 0));
+            assert_eq!(schedule.pair_until(), until, "{event:?} at {tick}");
+        }
+        schedule.stop();
+        assert_eq!(schedule.pair_until(), None);
     }
 
     #[test]
