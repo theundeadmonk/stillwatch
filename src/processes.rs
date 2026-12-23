@@ -27,10 +27,14 @@ use windows::{
 /// Most process IDs read in one listing, bounding its memory.
 const MAX_PROCESSES: usize = 1 << 16;
 
-/// Returns the IDs of the processes running now, up to `MAX_PROCESSES`.
-fn process_ids() -> Result<Vec<u32>> {
+/// Returns the IDs of the processes running now, up to `MAX_PROCESSES`, or
+/// none if `cancelled` is true before a listing attempt.
+fn process_ids(cancelled: &impl Fn() -> bool) -> Result<Vec<u32>> {
     let mut ids = vec![0u32; 1024];
     loop {
+        if cancelled() {
+            return Ok(Vec::new());
+        }
         let mut used = 0;
         let size = size_of_val(ids.as_slice()) as u32;
         // EnumProcesses writes at most `size` bytes into the buffer.
@@ -67,23 +71,39 @@ fn image_name(pid: u32) -> Option<String> {
     String::from_utf16(name.get(..len as usize)?).ok()
 }
 
-/// Calls `visit` with the ID and NT image name of each running process that
-/// can be queried, until it returns false.
-pub fn for_each_running(mut visit: impl FnMut(u32, &str) -> bool) -> Result<()> {
-    for pid in process_ids()? {
-        if let Some(name) = image_name(pid)
-            && !visit(pid, &name)
-        {
+/// Calls `visit` with the ID of each running process, none of them opened yet,
+/// until it returns false or `cancelled` returns true. `cancelled` is checked
+/// before each listing attempt and each visit, and interrupts neither. Ending
+/// early is not an error.
+pub fn for_each_pid(
+    cancelled: impl Fn() -> bool,
+    mut visit: impl FnMut(u32) -> bool,
+) -> Result<()> {
+    for pid in process_ids(&cancelled)? {
+        if cancelled() || !visit(pid) {
             break;
         }
     }
     Ok(())
 }
 
+/// `for_each_pid` for the processes that can be queried, with their NT image
+/// names. Shutdown may be requested during the query, so `visit` may still be
+/// called once after that.
+pub fn for_each_running(
+    cancelled: impl Fn() -> bool,
+    mut visit: impl FnMut(u32, &str) -> bool,
+) -> Result<()> {
+    for_each_pid(cancelled, |pid| {
+        image_name(pid).is_none_or(|name| visit(pid, &name))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::inspect::{CHECKS, Change, Inspector, Mode, Sighting};
+    use std::cell::Cell;
 
     #[test]
     fn skips_processes_that_cannot_be_queried() {
@@ -102,13 +122,16 @@ mod tests {
             let mut found = None;
             let mut visits = 0;
             let checks = CHECKS.get();
-            for_each_running(|pid, native| {
-                visits += 1;
-                if pid == own {
-                    found = Some((native.to_owned(), inspector.lookup(native)));
-                }
-                true
-            })
+            for_each_running(
+                || false,
+                |pid, native| {
+                    visits += 1;
+                    if pid == own {
+                        found = Some((native.to_owned(), inspector.lookup(native)));
+                    }
+                    true
+                },
+            )
             .unwrap();
             let (native, sighting) = found.unwrap();
             assert!(native.starts_with("\\Device\\"));
@@ -134,11 +157,38 @@ mod tests {
     #[test]
     fn stops_when_visit_returns_false() {
         let mut calls = 0;
-        for_each_running(|_, _| {
-            calls += 1;
-            false
-        })
+        for_each_running(
+            || false,
+            |_, _| {
+                calls += 1;
+                false
+            },
+        )
         .unwrap();
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn lists_and_visits_nothing_if_already_cancelled() {
+        // A listing would at least contain this process.
+        assert_eq!(process_ids(&|| true), Ok(Vec::new()));
+        for_each_pid(|| true, |_| panic!("visited")).unwrap();
+        for_each_running(|| true, |_, _| panic!("visited")).unwrap();
+    }
+
+    #[test]
+    fn cancellation_ends_the_walk_before_the_next_process() {
+        // Every visit asks for more, as a skipped process or a report does.
+        let cancelled = Cell::new(false);
+        let mut visits = 0;
+        let mut visit = || {
+            visits += 1;
+            cancelled.set(true);
+            true
+        };
+        for_each_pid(|| cancelled.get(), |_| visit()).unwrap();
+        cancelled.set(false);
+        for_each_running(|| cancelled.get(), |_, _| visit()).unwrap();
+        assert_eq!(visits, 2);
     }
 }
