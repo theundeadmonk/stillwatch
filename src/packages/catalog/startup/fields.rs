@@ -56,10 +56,11 @@
 //!
 //! - `path` is where the launched file was seen, not proof that the package
 //!   owns it.
-//! - The versions are what inspection kept, not raw resource text: cleaned,
-//!   perhaps shortened, or the file's fixed version number. An empty cell means
-//!   that it kept none, perhaps because it was incomplete. A version that is a
-//!   lone hyphen is `\u{2d}`.
+//! - `product_version` and `file_version` are each what inspection kept, not raw
+//!   resource text: the cleaned and perhaps shortened text of that version or,
+//!   without any, the fixed numeric product or file version respectively. An
+//!   empty cell means that the file had neither or that its inspection was
+//!   incomplete. A version that is a lone hyphen is `\u{2d}`.
 //! - Product, file and package versions can differ or be missing separately.
 //!   None fills in for another.
 //!
@@ -376,7 +377,6 @@ mod tests {
         let expected = [
             (
                 "swlaunch1\ts1\tC:\\\\Contoso\\\\example.exe\t\\u{3d}7.1\t\n",
-                "s1",
                 Some([
                     "Contoso.Agrees_2.5.0.3_x64__8wekyb3d8bbwe",
                     "agrees",
@@ -385,12 +385,10 @@ mod tests {
             ),
             (
                 "swlaunch1\ts2\tC:\\\\Contoso\\\\example.exe\t\t\\u{2d}\n",
-                "s2",
                 None,
             ),
             (
                 "swlaunch1\ts3\tC:\\\\Contoso\\\\example.exe\t9\\u{202e}\\u{3b2}\t4.3.2.1\n",
-                "s3",
                 Some([
                     "Contoso.Conflict_1.2.3.4_x64__8wekyb3d8bbwe",
                     "conflict",
@@ -398,10 +396,9 @@ mod tests {
                 ]),
             ),
         ];
-        for (actual, (line, startup_id, package)) in [first, second, third].iter().zip(expected) {
+        for (actual, (line, package)) in [first, second, third].iter().zip(expected) {
             assert_eq!(actual, line);
             let launch = cells(actual);
-            assert_eq!((launch.len(), launch[1]), (5, startup_id));
             let answer = answers.iter().find(|answer| answer[1] == launch[1]);
             assert_eq!(
                 answer.map(|answer| [answer[4], answer[9], answer[10]]),
