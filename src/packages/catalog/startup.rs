@@ -350,11 +350,10 @@ mod tests {
     use crate::{
         delivery::worker::{
             End,
-            tests::{bounded, wait},
+            tests::{RECOVERY, STRIDE, bounded, wait},
         },
         package_freshness::Answer,
         package_match::{Index, Pass, Row, VersionCheck},
-        package_schedule::Policy,
         package_scope::require_unelevated,
     };
     use std::{
@@ -376,19 +375,6 @@ mod tests {
         observation_age: 10,
         pass_age: 10,
     };
-    /// For a worker whose clock moves on by `STRIDE` with each of its reads. No
-    /// wait is then longer than one or two of them.
-    const RECOVERY: Recovery = Recovery {
-        policy: Policy {
-            pair: 5 * STRIDE,
-            lifetime: 10 * STRIDE,
-            quiet: 15,
-            cooldown: 15,
-            cap: 15,
-        },
-        max_wait: 5 * STRIDE,
-    };
-    const STRIDE: u64 = 10;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
@@ -452,7 +438,8 @@ mod tests {
             }
         }
 
-        /// The same world with a `Recovery` and ages that no job reaches.
+        /// The same world with a `Recovery`, a worker clock that moves on by
+        /// `STRIDE` with each read, and ages that no job reaches.
         fn recovering(self) -> Self {
             Self {
                 recovery: Some(RECOVERY),
@@ -461,6 +448,7 @@ mod tests {
                     pass_age: 1000 * STRIDE,
                     ..LIMITS
                 },
+                ticks: Mutex::new((0..1000).map(|read| 1 + read * STRIDE).collect()),
                 ..self
             }
         }
@@ -502,13 +490,9 @@ mod tests {
         /// closed before the first pass is read.
         fn run(&self, replies: &[Reply]) -> Run {
             let listing = thread::current().id();
-            let stepping = AtomicU64::new(1);
             let (close, closed) = channel::<()>();
             let clock = || {
                 let worker = thread::current().id() != listing;
-                if worker && self.recovery.is_some() {
-                    return Some(stepping.fetch_add(STRIDE, SeqCst));
-                }
                 let scripted = worker.then(|| self.ticks.lock().unwrap().pop_front());
                 scripted.flatten().or(Some(1))
             };

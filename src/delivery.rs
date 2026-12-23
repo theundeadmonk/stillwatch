@@ -140,10 +140,11 @@ struct Context<'a> {
     /// The pass a worker uses now, once read. Losing it stops the run, unless
     /// it is `replaceable`.
     pass: Cell<Option<Pass>>,
-    /// Whether losing the pass only removes it. The step that finds it lost
-    /// still fails, and no job may be checked until another is installed. The
-    /// cause may still be one that ends the run, such as the last generation,
-    /// which `waiting::observe` must rule out before any further step.
+    /// Whether losing the pass only removes it, which can happen once and also
+    /// clears this. The step that finds it lost still fails, and no job may be
+    /// checked until another is installed. The cause may still be one that ends
+    /// the run, such as the last generation, which `waiting::observe` must rule
+    /// out before any further step.
     replaceable: Cell<bool>,
 }
 
@@ -326,7 +327,7 @@ impl<'a> Context<'a> {
 
     /// Removes a replaceable pass. Losing any other stops the run.
     fn lose_pass(&self) {
-        if self.replaceable.get() {
+        if self.replaceable.take() {
             self.pass.set(None);
         } else {
             self.shared.stop();

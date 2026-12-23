@@ -491,9 +491,7 @@ fn serve_recovering<'a, B: Backend>(
     let job = if outcome == Attempt::Success && end.changes == start.changes {
         let jobs = iter::once(first).chain(arrivals(context, receiver));
         context.replaceable.set(true);
-        let checked = check_all(context, backend, start.into(), jobs, observe);
-        context.replaceable.set(false);
-        match checked {
+        match check_all(context, backend, start.into(), jobs, observe) {
             Ok(end) => return end,
             Err(job) => job,
         }
@@ -550,10 +548,8 @@ fn replace<'a, B: Backend>(
             // Nothing can pair any more, and a pair had its last wake.
             _ if !open => return Err(End::NoPass),
             Decision::Idle => {
-                match receiver.recv() {
-                    Ok(envelope) => job = Some(context.bind(envelope)),
-                    Err(_) => open = false,
-                }
+                job = arrivals(context, receiver).next();
+                open = job.is_some();
                 continue;
             }
             Decision::WaitUntil(until) => until,
@@ -1317,7 +1313,7 @@ pub mod tests {
     }
 
     /// What each clock read of a recovering worker adds.
-    const STRIDE: u64 = 10;
+    pub const STRIDE: u64 = 10;
     /// Jobs get 200 ticks apart, so all of them outlive the first pass.
     const AGES: Limits = Limits {
         tickets: 4,
@@ -1326,7 +1322,7 @@ pub mod tests {
     };
 
     /// After two demands one wait is due, which is over one clock read later.
-    const RECOVERY: Recovery = Recovery {
+    pub const RECOVERY: Recovery = Recovery {
         policy: Policy {
             pair: 50,
             lifetime: 100,
@@ -1384,11 +1380,11 @@ pub mod tests {
         // Every object is released once, and before the setup is removed.
         assert_eq!(world.steps(|_| true).last(), Some(&Remove));
         let mut closed: Vec<_> = world
-            .steps(|step| matches!(step, Close(..)))
+            .steps(|_| true)
             .into_iter()
-            .map(|step| match step {
-                Close(number, _) => number,
-                _ => unreachable!(),
+            .filter_map(|step| match step {
+                Close(number, _) => Some(number),
+                _ => None,
             })
             .collect();
         closed.sort_unstable();
