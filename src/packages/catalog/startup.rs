@@ -20,6 +20,9 @@
 //! and its last tick. An accepted answer says what one check found when it ran.
 //! It is no permission to publish it later.
 
+/// Specifies the package fields an answer may disclose, by examples only.
+mod fields;
+
 use super::{Cleanup as Detached, Events, Watch};
 use crate::{
     delivery::{
