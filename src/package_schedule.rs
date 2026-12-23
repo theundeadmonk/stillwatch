@@ -52,6 +52,8 @@ pub struct Sample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Success,
+    /// It failed, but the owner is still sure of its account and
+    /// subscription. Otherwise this is `Stop`.
     Failure,
     /// The gate, scope or owner is finished.
     Stop,
@@ -133,8 +135,6 @@ impl Schedule {
     /// The owner takes `start` once its subscription is bound, just before the
     /// attempt, and `end` just after it completes, from the clock and change
     /// count it will use for every later step. The schedule cannot check this.
-    /// `Outcome::Failure` is only for a failure that leaves the owner sure of
-    /// its account and subscription.
     ///
     /// `None` means the policy or a sample is missing or invalid, the outcome
     /// is `Outcome::Stop`, or the wait does not fit in a `u64`. The owner must
