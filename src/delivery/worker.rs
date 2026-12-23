@@ -1374,6 +1374,11 @@ pub mod tests {
         Tick(Some(START + 2000))
     }
 
+    /// Happens the third time its point is reached.
+    fn third(event: Event) -> Event {
+        Defer(Box::new(Defer(Box::new(event))))
+    }
+
     /// Runs with a `Recovery` and gives all steps from the first read to the
     /// removal, and the end. All `jobs` are offered before the worker's first
     /// clock read. The input is closed then, or stays open until `open`.
@@ -1513,10 +1518,7 @@ pub mod tests {
         use End::*;
         bounded(|| {
             // The demand and the start of its wait read the clock before this.
-            let in_wait = |event| {
-                let third = Defer(Box::new(Defer(Box::new(event))));
-                (Clock(Some(Qualify(3))), third)
-            };
+            let in_wait = |event| (Clock(Some(Qualify(3))), third(event));
             // Events, how many of all steps are reached, and the end.
             let cases = || {
                 vec![
@@ -1781,18 +1783,36 @@ pub mod tests {
             Cancelled,
             Panicking,
         }
+        use Ends::*;
+        const PAIRED: &[Step] = &[Setup, Read, Qualify(1), Qualify(2)];
+        const REPLACED: &[Step] = &[
+            Reread,
+            Check(1),
+            Close(1, 2),
+            Validate(1),
+            Accept(1, 1),
+            Check(2),
+            Close(2, 1),
+            Validate(2),
+            Accept(2, 2),
+            Remove,
+        ];
+        const RELEASED: &[Step] = &[Close(1, 2), Close(2, 1), Remove];
         bounded(|| {
-            for ends in [Ends::Normally, Ends::Cancelled, Ends::Panicking] {
+            for (ends, expected, after) in [
+                (Normally, Ok((End::Drained, Cleanup::Clean)), REPLACED),
+                (Cancelled, Ok((End::Stopped, Cleanup::Clean)), RELEASED),
+                (Panicking, Err(Some(Panicking)), RELEASED),
+            ] {
                 let world = World::new();
                 world.on(At(Read), Refuse(Discard));
                 let release = world.hold(Clock(None));
                 // After the demand, the third read is the last before the wait
                 // and the fourth is the first after it.
-                let third = |event| Defer(Box::new(Defer(Box::new(event))));
                 let at = Clock(Some(Qualify(2)));
                 let (sender, waits) = channel();
                 world.on(at, third(Signal(sender)));
-                if ends != Ends::Normally {
+                if ends != Normally {
                     // However late the owner is, the clock goes on only after
                     // it stopped the run, never on its own.
                     world.on(at, third(Defer(Box::new(UntilStopped))));
@@ -1824,13 +1844,11 @@ pub mod tests {
                         },
                         || {
                             drop(release);
-                            if ends != Ends::Normally {
-                                wait(&waits);
-                            }
+                            wait(&waits);
                             match ends {
-                                Ends::Normally => {}
-                                Ends::Cancelled => world.cancelled.store(true, SeqCst),
-                                Ends::Panicking => resume_unwind(Box::new(ends)),
+                                Normally => {}
+                                Cancelled => world.cancelled.store(true, SeqCst),
+                                Panicking => resume_unwind(Box::new(ends)),
                             }
                         },
                     )
@@ -1839,32 +1857,10 @@ pub mod tests {
                 let ended = result
                     .map(|outcome| (outcome.end, outcome.cleanup))
                     .map_err(|panic| panic.downcast_ref().copied());
-                let expected = match ends {
-                    Ends::Normally => Ok((End::Drained, Cleanup::Clean)),
-                    Ends::Cancelled => Ok((End::Stopped, Cleanup::Clean)),
-                    Ends::Panicking => Err(Some(ends)),
-                };
                 assert_eq!(ended, expected, "{ends:?}");
                 // Only a wait that was over before the owner acted sees the stop.
                 let steps = world.steps(|step| *step != SawStop);
-                assert_eq!(steps[..4], [Setup, Read, Qualify(1), Qualify(2)]);
-                let rest: &[Step] = if ends == Ends::Normally {
-                    &[
-                        Reread,
-                        Check(1),
-                        Close(1, 2),
-                        Validate(1),
-                        Accept(1, 1),
-                        Check(2),
-                        Close(2, 1),
-                        Validate(2),
-                        Accept(2, 2),
-                        Remove,
-                    ]
-                } else {
-                    &[Close(1, 2), Close(2, 1), Remove]
-                };
-                assert_eq!(steps[4..], *rest, "{ends:?}");
+                assert_eq!(steps, [PAIRED, after].concat(), "{ends:?}");
                 world.assert_settled();
             }
         });
@@ -1892,9 +1888,8 @@ pub mod tests {
         bounded(|| {
             let world = striding();
             world.on(At(Read), Refuse(Discard));
-            // The demand, the start of its wait and then the end of that.
-            let third = |event| Defer(Box::new(Defer(Box::new(event))));
             let (sender, expired) = channel();
+            // The demand, the start of its wait and then the end of that.
             world.on(Clock(Some(Qualify(1))), third(later()));
             world.on(Clock(Some(Qualify(1))), third(Signal(sender)));
             let release = world.hold(At(Qualify(2)));
