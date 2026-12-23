@@ -691,17 +691,10 @@ mod tests {
         // For the batch: early, due, due after a change, then expired.
         for (tick, changes) in [(200, 5), (210, 5), (230, 6), (250, 5)] {
             for mut schedule in resting() {
-                for _ in 0..2 {
-                    assert_eq!(rest(&mut schedule, Discard, at(tick, changes)), Idle);
-                }
-                // An old wake finds nothing, and one new demand is not enough.
+                assert_eq!(rest(&mut schedule, Discard, at(tick, changes)), Idle);
+                // An old wake finds nothing, and only a new pair schedules.
                 assert_eq!(rest(&mut schedule, Wake, at(tick + 10, changes)), Idle);
-                assert_eq!(rest(&mut schedule, Demand, at(tick + 10, changes)), Idle);
-                assert_eq!(rest(&mut schedule, Wake, at(tick + 20, changes)), Idle);
-                assert_eq!(
-                    rest(&mut schedule, Demand, at(tick + 20, changes)),
-                    WakeAt(tick + 30)
-                );
+                assert_eq!(pair(&mut schedule, tick + 10, changes), WakeAt(tick + 20));
             }
         }
     }
@@ -729,9 +722,10 @@ mod tests {
 
     #[test]
     fn steps_after_a_discard_cannot_precede_it() {
-        // Neither sample precedes the step before the discard.
+        // Neither sample precedes the first discard, only the repeated one.
         for sample in [at(209, 6), at(210, 5)] {
             let [.., mut schedule] = resting();
+            assert_eq!(rest(&mut schedule, Discard, at(205, 5)), Idle);
             assert_eq!(rest(&mut schedule, Discard, at(210, 6)), Idle);
             assert_eq!(rest(&mut schedule, Demand, sample), Stopped);
             assert_stopped(&mut schedule);
