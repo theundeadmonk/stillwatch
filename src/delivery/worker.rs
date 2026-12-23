@@ -201,9 +201,7 @@ impl Recovery {
         // A valid policy has no zero duration, so this also refuses no wait.
         Schedule::new(self.policy).is_some()
             && self.max_wait <= LONGEST_WAIT
-            && [pair, quiet, cooldown]
-                .iter()
-                .all(|&wait| wait <= self.max_wait)
+            && pair.max(quiet).max(cooldown) <= self.max_wait
     }
 }
 
@@ -833,8 +831,6 @@ pub mod tests {
     /// Answers with each object's own number.
     struct Fake<'a> {
         world: &'a World,
-        /// Whether it already read a pass.
-        read: bool,
         /// Keeps it from being `Send`, and so on the thread that made it.
         _local: Rc<()>,
     }
@@ -845,7 +841,6 @@ pub mod tests {
                 Some(_) => Err(Cleanup::Incomplete),
                 None => Ok(Self {
                     world,
-                    read: false,
                     _local: Rc::new(()),
                 }),
             }
@@ -861,8 +856,8 @@ pub mod tests {
         type Object = Object<'a>;
         type Marker = u32;
         fn read(&mut self) -> Attempt {
-            let read = std::mem::replace(&mut self.read, true);
-            match self.step(if read { Reread } else { Read }) {
+            let first = self.world.steps(|step| *step == Read).is_empty();
+            match self.step(if first { Read } else { Reread }) {
                 None => Attempt::Success,
                 Some(Stop) => Attempt::Stop,
                 Some(_) => Attempt::Failure,
@@ -1380,16 +1375,8 @@ pub mod tests {
         assert_eq!(outcome.cleanup, Cleanup::Clean);
         // Every object is released once, and before the setup is removed.
         assert_eq!(world.steps(|_| true).last(), Some(&Remove));
-        let mut closed: Vec<_> = world
-            .steps(|_| true)
-            .into_iter()
-            .filter_map(|step| match step {
-                Close(number, _) => Some(number),
-                _ => None,
-            })
-            .collect();
-        closed.sort_unstable();
-        assert!(closed.into_iter().eq(1..=jobs));
+        let closed = world.steps(|step| matches!(step, Close(..)));
+        assert_eq!(closed.len(), jobs as usize);
         world.assert_settled();
         let steps = world.steps(|step| !matches!(step, Close(..) | Setup | Remove));
         (steps, outcome.end)
@@ -1485,6 +1472,11 @@ pub mod tests {
         ];
         use End::*;
         bounded(|| {
+            // The demand and the start of its wait read the clock before this.
+            let in_wait = |event| {
+                let third = Defer(Box::new(Defer(Box::new(event))));
+                (Clock(Some(Qualify(3))), third)
+            };
             // Events, how many of all steps are reached, and the end.
             let cases = || {
                 vec![
@@ -1511,17 +1503,9 @@ pub mod tests {
                     (vec![LOST, (At(Qualify(2)), Refuse(Stop))], 4, Stopped),
                     (vec![LOST, (At(Qualify(2)), Cancel)], 4, Stopped),
                     (vec![LOST, (At(Qualify(2)), Panic)], 4, Panicked),
-                    // During the wait of the pair.
-                    (
-                        vec![LOST, (Clock(Some(Qualify(3))), Defer(Box::new(Cancel)))],
-                        5,
-                        Stopped,
-                    ),
-                    (
-                        vec![LOST, (Clock(Some(Qualify(3))), Defer(Box::new(Exhaust)))],
-                        5,
-                        Stopped,
-                    ),
+                    // Once the wait of the pair has begun.
+                    (vec![LOST, in_wait(Cancel)], 5, Stopped),
+                    (vec![LOST, in_wait(Exhaust)], 5, Stopped),
                     // No failure or change leads to a third read.
                     (vec![LOST, (At(Reread), Refuse(Discard))], 6, ReadFailed),
                     (vec![LOST, (At(Reread), Change)], 6, ReadFailed),

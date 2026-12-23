@@ -353,12 +353,11 @@ impl<'a> Context<'a> {
     /// The value of a supplied step, after what its refusal asks for.
     fn settle<T>(&self, result: Result<T, Refusal>) -> Option<T> {
         match result {
-            Ok(value) => return Some(value),
-            Err(Refusal::Discard) => {}
+            Ok(_) | Err(Refusal::Discard) => {}
             Err(Refusal::PassLost) => self.lose_pass(),
             Err(Refusal::Stop) => self.shared.stop(),
         }
-        None
+        result.ok()
     }
 }
 
