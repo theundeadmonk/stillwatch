@@ -14,7 +14,8 @@
 //! By default that pass is never replaced. With a `Recovery`, a first pass that
 //! is missing or lost may be replaced once, if two later or untouched jobs still
 //! want it. Until then the worker holds at most those two, in `waiting`, and
-//! sleeps between jobs and their deadlines.
+//! sleeps between jobs and their deadlines. A second channel, which carries no
+//! message, then lets the listing thread cut the last of those waits short.
 
 use super::{
     Context, Envelope, Evidence, Job, Limits, Owner, Pass, Reads, Refusal, Shared, StopOnDrop,
@@ -34,7 +35,7 @@ use std::{
         mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
     thread::{self, Builder},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What the worker checks with. It is made, used and removed on the worker,
@@ -185,8 +186,10 @@ pub struct Recovery {
     /// When two jobs lead to the replacement.
     pub policy: Policy,
     /// The longest timed wait the worker may ask for, at most one second. It
-    /// must cover each of the policy's `pair`, `quiet` and `cooldown`. A
-    /// cancellation may go unnoticed for that long at the end of the input.
+    /// must cover each of the policy's `pair`, `quiet` and `cooldown`. At the
+    /// end of the input, a cancellation that the run finds right after
+    /// `after_close` ends all but the last `RESERVE` of a wait. Any other may
+    /// go unnoticed for the whole of it.
     pub max_wait: u64,
 }
 
@@ -204,6 +207,12 @@ impl Recovery {
             && pair.max(quiet).max(cooldown) <= self.max_wait
     }
 }
+
+/// The end of a closed input's last wait, which is slept and not interrupted. A
+/// timed channel wait was seen to return up to about 17 ms late on Windows, too
+/// late for a pair with little time to spare, unlike one sleep. This is tuned to
+/// that and is no bound on how late either may return.
+const RESERVE: Duration = Duration::from_millis(20);
 
 /// The inputs of one run.
 pub struct Plan<'a> {
@@ -237,7 +246,8 @@ impl<'a> Plan<'a> {
 
     /// Runs `listing` and then `after_close` on this thread, each once, and
     /// joins the worker after both. The input is closed between them. A panic
-    /// in either ends optional work and is resumed after the join.
+    /// in either ends optional work and is resumed after the join. With a
+    /// `Recovery`, whether the run was cancelled is read once before the join.
     ///
     /// `listing` gets no producer if there can be no worker, and must then
     /// report without one. If only the thread is missing, it gets one that
@@ -275,6 +285,14 @@ impl<'a> Plan<'a> {
         let cleanup = Mutex::new(Cleanup::NotNeeded);
         let (listing, after_close, end) = thread::scope(|scope| {
             let (sender, receiver) = sync_channel(limits.tickets);
+            // Nothing is ever sent. Dropping the sender before the join ends a
+            // last wait of the worker, so it is otherwise kept until after it.
+            let (mut wake, recovery) = recovery
+                .map(|recovery| {
+                    let (wake, woken) = sync_channel(0);
+                    (wake, (recovery, woken))
+                })
+                .unzip();
             let work = {
                 let (shared, cleanup) = (Arc::clone(shared), &cleanup);
                 move || {
@@ -296,12 +314,15 @@ impl<'a> Plan<'a> {
                 owner: &owner,
                 sender: worker.is_ok().then_some(sender),
             };
-            // Dropped before the sender if either step below panics, so that
+            // Dropped before both senders if any step below panics, so that
             // the worker does not take the closed input for a normal end.
             let unwinding = StopOnDrop(shared);
             let listing = listing(Some(&mut producer));
             drop(producer);
             let after_close = after_close();
+            if worker.is_ok() && wake.is_some() && owner.context.cancelled() {
+                drop(wake.take());
+            }
             std::mem::forget(unwinding);
             let end = match worker {
                 Ok(worker) => worker.join().unwrap_or(End::Panicked),
@@ -355,7 +376,7 @@ impl Context<'_> {
 fn serve<B: Backend>(
     receiver: Receiver<Envelope<B::Object>>,
     context: Context,
-    recovery: Option<Recovery>,
+    recovery: Option<(Recovery, Receiver<()>)>,
     cleanup: &Mutex<Cleanup>,
     setup: impl FnOnce() -> Result<B, Cleanup>,
     mut observe: impl FnMut(NonZeroU64, B::Marker),
@@ -474,7 +495,7 @@ fn serve_recovering<'a, B: Backend>(
     context: &'a Context<'a>,
     receiver: &Receiver<Envelope<B::Object>>,
     backend: &mut B,
-    recovery: Recovery,
+    (recovery, woken): (Recovery, Receiver<()>),
     first: Job<'a, B::Object>,
     observe: &mut impl FnMut(NonZeroU64, B::Marker),
 ) -> End {
@@ -501,7 +522,8 @@ fn serve_recovering<'a, B: Backend>(
     let Some(waiting) = waiting else {
         return End::Stopped;
     };
-    match replace(context, receiver, backend, recovery.max_wait, waiting, job) {
+    let max_wait = recovery.max_wait;
+    match replace(context, receiver, &woken, backend, max_wait, waiting, job) {
         Ok(Handoff { jobs, start, .. }) => {
             let jobs = jobs.into_iter().chain(arrivals(context, receiver));
             check_all(context, backend, start.into(), jobs, observe).unwrap_or(End::Stopped)
@@ -515,6 +537,7 @@ fn serve_recovering<'a, B: Backend>(
 fn replace<'a, B: Backend>(
     context: &'a Context<'a>,
     receiver: &Receiver<Envelope<B::Object>>,
+    woken: &Receiver<()>,
     backend: &mut B,
     max_wait: u64,
     mut waiting: Waiting<'a, B::Object>,
@@ -567,8 +590,8 @@ fn replace<'a, B: Backend>(
                 }
                 // A closed channel no longer waits, so this must.
                 let left = remaining(until)?;
-                if !left.is_zero() {
-                    thread::sleep(left);
+                if !left.is_zero() && !wait_out(woken, left) {
+                    return Err(End::Stopped);
                 }
             }
         }
@@ -577,6 +600,24 @@ fn replace<'a, B: Backend>(
             return Err(End::Stopped);
         }
     }
+}
+
+/// Waits for `left`, or returns false once the other side of `woken` is gone,
+/// which only the part before the `RESERVE` notices. The time measured here
+/// only shortens the sleep and decides nothing else.
+fn wait_out(woken: &Receiver<()>, left: Duration) -> bool {
+    let mut rest = left;
+    if left > RESERVE {
+        let start = Instant::now();
+        if woken.recv_timeout(left - RESERVE) != Err(RecvTimeoutError::Timeout) {
+            return false;
+        }
+        rest = left.saturating_sub(start.elapsed()).min(RESERVE);
+    }
+    if !rest.is_zero() {
+        thread::sleep(rest);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -589,10 +630,9 @@ pub mod tests {
         sync::{
             OnceLock,
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
-            mpsc::{RecvTimeoutError, Sender, channel},
+            mpsc::{Sender, channel},
         },
         thread::ThreadId,
-        time::{Duration, Instant},
     };
 
     /// Every generated process has this ID and image, so neither can tell two
@@ -1704,6 +1744,119 @@ pub mod tests {
                 let ended = recover(&world, AGES, 2, open, missing);
                 let steps = vec![Read, Qualify(1), Qualify(2)];
                 assert_eq!(ended, (steps, End::Stopped), "open until {open:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_long_wait_ends_early_only_if_the_other_side_goes() {
+        bounded(|| {
+            let (kept, woken) = sync_channel(0);
+            assert!(wait_out(&woken, RESERVE + Duration::from_millis(1)));
+            // Gone during the wait, or just before it if this thread is late.
+            let (sender, started) = channel();
+            let waiter = thread::spawn(move || {
+                sender.send(()).unwrap();
+                let whole = wait_out(&woken, PATIENCE);
+                (whole, woken)
+            });
+            wait(&started);
+            drop(kept);
+            let (whole, woken) = waiter.join().unwrap();
+            assert!(!whole);
+            // Gone before it. The reserve alone is slept all the same.
+            assert!(!wait_out(&woken, PATIENCE));
+            assert!(wait_out(&woken, RESERVE));
+        });
+    }
+
+    /// The clock stands still until the wait is over, so all of it is left when
+    /// it starts, which is twice the reserve.
+    #[test]
+    fn the_long_last_wait_of_a_pair_outlives_the_input_but_not_the_run() {
+        const WAIT: u64 = 2 * RESERVE.as_micros() as u64;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Ends {
+            Normally,
+            Cancelled,
+            Panicking,
+        }
+        bounded(|| {
+            for ends in [Ends::Normally, Ends::Cancelled, Ends::Panicking] {
+                let world = World::new();
+                world.on(At(Read), Refuse(Discard));
+                let release = world.hold(Clock(None));
+                // After the demand, the third read is the last before the wait
+                // and the fourth is the first after it.
+                let third = |event| Defer(Box::new(Defer(Box::new(event))));
+                let at = Clock(Some(Qualify(2)));
+                let (sender, waits) = channel();
+                world.on(at, third(Signal(sender)));
+                world.on(at, third(Defer(Box::new(Tick(Some(START + WAIT))))));
+                let limits = Limits {
+                    observation_age: 2 * WAIT,
+                    pass_age: 2 * WAIT,
+                    ..LIMITS
+                };
+                let policy = Policy {
+                    pair: WAIT,
+                    lifetime: 2 * WAIT,
+                    quiet: WAIT,
+                    cooldown: WAIT,
+                    cap: WAIT,
+                };
+                let max_wait = WAIT;
+                let recovery = Recovery { policy, max_wait };
+                let plan = Plan::new(Mode::Full, limits, &world).with_recovery(Some(recovery));
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    run_plan(
+                        plan,
+                        &world,
+                        |producer| {
+                            let producer = producer.expect("a valid recovery");
+                            row(producer, &world, 1);
+                            row(producer, &world, 2);
+                        },
+                        || {
+                            drop(release);
+                            if ends != Ends::Normally {
+                                wait(&waits);
+                            }
+                            match ends {
+                                Ends::Normally => {}
+                                Ends::Cancelled => world.cancelled.store(true, SeqCst),
+                                Ends::Panicking => resume_unwind(Box::new(())),
+                            }
+                        },
+                    )
+                }));
+                let ended = result.ok().map(|outcome| (outcome.end, outcome.cleanup));
+                let expected = match ends {
+                    Ends::Normally => Some((End::Drained, Cleanup::Clean)),
+                    Ends::Cancelled => Some((End::Stopped, Cleanup::Clean)),
+                    Ends::Panicking => None,
+                };
+                assert_eq!(ended, expected, "{ends:?}");
+                let steps = world.steps(|_| true);
+                assert_eq!(steps[..4], [Setup, Read, Qualify(1), Qualify(2)]);
+                let rest: &[Step] = if ends == Ends::Normally {
+                    &[
+                        Reread,
+                        Check(1),
+                        Close(1, 2),
+                        Validate(1),
+                        Accept(1, 1),
+                        Check(2),
+                        Close(2, 1),
+                        Validate(2),
+                        Accept(2, 2),
+                        Remove,
+                    ]
+                } else {
+                    &[Close(1, 2), Close(2, 1), Remove]
+                };
+                assert_eq!(steps[4..], *rest, "{ends:?}");
+                world.assert_settled();
             }
         });
     }
