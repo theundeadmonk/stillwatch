@@ -46,6 +46,24 @@
 //!   blank in a `unique` row, `version_check` explains why, even if the name
 //!   seems to hold a version. It never fills in for a file or product version.
 //!
+//! # Embedded versions
+//!
+//! The paired test sets such rows beside an equally provisional extract of the
+//! launches they answer: `swlaunch1`, `startup_id`, `path`, `product_version`
+//! and `file_version`, framed as above. Only an equal `startup_id` from the
+//! same run relates the two, never position, process ID or path. A launch
+//! without an answer stands as it is, and nothing waits for one.
+//!
+//! - `path` is where the launched file was seen, not proof that the package
+//!   owns it.
+//! - `product_version` and `file_version` are each what inspection kept, not raw
+//!   resource text: the cleaned and perhaps shortened text of that version or,
+//!   without any, the fixed numeric product or file version respectively. An
+//!   empty cell means that the file had neither or that its inspection was
+//!   incomplete. A version that is a lone hyphen is `\u{2d}`.
+//! - Product, file and package versions can differ or be missing separately.
+//!   None fills in for another.
+//!
 //! # Compatibility
 //!
 //! The monitor's 9, 10 or 11 columns, `--paths-only`, `--packages` and the
@@ -115,7 +133,11 @@ fn flag(value: Option<bool>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::package_match::Flags;
+    use crate::{
+        delivery::{self, Limits, Owner, Reads, Refusal},
+        inspect::{Change, Launch, Metadata, Mode},
+        package_match::Flags,
+    };
 
     const YES: Option<bool> = Some(true);
     const NO: Option<bool> = Some(false);
@@ -229,6 +251,159 @@ mod tests {
             let unfilled = cells[4..].iter().all(|cell| cell.is_empty());
             assert_eq!(unfilled, cells[2] != "unique", "{actual:?}");
             assert_eq!(cells[10].is_empty(), cells[9] != "agrees", "{actual:?}");
+        }
+    }
+
+    /// Every start in the paired run has this process ID, native image and
+    /// path, so none of them can tell two apart. The repeated ID is artificial.
+    const PID: u32 = 4244;
+    const IMAGE: &str = r"\Device\HarddiskVolume3\Contoso\example.exe";
+    const PATH: &str = r"C:\Contoso\example.exe";
+
+    /// Reads under which every answer from tick 1 and generation 1 holds.
+    struct Steady;
+
+    impl Reads for Steady {
+        fn tick(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    /// A synthetic process object, which alone decides what its check finds.
+    struct Object {
+        full_name: &'static str,
+        version: VersionCheck,
+    }
+
+    impl Object {
+        fn check(&self) -> Result<delivery::Evidence<Checked>, Refusal> {
+            Ok(delivery::Evidence {
+                marker: unique(self.full_name, [NO; 4], self.version),
+                pass_start: 1,
+                generation: 1,
+            })
+        }
+    }
+
+    fn launch(product_version: Option<&str>, file_version: Option<&str>) -> Launch {
+        Launch {
+            path: PATH.to_owned(),
+            metadata: Metadata {
+                product_version: product_version.map(str::to_owned),
+                file_version: file_version.map(str::to_owned),
+                ..Metadata::default()
+            },
+            change: Change::Uncached,
+            incomplete: false,
+            permissions: None,
+            replacement: None,
+        }
+    }
+
+    /// The five cells of one launch with their line break.
+    fn launch_row(startup_id: NonZeroU64, launch: &Launch) -> String {
+        let path = escape(&launch.path);
+        let Metadata {
+            product_version,
+            file_version,
+            ..
+        } = &launch.metadata;
+        let [product_version, file_version] = [product_version, file_version]
+            .map(|version| version.as_deref().map(escape).unwrap_or_default());
+        format!("swlaunch1\ts{startup_id}\t{path}\t{product_version}\t{file_version}\n")
+    }
+
+    #[test]
+    fn pairs_versions_only_by_the_accepted_id() {
+        let limits = Limits {
+            tickets: 2,
+            observation_age: 10,
+            pass_age: 10,
+        };
+        let owner = Owner::new(Mode::Full, limits, &Steady).unwrap();
+        let starts = [
+            (
+                launch(Some("=7.1"), None),
+                "Contoso.Agrees_2.5.0.3_x64__8wekyb3d8bbwe",
+                VersionCheck::Agrees([2, 5, 0, 3]),
+                true,
+            ),
+            // Numbered, but never checked.
+            (
+                launch(None, Some("-")),
+                "Contoso.Unchecked_6.6.6.6_x64__8wekyb3d8bbwe",
+                VersionCheck::Agrees([6, 6, 6, 6]),
+                false,
+            ),
+            (
+                launch(Some("9\u{202e}β"), Some("4.3.2.1")),
+                "Contoso.Conflict_1.2.3.4_x64__8wekyb3d8bbwe",
+                VersionCheck::Conflict,
+                true,
+            ),
+        ];
+        let [(first, first_job), (second, second_job), (third, third_job)] =
+            starts.map(|(launch, full_name, version, eligible)| {
+                let visit = owner.startup(
+                    PID,
+                    |_| Some(Object { full_name, version }),
+                    |_| Some(IMAGE.to_owned()),
+                    // Stands for an ordinary row that was written.
+                    |_, _| true,
+                    |_| eligible,
+                );
+                assert!(visit.written);
+                (launch_row(visit.id.unwrap(), &launch), visit.job)
+            });
+        assert!(second_job.is_none());
+
+        // The last start is answered first.
+        let answers = [third_job, first_job].map(|job| {
+            let completion = job.unwrap().evaluate(Object::check).unwrap();
+            let (startup_id, checked) = completion.accept(|_| Ok(())).unwrap();
+            row(startup_id, &checked)
+        });
+        let answers = answers.each_ref().map(|answer| cells(answer));
+        assert_eq!(answers.each_ref().map(|answer| answer[1]), ["s3", "s1"]);
+
+        // Each launch, then the full name, version check and package version
+        // of the answer with its ID, if there is one.
+        let expected = [
+            (
+                "swlaunch1\ts1\tC:\\\\Contoso\\\\example.exe\t\\u{3d}7.1\t\n",
+                Some([
+                    "Contoso.Agrees_2.5.0.3_x64__8wekyb3d8bbwe",
+                    "agrees",
+                    "2.5.0.3",
+                ]),
+            ),
+            (
+                "swlaunch1\ts2\tC:\\\\Contoso\\\\example.exe\t\t\\u{2d}\n",
+                None,
+            ),
+            (
+                "swlaunch1\ts3\tC:\\\\Contoso\\\\example.exe\t9\\u{202e}\\u{3b2}\t4.3.2.1\n",
+                Some([
+                    "Contoso.Conflict_1.2.3.4_x64__8wekyb3d8bbwe",
+                    "conflict",
+                    "",
+                ]),
+            ),
+        ];
+        for (actual, (line, package)) in [first, second, third].iter().zip(expected) {
+            assert_eq!(actual, line);
+            let launch = cells(actual);
+            let answer = answers.iter().find(|answer| answer[1] == launch[1]);
+            assert_eq!(
+                answer.map(|answer| [answer[4], answer[9], answer[10]]),
+                package
+            );
         }
     }
 }
