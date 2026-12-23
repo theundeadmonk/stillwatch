@@ -7,23 +7,34 @@
 //! its decision, so the channel needs no other bound and never fills.
 //!
 //! Decisions are made on the worker and nothing comes back but how it ended.
-//! It sets up only for a first job that is still young, reads one pass and
-//! never replaces it. Nothing here can interrupt a supplied step, so a blocked
-//! one delays the join for as long as it blocks.
+//! It sets up only for a first job that is still young and reads one pass.
+//! Nothing here can interrupt a supplied step, so a blocked one delays the join
+//! for as long as it blocks.
+//!
+//! By default that pass is never replaced. With a `Recovery`, a first pass that
+//! is missing or lost may be replaced once, if two later or untouched jobs still
+//! want it. Until then the worker holds at most those two, in `waiting`, and
+//! sleeps between jobs and their deadlines.
 
 use super::{
     Context, Envelope, Evidence, Job, Limits, Owner, Pass, Reads, Refusal, Shared, StopOnDrop,
     Visit,
+    waiting::{self, Decision, Handoff, Waiting},
 };
-use crate::inspect::Mode;
+use crate::{
+    inspect::Mode,
+    package_schedule::{Outcome as Attempt, Policy, Sample, Schedule},
+    package_scope::Qualification,
+};
 use std::{
     io, iter,
     num::NonZeroU64,
     sync::{
         Arc, Mutex, PoisonError,
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
     thread::{self, Builder},
+    time::Duration,
 };
 
 /// What the worker checks with. It is made, used and removed on the worker,
@@ -32,9 +43,15 @@ use std::{
 pub trait Backend {
     type Object;
     type Marker;
-    /// Reads the one pass. False if it is not complete.
-    fn read(&mut self) -> bool;
-    /// Checks one object against that pass.
+    /// Reads a new pass from its start, in place of any earlier one. Runs once,
+    /// or at most twice with a `Recovery`.
+    fn read(&mut self) -> Attempt;
+    /// Whether an object that was not checked, as there is no usable pass, is a
+    /// reason to read another. Only used with a `Recovery`.
+    fn qualify(_object: &Self::Object) -> Qualification {
+        Qualification::Skip
+    }
+    /// Checks one object against the last pass.
     fn check(&mut self, object: &Self::Object) -> Result<Self::Marker, Refusal>;
     /// Any slow validation of an answer, after its object was released.
     fn validate(&mut self, marker: &Self::Marker) -> Result<(), Refusal>;
@@ -46,7 +63,7 @@ pub trait Backend {
 /// How optional work ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    /// The mode or the limits allow no worker.
+    /// The mode, the limits or the recovery allow no worker.
     Bypassed,
     /// The thread could not be created.
     NotSpawned,
@@ -55,7 +72,11 @@ pub enum End {
     /// The run was cancelled, or its clock, scope or pass was lost.
     Stopped,
     SetupFailed,
+    /// The only read failed, or with a `Recovery` the replacement did.
     ReadFailed,
+    /// With a `Recovery` only: the first pass was missing or lost, and there
+    /// was no reason or no time left to read another.
+    NoPass,
     Panicked,
 }
 
@@ -154,11 +175,44 @@ impl<B: Backend> Drop for Installed<'_, B> {
     }
 }
 
+/// The longest wait that a `Recovery` may allow, in microseconds.
+const LONGEST_WAIT: u64 = 1_000_000;
+
+/// Allows one replacement of the first pass. Every tick of the run, those in
+/// `Limits` included, is then one microsecond of a monotonic clock.
+#[derive(Clone, Copy)]
+pub struct Recovery {
+    /// When two jobs lead to the replacement.
+    pub policy: Policy,
+    /// The longest timed wait the worker may ask for, at most one second. It
+    /// must cover each of the policy's `pair`, `quiet` and `cooldown`. A
+    /// cancellation may go unnoticed for that long at the end of the input.
+    pub max_wait: u64,
+}
+
+impl Recovery {
+    fn is_valid(&self) -> bool {
+        let Policy {
+            pair,
+            quiet,
+            cooldown,
+            ..
+        } = self.policy;
+        // A valid policy has no zero duration, so this also refuses no wait.
+        Schedule::new(self.policy).is_some()
+            && self.max_wait <= LONGEST_WAIT
+            && [pair, quiet, cooldown]
+                .iter()
+                .all(|&wait| wait <= self.max_wait)
+    }
+}
+
 /// The inputs of one run.
 pub struct Plan<'a> {
     mode: Mode,
     limits: Limits,
     reads: &'a (dyn Reads + Sync),
+    recovery: Option<Recovery>,
     /// Simulates a failed thread creation. Only tests set it.
     fail_spawn: bool,
 }
@@ -172,8 +226,15 @@ impl<'a> Plan<'a> {
             mode,
             limits,
             reads,
+            recovery: None,
             fail_spawn: false,
         }
+    }
+
+    /// Sets whether the first pass may be replaced. There is no worker at all
+    /// if `recovery` is not valid.
+    pub fn with_recovery(self, recovery: Option<Recovery>) -> Self {
+        Self { recovery, ..self }
     }
 
     /// Runs `listing` and then `after_close` on this thread, each once, and
@@ -198,10 +259,12 @@ impl<'a> Plan<'a> {
             mode,
             limits,
             reads,
+            recovery,
             fail_spawn,
         } = self;
-        let small = u8::try_from(limits.tickets).is_ok();
-        let Some(owner) = small.then(|| Owner::new(mode, limits, reads)).flatten() else {
+        let valid = u8::try_from(limits.tickets).is_ok()
+            && recovery.is_none_or(|recovery| recovery.is_valid());
+        let Some(owner) = valid.then(|| Owner::new(mode, limits, reads)).flatten() else {
             let listing = listing(None);
             return Outcome {
                 listing,
@@ -218,7 +281,7 @@ impl<'a> Plan<'a> {
                 let (shared, cleanup) = (Arc::clone(shared), &cleanup);
                 move || {
                     let context = Context::new(reads, limits, shared);
-                    serve(receiver, context, cleanup, setup, observe)
+                    serve(receiver, context, recovery, cleanup, setup, observe)
                 }
             };
             let worker = if fail_spawn {
@@ -257,6 +320,16 @@ impl<'a> Plan<'a> {
     }
 }
 
+impl From<Sample> for Pass {
+    /// The pass of a read that began right after this sample.
+    fn from(Sample { tick, changes }: Sample) -> Self {
+        Self {
+            start: tick,
+            generation: changes,
+        }
+    }
+}
+
 impl Context<'_> {
     /// Takes over a received job. Its start is a tick of the same clock from
     /// before it was sent, so an earlier one here means the clock is unusable.
@@ -284,6 +357,7 @@ impl Context<'_> {
 fn serve<B: Backend>(
     receiver: Receiver<Envelope<B::Object>>,
     context: Context,
+    recovery: Option<Recovery>,
     cleanup: &Mutex<Cleanup>,
     setup: impl FnOnce() -> Result<B, Cleanup>,
     mut observe: impl FnMut(NonZeroU64, B::Marker),
@@ -317,6 +391,9 @@ fn serve<B: Backend>(
             return End::SetupFailed;
         }
     };
+    if let Some(recovery) = recovery {
+        return serve_recovering(&context, &receiver, backend, recovery, first, &mut observe);
+    }
     let Some(start) = context.sample() else {
         return End::Stopped;
     };
@@ -327,15 +404,44 @@ fn serve<B: Backend>(
     if !context.live() {
         return End::Stopped;
     }
-    if !backend.read() {
+    if backend.read() != Attempt::Success {
         return End::ReadFailed;
     }
+    let jobs = iter::once(first).chain(arrivals(&context, &receiver));
+    check_all(&context, backend, pass, jobs, &mut observe).unwrap_or(End::Stopped)
+}
+
+/// The jobs still to come, until the input is closed and empty.
+fn arrivals<'a, P>(
+    context: &'a Context<'a>,
+    receiver: &Receiver<Envelope<P>>,
+) -> impl Iterator<Item = Job<'a, P>> {
+    receiver.iter().map(|envelope| context.bind(envelope))
+}
+
+/// Installs `pass`, the one `backend` read last, and decides `jobs` with it.
+///
+/// An error means that the pass was replaceable and is lost, but the run goes
+/// on. It has the next job if that one was not touched yet.
+fn check_all<'a, B: Backend>(
+    context: &'a Context<'a>,
+    backend: &mut B,
+    pass: Pass,
+    jobs: impl Iterator<Item = Job<'a, B::Object>>,
+    observe: &mut impl FnMut(NonZeroU64, B::Marker),
+) -> Result<End, Option<Job<'a, B::Object>>> {
     // Every evaluation, so also the first right below, starts by rechecking
     // the pass and whether the run goes on.
     context.pass.set(Some(pass));
-
-    let rest = receiver.iter().map(|envelope| context.bind(envelope));
-    for job in iter::once(first).chain(rest) {
+    for job in jobs {
+        // Before the evaluation, which would use the job up.
+        if context.replaceable.get() && context.current().is_none() {
+            return if context.live() {
+                Err(Some(job))
+            } else {
+                Ok(End::Stopped)
+            };
+        }
         let completion = job.evaluate(|object| {
             Ok(Evidence {
                 marker: backend.check(object)?,
@@ -354,17 +460,135 @@ fn serve<B: Backend>(
             // A lost job must not hide a reason to stop either.
             None => context.current().is_some(),
         };
+        // Only a replaceable pass is ever removed.
+        if context.pass.get().is_none() && context.live() {
+            return Err(None);
+        }
         if !live {
-            return End::Stopped;
+            return Ok(End::Stopped);
         }
     }
-    context.end()
+    Ok(context.end())
+}
+
+/// The rest of `serve` if the first pass may be replaced, from the first read.
+fn serve_recovering<'a, B: Backend>(
+    context: &'a Context<'a>,
+    receiver: &Receiver<Envelope<B::Object>>,
+    backend: &mut B,
+    recovery: Recovery,
+    first: Job<'a, B::Object>,
+    observe: &mut impl FnMut(NonZeroU64, B::Marker),
+) -> End {
+    let Some(start) = waiting::observe(context) else {
+        return End::Stopped;
+    };
+    let outcome = backend.read();
+    let Some(end) = waiting::observe(context) else {
+        return End::Stopped;
+    };
+    // The age is rechecked before the first job.
+    let job = if outcome == Attempt::Success && end.changes == start.changes {
+        let jobs = iter::once(first).chain(arrivals(context, receiver));
+        context.replaceable.set(true);
+        let checked = check_all(context, backend, start.into(), jobs, observe);
+        context.replaceable.set(false);
+        match checked {
+            Ok(end) => return end,
+            Err(job) => job,
+        }
+    } else {
+        Some(first)
+    };
+    // From that first read, however long ago it was.
+    let waiting = Waiting::new(context, recovery.policy, Some(start), Some(end), outcome);
+    let Some(waiting) = waiting else {
+        return End::Stopped;
+    };
+    match replace(context, receiver, backend, recovery.max_wait, waiting, job) {
+        Ok(Handoff { jobs, start, .. }) => {
+            let jobs = jobs.into_iter().chain(arrivals(context, receiver));
+            check_all(context, backend, start.into(), jobs, observe).unwrap_or(End::Stopped)
+        }
+        Err(end) => end,
+    }
+}
+
+/// Reads one replacement once two jobs want it, starting with `job` if there is
+/// one, or says how the work ended. The read is never repeated.
+fn replace<'a, B: Backend>(
+    context: &'a Context<'a>,
+    receiver: &Receiver<Envelope<B::Object>>,
+    backend: &mut B,
+    max_wait: u64,
+    mut waiting: Waiting<'a, B::Object>,
+    mut job: Option<Job<'a, B::Object>>,
+) -> Result<Handoff<'a, B::Object>, End> {
+    // One place never holds two jobs.
+    if context.limits.tickets < 2 {
+        return Err(waiting::observe(context).map_or(End::Stopped, |_| End::NoPass));
+    }
+    // From a new clock sample, which also checks the run. A valid policy asks
+    // for no longer wait, so one that is too long means that something is wrong.
+    let remaining = |until: u64| {
+        let left = context.sample().map(|now| until.saturating_sub(now));
+        left.filter(|&left| left <= max_wait)
+            .map(Duration::from_micros)
+            .ok_or(End::Stopped)
+    };
+    let mut spent = false;
+    let mut open = true;
+    loop {
+        let decision = waiting.step(job.take(), B::qualify, || {
+            spent = true;
+            backend.read()
+        });
+        let until = match decision {
+            Decision::Ready(handoff) => return Ok(handoff),
+            Decision::Stopped => return Err(End::Stopped),
+            _ if spent => return Err(End::ReadFailed),
+            // Nothing can pair any more, and a pair had its last wake.
+            _ if !open => return Err(End::NoPass),
+            Decision::Idle => {
+                match receiver.recv() {
+                    Ok(envelope) => job = Some(context.bind(envelope)),
+                    Err(_) => open = false,
+                }
+                continue;
+            }
+            Decision::WaitUntil(until) => until,
+        };
+        let left = remaining(until)?;
+        if left.is_zero() {
+            continue;
+        }
+        match receiver.recv_timeout(left) {
+            Ok(envelope) => {
+                job = Some(context.bind(envelope));
+                continue;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                open = false;
+                if !waiting.has_pair() {
+                    continue;
+                }
+                // A closed channel no longer waits, so this must.
+                thread::sleep(remaining(until)?);
+            }
+        }
+        // Waiting again could go on forever with a clock that stands still.
+        if !remaining(until)?.is_zero() {
+            return Err(End::Stopped);
+        }
+    }
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::{super::Refusal::*, *};
     use std::{
+        cell::Cell,
         panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
         rc::Rc,
         sync::{
@@ -419,6 +643,10 @@ pub mod tests {
         Write(u32),
         Setup,
         Read,
+        /// Any read after the first.
+        Reread,
+        /// Only with a `Recovery`.
+        Qualify(u32),
         Check(u32),
         Validate(u32),
         Accept(u64, u32),
@@ -445,6 +673,10 @@ pub mod tests {
         Cancel,
         /// The step refuses. Setup, the read and removal have only one way.
         Refuse(Refusal),
+        /// The generation after which no pass can be used.
+        Exhaust,
+        /// Happens the next time the same point is reached.
+        Defer(Box<Event>),
         Panic,
         Signal(Sender<()>),
         Wait(Receiver<()>),
@@ -455,6 +687,8 @@ pub mod tests {
     struct World {
         listing: ThreadId,
         tick: Mutex<Option<u64>>,
+        /// How far each clock read of the worker moves the clock on.
+        stride: u64,
         clocks: AtomicUsize,
         generation: AtomicU64,
         cancelled: AtomicBool,
@@ -470,6 +704,7 @@ pub mod tests {
             Self {
                 listing: thread::current().id(),
                 tick: Mutex::new(Some(START)),
+                stride: 0,
                 clocks: AtomicUsize::new(0),
                 generation: AtomicU64::new(0),
                 cancelled: AtomicBool::new(false),
@@ -517,6 +752,8 @@ pub mod tests {
                     Change => _ = self.generation.fetch_add(1, SeqCst),
                     Cancel => self.cancelled.store(true, SeqCst),
                     Refuse(kind) => refusal = Some(kind),
+                    Exhaust => self.generation.store(u64::MAX, SeqCst),
+                    Defer(event) => self.on(point, *event),
                     // Unwinds without the panic hook's message.
                     Panic => resume_unwind(Box::new(())),
                     Signal(sender) => _ = sender.send(()),
@@ -559,14 +796,20 @@ pub mod tests {
     impl Reads for World {
         fn tick(&self) -> Option<u64> {
             self.clocks.fetch_add(1, SeqCst);
-            if thread::current().id() != self.listing {
+            let worker = thread::current().id() != self.listing;
+            if worker {
                 // Its last step. The others are releases and notes.
                 let last = self
                     .steps(|step| !matches!(step, Close(..) | SawStop))
                     .pop();
                 self.fire(Clock(last));
             }
-            *self.tick.lock().unwrap()
+            let mut tick = self.tick.lock().unwrap();
+            let now = *tick;
+            if worker {
+                *tick = now.map(|now| now + self.stride);
+            }
+            now
         }
         fn generation(&self) -> u64 {
             self.generation.load(SeqCst)
@@ -593,6 +836,8 @@ pub mod tests {
     /// Answers with each object's own number.
     struct Fake<'a> {
         world: &'a World,
+        /// Whether it already read a pass.
+        read: bool,
         /// Keeps it from being `Send`, and so on the thread that made it.
         _local: Rc<()>,
     }
@@ -603,6 +848,7 @@ pub mod tests {
                 Some(_) => Err(Cleanup::Incomplete),
                 None => Ok(Self {
                     world,
+                    read: false,
                     _local: Rc::new(()),
                 }),
             }
@@ -617,8 +863,20 @@ pub mod tests {
     impl<'a> Backend for Fake<'a> {
         type Object = Object<'a>;
         type Marker = u32;
-        fn read(&mut self) -> bool {
-            self.step(Read).is_none()
+        fn read(&mut self) -> Attempt {
+            let read = std::mem::replace(&mut self.read, true);
+            match self.step(if read { Reread } else { Read }) {
+                None => Attempt::Success,
+                Some(Stop) => Attempt::Stop,
+                Some(_) => Attempt::Failure,
+            }
+        }
+        fn qualify(object: &Object<'a>) -> Qualification {
+            match object.world.reach(Qualify(object.number)) {
+                None => Qualification::Qualified,
+                Some(Stop) => Qualification::Stop,
+                Some(_) => Qualification::Skip,
+            }
         }
         fn check(&mut self, object: &Object<'a>) -> Result<u32, Refusal> {
             self.step(Check(object.number))
@@ -698,15 +956,35 @@ pub mod tests {
             observation_age,
             pass_age,
         };
-        for (mode, limits) in [
-            (Mode::PathsOnly, LIMITS),
-            (Mode::Full, limits(0, 1, 1)),
-            (Mode::Full, limits(256, 1, 1)),
-            (Mode::Full, limits(1, 0, 1)),
-            (Mode::Full, limits(1, 1, 0)),
+        let recovery = |pair, quiet, cooldown, max_wait| {
+            let policy = Policy {
+                pair,
+                lifetime: LONGEST_WAIT + 2,
+                quiet,
+                cooldown,
+                cap: LONGEST_WAIT + 2,
+            };
+            Some(Recovery { policy, max_wait })
+        };
+        for (mode, limits, recovery) in [
+            (Mode::PathsOnly, LIMITS, None),
+            (Mode::PathsOnly, LIMITS, recovery(1, 1, 1, 1)),
+            (Mode::Full, limits(0, 1, 1), None),
+            (Mode::Full, limits(256, 1, 1), None),
+            (Mode::Full, limits(1, 0, 1), None),
+            (Mode::Full, limits(1, 1, 0), None),
+            // The schedule refuses these, whatever the wait.
+            (Mode::Full, LIMITS, recovery(0, 1, 1, 1)),
+            (Mode::Full, LIMITS, recovery(0, 0, 0, 0)),
+            // One wait too long for the bound, and too long a bound.
+            (Mode::Full, LIMITS, recovery(1, 1, 1, 0)),
+            (Mode::Full, LIMITS, recovery(6, 5, 5, 5)),
+            (Mode::Full, LIMITS, recovery(5, 6, 5, 5)),
+            (Mode::Full, LIMITS, recovery(5, 5, 6, 5)),
+            (Mode::Full, LIMITS, recovery(1, 1, 1, LONGEST_WAIT + 1)),
         ] {
             let world = World::new();
-            let plan = Plan::new(mode, limits, &world);
+            let plan = Plan::new(mode, limits, &world).with_recovery(recovery);
             let outcome = run_plan(plan, &world, |producer| producer.is_none(), || 7);
             assert!(outcome.listing && outcome.after_close == 7);
             assert_eq!(outcome.end, End::Bypassed);
@@ -909,6 +1187,13 @@ pub mod tests {
                     Clean,
                 ),
                 (vec![(At(Check(1)), Refuse(Stop))], 3, &[], Stopped, Clean),
+                (
+                    vec![(At(Check(1)), Refuse(PassLost))],
+                    3,
+                    &[],
+                    Stopped,
+                    Clean,
+                ),
                 (vec![(At(Check(1)), Panic)], 3, &[], Panicked, Clean),
                 (
                     vec![
@@ -1028,6 +1313,401 @@ pub mod tests {
                 assert_eq!(closed, [Close(1, 2), Close(2, 1)], "{case}");
                 world.assert_settled();
             }
+        });
+    }
+
+    /// What each clock read of a recovering worker adds.
+    const STRIDE: u64 = 10;
+    /// Jobs get 200 ticks apart, so all of them outlive the first pass.
+    const AGES: Limits = Limits {
+        tickets: 4,
+        observation_age: 5000,
+        pass_age: 1000,
+    };
+
+    /// After two demands one wait is due, which is over one clock read later.
+    const RECOVERY: Recovery = Recovery {
+        policy: Policy {
+            pair: 50,
+            lifetime: 100,
+            quiet: 15,
+            cooldown: 15,
+            cap: 15,
+        },
+        max_wait: 50,
+    };
+
+    /// Later than the age of any pass from before it, but of no job.
+    fn later() -> Event {
+        Tick(Some(START + 2000))
+    }
+
+    /// Runs with a `Recovery` and gives all steps from the first read to the
+    /// removal, and the end. All `jobs` are offered before the worker's first
+    /// clock read. The input is closed then, or stays open until `open`.
+    fn recover(
+        world: &World,
+        limits: Limits,
+        jobs: u32,
+        open: Option<Step>,
+        events: Vec<(Point, Event)>,
+    ) -> (Vec<Step>, End) {
+        let release = Cell::new(Some(world.hold(Clock(None))));
+        let reached = open.map(|step| world.signal(At(step)));
+        for (point, event) in events {
+            world.on(point, event);
+        }
+        let mut recovery = RECOVERY;
+        if open.is_none() {
+            // Finding the input closed takes one more clock read, and there
+            // must be something left to wait for after it.
+            recovery.policy.quiet += STRIDE;
+        }
+        let plan = Plan::new(Mode::Full, limits, world).with_recovery(Some(recovery));
+        let outcome = run_plan(
+            plan,
+            world,
+            |producer| {
+                let producer = producer.expect("a valid recovery");
+                for number in 1..=jobs {
+                    world.set(START + 200 * u64::from(number - 1));
+                    assert_eq!(row(producer, world, number), number.into());
+                }
+                if let Some(reached) = reached {
+                    drop(release.take());
+                    wait(&reached);
+                }
+            },
+            || drop(release.take()),
+        );
+        assert_eq!(outcome.cleanup, Cleanup::Clean);
+        // Every object is released once, and before the setup is removed.
+        assert_eq!(world.steps(|_| true).last(), Some(&Remove));
+        let mut closed: Vec<_> = world
+            .steps(|step| matches!(step, Close(..)))
+            .into_iter()
+            .map(|step| match step {
+                Close(number, _) => number,
+                _ => unreachable!(),
+            })
+            .collect();
+        closed.sort_unstable();
+        assert!(closed.into_iter().eq(1..=jobs));
+        world.assert_settled();
+        let steps = world.steps(|step| !matches!(step, Close(..) | Setup | Remove));
+        (steps, outcome.end)
+    }
+
+    fn striding() -> World {
+        World {
+            stride: STRIDE,
+            ..World::new()
+        }
+    }
+
+    #[test]
+    fn a_missing_or_lost_first_pass_is_replaced_for_the_next_two_jobs() {
+        bounded(|| {
+            const MISSING: &[Step] = &[Read];
+            const BETWEEN: &[Step] = &[Read, Check(1), Validate(1), Accept(1, 1)];
+            const CHECKED: &[Step] = &[Read, Check(1)];
+            const VALIDATED: &[Step] = &[Read, Check(1), Validate(1)];
+            // What happens, and the steps before the first demand.
+            let cases = || {
+                [
+                    (vec![(At(Read), Refuse(Discard))], MISSING),
+                    // The read says it succeeded.
+                    (vec![(At(Read), Change)], MISSING),
+                    (vec![(At(Read), later())], MISSING),
+                    // Before a job is touched.
+                    (vec![(Clock(Some(Accept(1, 1))), Change)], BETWEEN),
+                    (vec![(Clock(Some(Accept(1, 1))), later())], BETWEEN),
+                    // During its check, whose refusal hides nothing.
+                    (vec![(At(Check(1)), Refuse(PassLost))], CHECKED),
+                    (
+                        vec![(At(Check(1)), Refuse(Discard)), (At(Check(1)), Change)],
+                        CHECKED,
+                    ),
+                    (
+                        vec![(At(Check(1)), Refuse(Discard)), (At(Check(1)), later())],
+                        CHECKED,
+                    ),
+                    (vec![(At(Check(1)), Change)], VALIDATED),
+                    // During its validation and the final reads.
+                    (vec![(At(Validate(1)), Refuse(PassLost))], VALIDATED),
+                    (
+                        vec![
+                            (At(Validate(1)), Refuse(Discard)),
+                            (At(Validate(1)), Change),
+                        ],
+                        VALIDATED,
+                    ),
+                    (vec![(Clock(Some(Validate(1))), Change)], VALIDATED),
+                    (vec![(Clock(Some(Validate(1))), later())], VALIDATED),
+                ]
+            };
+            for closes in [true, false] {
+                for (events, before) in cases() {
+                    let case = format!("{events:?}, closes {closes}");
+                    // The first job is no demand once it was touched.
+                    let a = if before == MISSING { 1 } else { 2 };
+                    let b = a + 1;
+                    let last = Accept(b.into(), b);
+                    let open = (!closes).then_some(last);
+                    let (steps, end) = recover(&striding(), AGES, b, open, events);
+                    let after = [
+                        Qualify(a),
+                        Qualify(b),
+                        Reread,
+                        Check(a),
+                        Validate(a),
+                        Accept(a.into(), a),
+                        Check(b),
+                        Validate(b),
+                        last,
+                    ];
+                    assert_eq!(steps, [before, &after].concat(), "{case}");
+                    assert_eq!(end, End::Drained, "{case}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_recovering_worker_still_ends_for_good() {
+        const LOST: (Point, Event) = (At(Check(1)), Change);
+        const ALL: [Step; 8] = [
+            Read,
+            Check(1),
+            Validate(1),
+            Qualify(2),
+            Qualify(3),
+            Reread,
+            Check(2),
+            Validate(2),
+        ];
+        use End::*;
+        bounded(|| {
+            // Events, how many of all steps are reached, and the end.
+            let cases = || {
+                vec![
+                    (vec![(At(Setup), Exhaust)], 0, Stopped),
+                    (vec![(At(Read), Refuse(Stop))], 1, Stopped),
+                    (vec![(At(Read), Cancel)], 1, Stopped),
+                    (vec![(At(Read), Exhaust)], 1, Stopped),
+                    (vec![(Clock(Some(Read)), Tick(None))], 1, Stopped),
+                    (vec![(At(Check(1)), Refuse(Stop))], 2, Stopped),
+                    (
+                        vec![(At(Check(1)), Refuse(PassLost)), (At(Check(1)), Exhaust)],
+                        2,
+                        Stopped,
+                    ),
+                    (vec![(At(Check(1)), Exhaust)], 3, Stopped),
+                    (vec![(At(Check(1)), Cancel)], 2, Stopped),
+                    // After the pass was only lost.
+                    (
+                        vec![(At(Check(1)), later()), (At(Qualify(2)), Tick(Some(START)))],
+                        4,
+                        Stopped,
+                    ),
+                    (vec![LOST, (At(Qualify(2)), Exhaust)], 4, Stopped),
+                    (vec![LOST, (At(Qualify(2)), Refuse(Stop))], 4, Stopped),
+                    (vec![LOST, (At(Qualify(2)), Cancel)], 4, Stopped),
+                    (vec![LOST, (At(Qualify(2)), Panic)], 4, Panicked),
+                    // During the wait of the pair.
+                    (
+                        vec![LOST, (Clock(Some(Qualify(3))), Defer(Box::new(Cancel)))],
+                        5,
+                        Stopped,
+                    ),
+                    // No failure or change leads to a third read.
+                    (vec![LOST, (At(Reread), Refuse(Discard))], 6, ReadFailed),
+                    (vec![LOST, (At(Reread), Change)], 6, ReadFailed),
+                    (vec![LOST, (At(Reread), Refuse(Stop))], 6, Stopped),
+                    (vec![LOST, (At(Reread), Tick(None))], 6, Stopped),
+                    (vec![LOST, (At(Reread), Cancel)], 6, Stopped),
+                    (vec![LOST, (At(Reread), Panic)], 6, Panicked),
+                    // Its age counts from before the read.
+                    (vec![LOST, (At(Reread), later())], 6, Stopped),
+                    (vec![LOST, (At(Check(2)), Refuse(PassLost))], 7, Stopped),
+                    (vec![LOST, (At(Check(2)), Change)], 8, Stopped),
+                ]
+            };
+            // An open input shows that the worker ends without it.
+            for open in [None, Some(Remove)] {
+                for (events, reached, expected) in cases() {
+                    let case = format!("{events:?}, open until {open:?}");
+                    let (steps, end) = recover(&striding(), AGES, 3, open, events);
+                    assert_eq!(steps, ALL[..reached], "{case}");
+                    assert_eq!(end, expected, "{case}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn without_two_demands_nothing_is_read_again() {
+        const MISSING: (Point, Event) = (At(Read), Refuse(Discard));
+        use End::*;
+        bounded(|| {
+            let one = Limits { tickets: 1, ..AGES };
+            let skip = |number| (At(Qualify(number)), Refuse(Discard));
+            let change = || (Clock(Some(Qualify(2))), Defer(Box::new(Change)));
+            let exhaust = (Clock(Some(Qualify(1))), Defer(Box::new(Exhaust)));
+            // (limits, jobs, input open until, events, steps, end)
+            let cases = vec![
+                (
+                    AGES,
+                    1,
+                    None,
+                    vec![MISSING],
+                    &[Read, Qualify(1)][..],
+                    NoPass,
+                ),
+                (
+                    AGES,
+                    1,
+                    None,
+                    vec![MISSING, exhaust],
+                    &[Read, Qualify(1)],
+                    Stopped,
+                ),
+                (
+                    AGES,
+                    2,
+                    None,
+                    vec![MISSING, skip(1)],
+                    &[Read, Qualify(1), Qualify(2)],
+                    NoPass,
+                ),
+                (
+                    AGES,
+                    1,
+                    None,
+                    vec![(At(Check(1)), Refuse(PassLost))],
+                    &[Read, Check(1)],
+                    NoPass,
+                ),
+                // A change makes a pair wait longer, but only for an open input.
+                (
+                    AGES,
+                    2,
+                    None,
+                    vec![MISSING, change()],
+                    &[Read, Qualify(1), Qualify(2)],
+                    NoPass,
+                ),
+                (
+                    AGES,
+                    2,
+                    Some(Accept(2, 2)),
+                    vec![MISSING, change()],
+                    &[
+                        Read,
+                        Qualify(1),
+                        Qualify(2),
+                        Reread,
+                        Check(1),
+                        Validate(1),
+                        Accept(1, 1),
+                        Check(2),
+                        Validate(2),
+                        Accept(2, 2),
+                    ],
+                    Drained,
+                ),
+                // One place can use a first pass but never has a pair, so the
+                // worker does not wait for the input.
+                (
+                    one,
+                    1,
+                    None,
+                    vec![],
+                    &[Read, Check(1), Validate(1), Accept(1, 1)],
+                    Drained,
+                ),
+                (one, 1, Some(Remove), vec![MISSING], &[Read], NoPass),
+                (
+                    one,
+                    1,
+                    Some(Remove),
+                    vec![(At(Check(1)), Refuse(PassLost))],
+                    &[Read, Check(1)],
+                    NoPass,
+                ),
+            ];
+            for (limits, jobs, open, events, expected, end) in cases {
+                let case = format!("{events:?}, {} places", limits.tickets);
+                let ended = recover(&striding(), limits, jobs, open, events);
+                assert_eq!(ended, (expected.to_vec(), end), "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_clock_that_stands_still_ends_the_wait_after_one_timeout() {
+        bounded(|| {
+            for open in [None, Some(Remove)] {
+                let world = World::new();
+                let missing = vec![(At(Read), Refuse(Discard))];
+                let ended = recover(&world, AGES, 2, open, missing);
+                let steps = vec![Read, Qualify(1), Qualify(2)];
+                assert_eq!(ended, (steps, End::Stopped), "open until {open:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_slow_replacement_still_serves_the_younger_job() {
+        bounded(|| {
+            let limits = Limits {
+                observation_age: 500,
+                ..AGES
+            };
+            let events = vec![
+                (At(Read), Refuse(Discard)),
+                (At(Reread), Tick(Some(START + 550))),
+            ];
+            let (steps, end) = recover(&striding(), limits, 2, None, events);
+            assert_eq!(steps[3..], [Reread, Check(2), Validate(2), Accept(2, 2)]);
+            assert_eq!(end, End::Drained);
+        });
+    }
+
+    #[test]
+    fn a_lone_demand_expires_and_a_later_pair_and_its_successors_are_served() {
+        bounded(|| {
+            let world = striding();
+            world.on(At(Read), Refuse(Discard));
+            // The demand, the start of its wait and then the end of that.
+            let third = |event| Defer(Box::new(Defer(Box::new(event))));
+            let (sender, expired) = channel();
+            world.on(Clock(Some(Qualify(1))), third(later()));
+            world.on(Clock(Some(Qualify(1))), third(Signal(sender)));
+            let release = world.hold(At(Qualify(2)));
+            let replaced = world.signal(At(Accept(3, 3)));
+            let outcome = run_plan(
+                Plan::new(Mode::Full, AGES, &world).with_recovery(Some(RECOVERY)),
+                &world,
+                |producer| {
+                    let producer = producer.expect("a valid recovery");
+                    row(producer, &world, 1);
+                    wait(&expired);
+                    row(producer, &world, 2);
+                    row(producer, &world, 3);
+                    drop(release);
+                    wait(&replaced);
+                    row(producer, &world, 4);
+                },
+                || (),
+            );
+            assert_eq!(outcome.end, End::Drained);
+            let accepted = [Accept(2, 2), Accept(3, 3), Accept(4, 4)];
+            assert_eq!(world.accepted(), accepted);
+            let reads = world.steps(|step| matches!(step, Read | Reread | Qualify(_)));
+            let expected = [Read, Qualify(1), Qualify(2), Qualify(3), Reread];
+            assert_eq!(reads, expected);
+            world.assert_settled();
         });
     }
 

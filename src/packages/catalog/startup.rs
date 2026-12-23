@@ -6,12 +6,14 @@
 //!
 //! `Plan` decides when each step runs and what may be accepted. This supplies
 //! the steps. The first viable row subscribes to the account's package changes
-//! and only then lists its packages, once. A row whose process then has usable
+//! and only then lists its packages. A row whose process then has usable
 //! evidence is accepted only while that same subscription has reported no
-//! change. The pass is never renewed, so a change ends optional work even if
-//! later rows could have been checked again. A failed listing ends it too, and
-//! doubt about the caller also stops the subscription's signal for good. A row
-//! that is written stays written whatever happens here.
+//! change. By default they are listed once, so a change ends optional work even
+//! if later rows could have been checked again, and a failed listing ends it
+//! too. With a `Recovery`, two rows that found no usable pass may lead to one
+//! more listing under the same subscription. Doubt about the caller always
+//! stops that subscription's signal for good. A row that is written stays
+//! written whatever happens here.
 //!
 //! The subscription, the pass and every WinRT object stay on the worker. Only
 //! process objects go to it. It shares no more than a generation, its thread ID
@@ -22,12 +24,13 @@ use super::{Cleanup as Detached, Events, Watch};
 use crate::{
     delivery::{
         Limits, Reads, Refusal,
-        worker::{Backend, Cleanup, Outcome, Plan, Producer, Visited},
+        worker::{Backend, Cleanup, Outcome, Plan, Producer, Recovery, Visited},
     },
     inspect::Mode,
     package_freshness::{Correlation, Gate, Rejection, Signal},
     package_match::Evidence,
-    package_scope::{current_thread_token, no_thread_token},
+    package_schedule::Outcome as Attempt,
+    package_scope::{Qualification, current_thread_token, no_thread_token},
     packages::reader::{Listing, ReadFailure, read_own},
     processes::Process,
 };
@@ -113,6 +116,8 @@ trait Steps {
     type Object;
     /// Lists the packages of the calling account from the start, once.
     fn list(&mut self) -> Listing;
+    /// Whether `object` could use a pass, without one. As `Process::qualify`.
+    fn qualify(object: &Self::Object) -> Qualification;
     /// Checks `object` once against the pass in `gate`.
     fn correlate(
         &mut self,
@@ -131,6 +136,9 @@ impl Steps for Own {
     type Object = Process;
     fn list(&mut self) -> Listing {
         read_own()
+    }
+    fn qualify(process: &Process) -> Qualification {
+        process.qualify()
     }
     fn correlate(
         &mut self,
@@ -154,8 +162,8 @@ enum Checked {
     NoPackage,
 }
 
-/// A withheld target costs only its own answer. A rejection means the only
-/// pass is gone or the caller is in doubt, so nothing more can be checked.
+/// A withheld target costs only its own answer. A rejection means that the pass
+/// is gone or, if the gate stopped, that nothing more can be checked.
 fn checked(result: Result<Correlation, Rejection>) -> Result<Checked, Refusal> {
     match result {
         Ok(Correlation::Unique(evidence)) => Ok(Checked::Unique(evidence)),
@@ -163,7 +171,8 @@ fn checked(result: Result<Correlation, Rejection>) -> Result<Checked, Refusal> {
         Ok(Correlation::NotListed) => Ok(Checked::NotListed),
         Ok(Correlation::NoPackage) => Ok(Checked::NoPackage),
         Ok(Correlation::Withheld) => Err(Refusal::Discard),
-        Err(Rejection::Unavailable | Rejection::Stopped) => Err(Refusal::Stop),
+        Err(Rejection::Unavailable) => Err(Refusal::PassLost),
+        Err(Rejection::Stopped) => Err(Refusal::Stop),
     }
 }
 
@@ -234,8 +243,16 @@ impl<E: Events, S: Steps> Backend for Adapter<'_, E, S> {
     type Object = S::Object;
     type Marker = Checked;
 
-    fn read(&mut self) -> bool {
-        self.refresh().is_ok()
+    fn read(&mut self) -> Attempt {
+        match self.refresh() {
+            Ok(()) => Attempt::Success,
+            Err(Rejection::Unavailable) => Attempt::Failure,
+            Err(Rejection::Stopped) => Attempt::Stop,
+        }
+    }
+
+    fn qualify(object: &S::Object) -> Qualification {
+        S::qualify(object)
     }
 
     fn check(&mut self, object: &S::Object) -> Result<Checked, Refusal> {
@@ -295,10 +312,25 @@ fn run<R, T>(
     after_close: impl FnOnce() -> T,
 ) -> Outcome<R, T> {
     let inputs = Inputs::new(clock, cancelled);
-    Plan::new(mode, limits, &inputs).run(
+    run_with(mode, limits, None, &inputs, observe, listing, after_close)
+}
+
+/// `run` with new `inputs`, whose pass may be replaced once with a `recovery`.
+/// Their clock must then count microseconds.
+fn run_with<R, T>(
+    mode: Mode,
+    limits: Limits,
+    recovery: Option<Recovery>,
+    inputs: &Inputs,
+    observe: impl FnMut(NonZeroU64, Checked) + Send,
+    listing: impl FnOnce(Option<Starts>) -> R,
+    after_close: impl FnOnce() -> T,
+) -> Outcome<R, T> {
+    let plan = Plan::new(mode, limits, inputs).with_recovery(recovery);
+    plan.run(
         || {
             let watch = Watch::open(limits.pass_age, inputs.gate_clock())?;
-            Adapter::install(&inputs, watch, Own)
+            Adapter::install(inputs, watch, Own)
         },
         observe,
         |producer| listing(producer.map(Starts)),
@@ -316,9 +348,13 @@ mod tests {
         *,
     };
     use crate::{
-        delivery::worker::{End, tests::bounded},
+        delivery::worker::{
+            End,
+            tests::{bounded, wait},
+        },
         package_freshness::Answer,
         package_match::{Index, Pass, Row, VersionCheck},
+        package_schedule::Policy,
         package_scope::require_unelevated,
     };
     use std::{
@@ -326,7 +362,7 @@ mod tests {
         panic::resume_unwind,
         path::Path,
         process,
-        sync::Mutex,
+        sync::{Mutex, mpsc::channel},
         time::{Duration, Instant},
     };
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
@@ -340,6 +376,19 @@ mod tests {
         observation_age: 10,
         pass_age: 10,
     };
+    /// For a worker whose clock moves on by `STRIDE` with each of its reads. No
+    /// wait is then longer than one or two of them.
+    const RECOVERY: Recovery = Recovery {
+        policy: Policy {
+            pair: 5 * STRIDE,
+            lifetime: 10 * STRIDE,
+            quiet: 15,
+            cooldown: 15,
+            cap: 15,
+        },
+        max_wait: 5 * STRIDE,
+    };
+    const STRIDE: u64 = 10;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
@@ -363,6 +412,8 @@ mod tests {
         token: fn() -> WinResult<()>,
         /// Why every listing fails while this is set.
         unlisted: Mutex<Option<ReadFailure>>,
+        recovery: Option<Recovery>,
+        limits: Limits,
         /// The worker's clock reads, the gate's among them. Any others are 1.
         ticks: Mutex<VecDeque<u64>>,
         /// Happens during the first such step.
@@ -385,6 +436,8 @@ mod tests {
                 removes: true,
                 token: no_token,
                 unlisted: Mutex::default(),
+                recovery: None,
+                limits: LIMITS,
                 ticks: Mutex::default(),
                 event: Mutex::default(),
                 signal: OnceLock::new(),
@@ -396,6 +449,19 @@ mod tests {
             Self {
                 event: Mutex::new(Some((step, Box::new(event)))),
                 ..Self::new()
+            }
+        }
+
+        /// The same world with a `Recovery` and ages that no job reaches.
+        fn recovering(self) -> Self {
+            Self {
+                recovery: Some(RECOVERY),
+                limits: Limits {
+                    observation_age: 1000 * STRIDE,
+                    pass_age: 1000 * STRIDE,
+                    ..LIMITS
+                },
+                ..self
             }
         }
 
@@ -419,7 +485,7 @@ mod tests {
             &'a self,
             inputs: &'a Inputs<'a>,
         ) -> Result<Watch<GateClock<'a>, &'a Self>, Detached> {
-            Watch::start(LIMITS.pass_age, inputs.gate_clock(), no_token, || {
+            Watch::start(self.limits.pass_age, inputs.gate_clock(), no_token, || {
                 Some(self)
             })
         }
@@ -432,20 +498,31 @@ mod tests {
         }
 
         /// Offers one object for each of `replies` through the real plan, and
-        /// requires every row to be written.
+        /// requires every row to be written. With a `Recovery`, the input is
+        /// closed before the first pass is read.
         fn run(&self, replies: &[Reply]) -> Run {
             let listing = thread::current().id();
+            let stepping = AtomicU64::new(1);
+            let (close, closed) = channel::<()>();
             let clock = || {
                 let worker = thread::current().id() != listing;
+                if worker && self.recovery.is_some() {
+                    return Some(stepping.fetch_add(STRIDE, SeqCst));
+                }
                 let scripted = worker.then(|| self.ticks.lock().unwrap().pop_front());
                 scripted.flatten().or(Some(1))
             };
             let inputs = Inputs::new(&clock, &|| false);
             let mut accepted = Vec::new();
-            let outcome = Plan::new(Mode::Full, LIMITS, &inputs).run(
+            let plan = Plan::new(Mode::Full, self.limits, &inputs).with_recovery(self.recovery);
+            let outcome = plan.run(
                 || {
+                    let closed = closed;
                     let adapter = self.install(&inputs)?;
                     self.reach(Setup);
+                    if self.recovery.is_some() {
+                        wait(&closed);
+                    }
                     Ok(adapter)
                 },
                 |id, checked| accepted.push((id.get(), checked)),
@@ -468,7 +545,7 @@ mod tests {
                     }
                     rows
                 },
-                || (),
+                || drop(close),
             );
             assert!(outcome.listing.into_iter().eq(1..=replies.len() as u64));
             Run {
@@ -504,6 +581,13 @@ mod tests {
                 flags: [None; 4],
             };
             Ok(Index::new(Pass::Finished, &[row]))
+        }
+        /// As the reply implies, whose own rejections play no part here.
+        fn qualify((_, reply): &(u64, Reply)) -> Qualification {
+            match reply() {
+                Ok(Correlation::NoPackage | Correlation::Withheld) => Qualification::Skip,
+                _ => Qualification::Qualified,
+            }
         }
         /// Replies only after the gate itself found `NAME`.
         fn correlate(
@@ -671,7 +755,7 @@ mod tests {
         };
         assert_eq!(inputs.generation(), ENDED);
         assert_eq!(unbound.refresh(), Err(Rejection::Stopped));
-        assert!(!unbound.read());
+        assert_eq!(unbound.read(), Attempt::Stop);
         assert_eq!(world.log(), []);
         assert!(unbound.remove());
 
@@ -690,14 +774,14 @@ mod tests {
         // the generation the worker compares.
         assert_eq!(inputs.generation(), 0);
         world.signal().change();
-        assert!(adapter.read());
+        assert_eq!(adapter.read(), Attempt::Success);
         assert_eq!(inputs.generation(), 1);
         assert!(adapter.remove());
         assert_eq!(inputs.generation(), ENDED);
     }
 
-    /// Asks the adapter directly, as the worker never lists again. All of it
-    /// is before the removal, which would stop the signal anyway.
+    /// Asks the adapter directly, more often than a worker would. All of it is
+    /// before the removal, which would stop the signal anyway.
     #[test]
     fn a_failed_replacement_leaves_no_answer_and_only_caller_doubt_stops_the_gate() {
         for (failure, changes) in [
@@ -753,6 +837,111 @@ mod tests {
                 assert!(run.accepted.is_empty(), "{failure:?}");
                 let ended = (run.end, run.cleanup);
                 assert_eq!(ended, (End::ReadFailed, Cleanup::Clean), "{failure:?}");
+            }
+        });
+    }
+
+    /// The gate, the signal and the worker's own checks decide together whether
+    /// a pass is only lost.
+    #[test]
+    fn a_recovering_run_lists_once_more_only_for_two_rows_and_a_live_signal() {
+        const AGREES: Reply = agrees;
+        const NO_PACKAGE: Reply = || Ok(Correlation::NoPackage);
+        const NOT_LISTED: Reply = || Ok(Correlation::NotListed);
+        const WITHHELD: Reply = || Ok(Correlation::Withheld);
+        let unlisted = |failure| World {
+            unlisted: Mutex::new(Some(failure)),
+            ..World::new()
+        };
+        let change = |step| World::on(step, Signal::change);
+        let stop = |step| World::on(step, Signal::stop);
+        bounded(move || {
+            /// A world, its replies, the steps after the setup, the accepted
+            /// rows and the end.
+            type Case = (
+                World,
+                &'static [Reply],
+                &'static [Step],
+                &'static [u64],
+                End,
+            );
+            let cases: Vec<Case> = vec![
+                // Answers without a package are no reason to list again.
+                (
+                    World::new(),
+                    &[NOT_LISTED, NO_PACKAGE, WITHHELD],
+                    &[List, Check(1), Token, Check(2), Token, Check(3)],
+                    &[1, 2],
+                    End::Drained,
+                ),
+                (
+                    change(List),
+                    &[AGREES, NOT_LISTED],
+                    &[List, List, Check(1), Token, Check(2), Token],
+                    &[1, 2],
+                    End::Drained,
+                ),
+                // The gate finds this one, and the worker the next.
+                (
+                    change(Check(1)),
+                    &[AGREES; 3],
+                    &[List, Check(1), List, Check(2), Token, Check(3), Token],
+                    &[2, 3],
+                    End::Drained,
+                ),
+                (
+                    change(Token),
+                    &[AGREES; 3],
+                    &[
+                        List,
+                        Check(1),
+                        Token,
+                        List,
+                        Check(2),
+                        Token,
+                        Check(3),
+                        Token,
+                    ],
+                    &[2, 3],
+                    End::Drained,
+                ),
+                (
+                    change(List),
+                    &[NO_PACKAGE, AGREES, WITHHELD],
+                    &[List],
+                    &[],
+                    End::NoPass,
+                ),
+                (
+                    unlisted(ReadFailure::Unavailable),
+                    &[AGREES; 2],
+                    &[List, List],
+                    &[],
+                    End::ReadFailed,
+                ),
+                (
+                    unlisted(ReadFailure::CallerUncertain),
+                    &[AGREES; 2],
+                    &[List],
+                    &[],
+                    End::Stopped,
+                ),
+                (stop(Setup), &[AGREES; 2], &[], &[], End::Stopped),
+                (
+                    stop(Check(1)),
+                    &[AGREES; 3],
+                    &[List, Check(1)],
+                    &[],
+                    End::Stopped,
+                ),
+            ];
+            for (case, (world, replies, steps, accepted, end)) in cases.into_iter().enumerate() {
+                let world = world.recovering();
+                let run = world.run(replies);
+                assert_eq!(world.log()[1..], *steps, "case {case}");
+                let ids = run.accepted.iter().map(|(id, _)| id);
+                assert!(ids.eq(accepted), "case {case}");
+                assert_eq!((run.end, run.cleanup), (end, Cleanup::Clean), "case {case}");
             }
         });
     }
@@ -845,20 +1034,27 @@ mod tests {
                 tickets: 0,
                 ..LIMITS
             };
-            for (mode, limits, end) in [
-                (Mode::PathsOnly, LIMITS, End::Bypassed),
-                (Mode::Full, no_tickets, End::Bypassed),
-                (Mode::Full, LIMITS, End::Drained),
+            let no_wait = Recovery {
+                max_wait: 0,
+                ..RECOVERY
+            };
+            for (mode, limits, recovery, end) in [
+                (Mode::PathsOnly, LIMITS, None, End::Bypassed),
+                (Mode::Full, no_tickets, None, End::Bypassed),
+                (Mode::Full, LIMITS, Some(no_wait), End::Bypassed),
+                (Mode::Full, LIMITS, None, End::Drained),
+                (Mode::Full, LIMITS, Some(RECOVERY), End::Drained),
             ] {
                 let works = end == End::Drained;
-                let outcome = run(
+                let cancelled = || {
+                    assert!(works, "a cancellation read");
+                    false
+                };
+                let outcome = run_with(
                     mode,
                     limits,
-                    &|| panic!("a clock read"),
-                    &|| {
-                        assert!(works, "a cancellation read");
-                        false
-                    },
+                    recovery,
+                    &Inputs::new(&|| panic!("a clock read"), &cancelled),
                     |_, _| panic!("an answer"),
                     |starts| starts.is_some() == works,
                     || 7,
