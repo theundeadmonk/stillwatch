@@ -17,7 +17,7 @@
 //! placeholder is unrelated.
 //!
 //! `startup_id` is text and means nothing outside its run. An ID without a row
-//! has no answer: its package is unavailable, which is never `no-package`.
+//! has no answer: package evidence is unavailable, which is never `no-package`.
 //!
 //! # Evidence
 //!
@@ -38,12 +38,13 @@
 //! Only `unique` fills these, all from the one listed row:
 //!
 //! - `package_full_name` is opaque: escaped, but never trimmed or parsed.
-//! - `framework`, `bundle`, `resource` and `optional` are independent. `unknown`
-//!   was unreadable, unlike a blank `package_type` in `--packages`. Four `no`
-//!   cells do not imply an app that can be launched.
-//! - `package_version` is filled only if `version_check` is `agrees`. Otherwise
-//!   that cell says why it is empty, even if the name seems to hold a version.
-//!   It never fills in for a file or product version.
+//! - `framework`, `bundle`, `resource` and `optional` are independent. An
+//!   unreadable flag is `unknown` here and leaves `package_type` blank in
+//!   `--packages`. Both mean missing evidence. Four `no` cells do not imply an
+//!   app that can be launched.
+//! - `package_version` is filled only if `version_check` is `agrees`. If it is
+//!   blank in a `unique` row, `version_check` explains why, even if the name
+//!   seems to hold a version. It never fills in for a file or product version.
 //!
 //! # Compatibility
 //!
