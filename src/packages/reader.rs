@@ -126,10 +126,7 @@ fn components(version: PackageVersion) -> Version {
 #[cfg(test)]
 mod tests {
     use super::{ReadFailure::*, *};
-    use crate::{
-        package_match::{Pass, Row},
-        package_scope::require_unelevated,
-    };
+    use crate::{package_match::Pass, package_scope::require_unelevated};
     use std::cell::RefCell;
     use windows::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_CANT_OPEN_ANONYMOUS, ERROR_INVALID_HANDLE, ERROR_NO_TOKEN,
@@ -158,15 +155,9 @@ mod tests {
 
     /// One package listed twice, with nothing else known about it.
     fn repeated() -> Option<Index> {
-        let name: Vec<u16> = "Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe"
-            .encode_utf16()
-            .collect();
-        let row = || Row {
-            full_name: Some(&name),
-            version: None,
-            flags: [None; 4],
-        };
-        Some(Index::new(Pass::Finished, &[row(), row()]))
+        let name = HSTRING::from("Contoso.Example_1.2.3.4_x64__8wekyb3d8bbwe");
+        let mut advances = [true, true, false].into_iter();
+        Index::read(|| advances.next(), || Some((name.clone(), None, [None; 4])))
     }
 
     /// Every pair of checks around every kind of listing. Clean calls also
