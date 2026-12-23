@@ -52,6 +52,8 @@ pub struct Sample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Success,
+    /// It failed, but the owner is still sure of its account and
+    /// subscription. Otherwise this is `Stop`.
     Failure,
     /// The gate, scope or owner is finished.
     Stop,
@@ -85,8 +87,9 @@ enum State {
     Pending(Batch),
 }
 
-/// Paces attempts for one owner. Each takes two demands and starts at least
-/// `cooldown` ticks after the previous one completed.
+/// Paces attempts for one owner. Each one it makes takes two demands and
+/// starts at least `cooldown` ticks after the previous one completed, even if
+/// the owner made that one itself.
 pub struct Schedule {
     policy: Policy,
     /// `None` once stopped.
@@ -99,7 +102,9 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    /// An empty schedule, or `None` for an invalid policy.
+    /// An empty schedule for an owner that has made no attempt yet, or `None`
+    /// for an invalid policy. An owner that has made one needs
+    /// [`after_initial`](Self::after_initial), or the first wait is lost.
     pub fn new(policy: Policy) -> Option<Self> {
         let Policy {
             pair,
@@ -121,15 +126,42 @@ impl Schedule {
         })
     }
 
+    /// An empty schedule for an owner that has already made one attempt
+    /// itself. It waits `cooldown` from `end`, as if it had made that attempt.
+    /// A failure, or a change between the samples, also lengthens the wait if
+    /// the next attempt fails. The attempt is not a demand, so another still
+    /// takes two.
+    ///
+    /// The owner takes `start` once its subscription is bound, just before the
+    /// attempt, and `end` just after it completes, from the clock and change
+    /// count it will use for every later step. The schedule cannot check this.
+    ///
+    /// `None` means the policy or a sample is missing or invalid, the outcome
+    /// is `Outcome::Stop`, or the wait does not fit in a `u64`. The owner must
+    /// then end its refreshes and not fall back to [`new`](Self::new).
+    pub fn after_initial(
+        policy: Policy,
+        start: Option<Sample>,
+        end: Option<Sample>,
+        outcome: Outcome,
+    ) -> Option<Self> {
+        let mut schedule = Self::new(policy)?;
+        schedule.accept(start)?;
+        schedule.run(|| (end, outcome))?;
+        Some(schedule)
+    }
+
     /// Stops the schedule for good.
     pub fn stop(&mut self) {
         self.state = None;
     }
 
     /// Takes one step at `sample`, calling `attempt` at most once and only
-    /// when a refresh is due. `attempt` returns a sample from its completion.
-    /// A missing or invalid sample, or a tick that does not fit in a `u64`,
-    /// stops the schedule, as does a panic in `attempt`.
+    /// when a refresh is due. `sample` is read for this step, even for a
+    /// demand observed earlier, whose own time could precede the last sample.
+    /// `attempt` returns a sample from its completion. A missing or invalid
+    /// sample, or a tick that does not fit in a `u64`, stops the schedule, as
+    /// does a panic in `attempt`.
     pub fn step(
         &mut self,
         event: Event,
@@ -246,6 +278,15 @@ mod tests {
 
     fn schedule(policy: Policy) -> Schedule {
         Schedule::new(policy).expect("the policy is valid")
+    }
+
+    fn initial(
+        policy: Policy,
+        start: Option<Sample>,
+        end: Option<Sample>,
+        outcome: Outcome,
+    ) -> Schedule {
+        Schedule::after_initial(policy, start, end, outcome).expect("the attempt is valid")
     }
 
     fn at(tick: u64, changes: u64) -> Option<Sample> {
@@ -677,5 +718,118 @@ mod tests {
         assert!(unwound.is_err());
         assert_eq!(calls, 1);
         assert_stopped(&mut schedule);
+    }
+
+    #[test]
+    fn an_initial_attempt_paces_like_a_scheduled_one() {
+        use Outcome::{Failure, Success};
+        // (outcome, change count at its end, due time after a second failure,
+        // due time after a success then)
+        let cases = [
+            (Success, 3, 540, 560),
+            (Failure, 3, 560, 580),
+            (Failure, 4, 560, 580),
+            (Success, 4, 560, 580),
+        ];
+        for (outcome, changes, second, third) in cases {
+            // A slow read, so its start and end give different due times.
+            let (start, end) = (at(100, 3), at(500, changes));
+            let mut scheduled = schedule(POLICY);
+            assert_eq!(pair(&mut scheduled, 90, 3), WakeAt(100));
+            assert_eq!(attempt(&mut scheduled, Wake, start, end, outcome), Idle);
+
+            for mut schedule in [scheduled, initial(POLICY, start, end, outcome)] {
+                assert_eq!(pair(&mut schedule, 500, changes), WakeAt(520));
+                assert_eq!(rest(&mut schedule, Wake, at(519, changes)), WakeAt(520));
+                let end = at(520, changes);
+                assert_eq!(attempt(&mut schedule, Wake, end, end, Failure), Idle);
+                assert_eq!(pair(&mut schedule, 520, changes), WakeAt(second));
+                let end = at(second, changes);
+                assert_eq!(attempt(&mut schedule, Wake, end, end, Success), Idle);
+                assert_eq!(pair(&mut schedule, second, changes), WakeAt(third));
+            }
+        }
+    }
+
+    #[test]
+    fn an_initial_attempt_is_not_a_demand() {
+        let end = at(500, 0);
+        let mut lone = initial(POLICY, end, end, Outcome::Success);
+        assert_eq!(rest(&mut lone, Wake, at(520, 0)), Idle);
+        assert_eq!(rest(&mut lone, Demand, at(520, 0)), Idle);
+        assert_eq!(rest(&mut lone, Wake, at(619, 0)), Idle);
+
+        // The later of the cooldown and the quiet interval decides.
+        for (tick, due) in [(509, 520), (510, 520), (511, 521)] {
+            let mut paired = initial(POLICY, end, end, Outcome::Success);
+            assert_eq!(pair(&mut paired, tick, 0), WakeAt(due));
+        }
+
+        // The cooldown ends at 560, past the first deadline and on the second.
+        let policy = Policy {
+            cooldown: 60,
+            ..POLICY
+        };
+        let mut late = initial(policy, end, end, Outcome::Success);
+        assert_eq!(pair(&mut late, 509, 0), Idle);
+        assert_eq!(pair(&mut late, 510, 0), Idle);
+        assert_eq!(pair(&mut late, 511, 0), WakeAt(560));
+        // Expired, so only a fresh pair counts.
+        assert_eq!(rest(&mut late, Wake, at(561, 0)), Idle);
+        assert_eq!(pair(&mut late, 561, 0), WakeAt(571));
+    }
+
+    #[test]
+    fn an_invalid_initial_attempt_gives_no_schedule() {
+        use Outcome::{Failure, Stop, Success};
+        let valid = at(500, 3);
+        let cases = [
+            (valid, valid, true),
+            (valid, at(500, u64::MAX - 1), true),
+            (None, valid, false),
+            (valid, None, false),
+            (at(500, u64::MAX), at(500, u64::MAX), false),
+            (valid, at(500, u64::MAX), false),
+            (valid, at(499, 3), false),
+            (valid, at(500, 2), false),
+        ];
+        for (case, (start, end, usable)) in cases.into_iter().enumerate() {
+            for (outcome, usable) in [(Success, usable), (Failure, usable), (Stop, false)] {
+                let schedule = Schedule::after_initial(POLICY, start, end, outcome);
+                assert_eq!(schedule.is_some(), usable, "case {case}, {outcome:?}");
+            }
+        }
+        let policy = Policy { quiet: 0, ..POLICY };
+        assert!(Schedule::after_initial(policy, valid, valid, Success).is_none());
+    }
+
+    #[test]
+    fn an_initial_wait_past_the_end_gives_no_schedule() {
+        const MAX: u64 = u64::MAX;
+        // Both windows may end exactly at the end, as the wait does.
+        let policy = Policy {
+            pair: 20,
+            lifetime: 20,
+            ..POLICY
+        };
+        for outcome in [Outcome::Success, Outcome::Failure] {
+            let end = at(MAX - 20, 0);
+            let mut last = initial(policy, at(0, 0), end, outcome);
+            // Only the wait rules this pair out.
+            assert_eq!(pair(&mut last, MAX - 20, 0), Idle);
+
+            let end = at(MAX - 19, 0);
+            assert!(Schedule::after_initial(policy, at(0, 0), end, outcome).is_none());
+        }
+    }
+
+    #[test]
+    fn steps_after_an_initial_attempt_cannot_precede_its_end() {
+        // Neither sample precedes the start.
+        for sample in [at(499, 4), at(500, 3)] {
+            let mut schedule = initial(POLICY, at(100, 3), at(500, 4), Outcome::Success);
+            assert_eq!(rest(&mut schedule, Demand, sample), Stopped);
+            assert_stopped(&mut schedule);
+        }
     }
 }
