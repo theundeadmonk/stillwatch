@@ -37,7 +37,8 @@ pub trait Reads {
     /// The current tick, the same clock for observations and passes. `None`
     /// or a decrease stops the owner.
     fn tick(&self) -> Option<u64>;
-    /// The generation a pass must still have to be used.
+    /// The generation a pass must still have to be used. It never decreases,
+    /// and `u64::MAX` means that no pass can be used any more.
     fn generation(&self) -> u64;
     /// Whether the monitoring run was cancelled, which is permanent.
     fn cancelled(&self) -> bool;
@@ -59,6 +60,9 @@ pub struct Limits {
 pub enum Refusal {
     /// Only this result is lost.
     Discard,
+    /// The pass can no longer be used. That ends all optional work too, unless
+    /// the pass may still be replaced.
+    PassLost,
     /// The caller's scope is lost, so all optional work ends.
     Stop,
 }
@@ -133,8 +137,15 @@ struct Context<'a> {
     shared: Arc<Shared>,
     /// The last tick this thread knows of.
     last_tick: Cell<u64>,
-    /// The only pass a worker uses, once read. Losing it stops the run.
+    /// The pass a worker uses now, once read. Losing it stops the run, unless
+    /// it is `replaceable`.
     pass: Cell<Option<Pass>>,
+    /// Whether losing the pass only removes it, which can happen once and also
+    /// clears this. The step that finds it lost still fails, and no job may be
+    /// checked until another is installed. The cause may still be one that ends
+    /// the run, such as the last generation, which `waiting::observe` must rule
+    /// out before any further step.
+    replaceable: Cell<bool>,
 }
 
 /// Optional work for one monitoring run. Jobs borrow it, so it outlives them,
@@ -271,6 +282,7 @@ impl<'a> Context<'a> {
             shared,
             last_tick: Cell::new(0),
             pass: Cell::new(None),
+            replaceable: Cell::new(false),
         }
     }
 
@@ -303,23 +315,34 @@ impl<'a> Context<'a> {
     }
 
     /// Whether `pass` holds at `now`. A worker has no other, so if its pass
-    /// does not, this stops the run.
+    /// does not, it is lost.
     fn holds(&self, pass: Pass, now: Option<u64>) -> bool {
         let young = younger(now, pass.start, self.limits.pass_age);
         let current = self.reads.generation() == pass.generation;
         if !(young && current) && self.pass.get().is_some() {
-            self.shared.stop();
+            self.lose_pass();
         }
         young && current
     }
 
-    /// The current tick, unless optional work ended or ends with this read.
+    /// Removes a replaceable pass. Losing any other stops the run.
+    fn lose_pass(&self) {
+        if self.replaceable.take() {
+            self.pass.set(None);
+        } else {
+            self.shared.stop();
+        }
+    }
+
+    /// The current tick, unless optional work ended or ends with this read, or
+    /// this read finds the pass lost.
     fn current(&self) -> Option<u64> {
         let now = self.sample()?;
-        if let Some(pass) = self.pass.get() {
-            self.holds(pass, Some(now));
-        }
-        self.live().then_some(now)
+        let holds = self
+            .pass
+            .get()
+            .is_none_or(|pass| self.holds(pass, Some(now)));
+        (self.live() && holds).then_some(now)
     }
 
     /// Whether an observation from `start` may take its next step now.
@@ -327,10 +350,12 @@ impl<'a> Context<'a> {
         younger(self.current(), start, self.limits.observation_age)
     }
 
-    /// The value of a supplied step, stopping the run if it says so.
+    /// The value of a supplied step, after what its refusal asks for.
     fn settle<T>(&self, result: Result<T, Refusal>) -> Option<T> {
-        if matches!(result, Err(Refusal::Stop)) {
-            self.shared.stop();
+        match result {
+            Ok(_) | Err(Refusal::Discard) => {}
+            Err(Refusal::PassLost) => self.lose_pass(),
+            Err(Refusal::Stop) => self.shared.stop(),
         }
         result.ok()
     }

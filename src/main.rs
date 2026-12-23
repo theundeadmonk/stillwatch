@@ -1285,8 +1285,8 @@ mod tests {
     impl Backend for Echo {
         type Object = u32;
         type Marker = u32;
-        fn read(&mut self) -> bool {
-            true
+        fn read(&mut self) -> package_schedule::Outcome {
+            package_schedule::Outcome::Success
         }
         fn check(&mut self, &object: &u32) -> std::result::Result<u32, Refusal> {
             Ok(object)

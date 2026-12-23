@@ -1,7 +1,8 @@
 //! Holding up to two jobs until one attempt to read a pass.
 //!
-//! This module is test-only, like its parent, whose rules it keeps. Nothing
-//! uses it yet, `worker` included. It adds no thread, queue, timer or place.
+//! This module is test-only, like its parent, whose rules it keeps. Only a
+//! `worker` that may replace its pass uses it. It adds no thread, queue, timer
+//! or place.
 //!
 //! One holder covers one interval without a usable pass. `Schedule` alone
 //! decides when an attempt is due. The holder keeps the jobs behind its
@@ -85,6 +86,12 @@ impl<'a, P> Waiting<'a, P> {
             context,
             interval: Some(interval),
         })
+    }
+
+    /// Whether two jobs wait for an attempt, which then needs no other job.
+    pub(super) fn has_pair(&self) -> bool {
+        let interval = self.interval.as_ref();
+        interval.is_some_and(|interval| interval.second.is_some())
     }
 
     /// Takes one new job, or none for a wake, which may be early or late.
@@ -253,10 +260,10 @@ impl<'a, P> Interval<'a, P> {
 }
 
 /// The tick and then the generation, if optional work may still go on.
-fn observe(context: &Context) -> Option<Sample> {
+pub(super) fn observe(context: &Context) -> Option<Sample> {
     let tick = context.sample()?;
     let changes = context.reads.generation();
-    context.live().then_some(Sample { tick, changes })
+    (changes != u64::MAX && context.live()).then_some(Sample { tick, changes })
 }
 
 /// For steps at which the schedule has no due pair. It would stop here.
