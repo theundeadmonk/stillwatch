@@ -1792,6 +1792,11 @@ pub mod tests {
                 let at = Clock(Some(Qualify(2)));
                 let (sender, waits) = channel();
                 world.on(at, third(Signal(sender)));
+                if ends != Ends::Normally {
+                    // However late the owner is, the clock goes on only after
+                    // it stopped the run, never on its own.
+                    world.on(at, third(Defer(Box::new(UntilStopped))));
+                }
                 world.on(at, third(Defer(Box::new(Tick(Some(START + WAIT))))));
                 let limits = Limits {
                     observation_age: 2 * WAIT,
@@ -1825,19 +1830,23 @@ pub mod tests {
                             match ends {
                                 Ends::Normally => {}
                                 Ends::Cancelled => world.cancelled.store(true, SeqCst),
-                                Ends::Panicking => resume_unwind(Box::new(())),
+                                Ends::Panicking => resume_unwind(Box::new(ends)),
                             }
                         },
                     )
                 }));
-                let ended = result.ok().map(|outcome| (outcome.end, outcome.cleanup));
+                // Any other panic has another payload.
+                let ended = result
+                    .map(|outcome| (outcome.end, outcome.cleanup))
+                    .map_err(|panic| panic.downcast_ref().copied());
                 let expected = match ends {
-                    Ends::Normally => Some((End::Drained, Cleanup::Clean)),
-                    Ends::Cancelled => Some((End::Stopped, Cleanup::Clean)),
-                    Ends::Panicking => None,
+                    Ends::Normally => Ok((End::Drained, Cleanup::Clean)),
+                    Ends::Cancelled => Ok((End::Stopped, Cleanup::Clean)),
+                    Ends::Panicking => Err(Some(ends)),
                 };
                 assert_eq!(ended, expected, "{ends:?}");
-                let steps = world.steps(|_| true);
+                // Only a wait that was over before the owner acted sees the stop.
+                let steps = world.steps(|step| *step != SawStop);
                 assert_eq!(steps[..4], [Setup, Read, Qualify(1), Qualify(2)]);
                 let rest: &[Step] = if ends == Ends::Normally {
                     &[
