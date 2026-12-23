@@ -7,6 +7,7 @@
 //!
 //! One owner models the optional work of one monitoring run on one thread. In
 //! `worker` the checks run on a second thread, under the same rules and bound.
+//! `waiting` holds up to two jobs until an attempt to read a pass.
 //! The ordinary report always comes first and never depends on that work. A
 //! row that was written gets a number, and the process object it came from may
 //! then move into one job with a ticket for that number. A job gives at most
@@ -27,6 +28,7 @@ use std::{
     },
 };
 
+mod waiting;
 pub mod worker;
 
 /// State the owner reads but does not control. Any supplied step may change
@@ -89,6 +91,15 @@ impl Shared {
 
     fn held(&self) -> usize {
         self.held.load(SeqCst)
+    }
+}
+
+/// Ends optional work when dropped.
+struct StopOnDrop<'a>(&'a Shared);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }
 
@@ -405,11 +416,11 @@ mod tests {
         pass_age: 1000,
     };
     /// The tick at which every test starts.
-    const START: u64 = 1000;
+    pub(super) const START: u64 = 1000;
 
     /// One supplied step or release, with the number of the object it used.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Step {
+    pub(super) enum Step {
         Clock,
         Open,
         Image(u32),
@@ -434,17 +445,17 @@ mod tests {
     }
     use Event::*;
 
-    struct World {
-        tick: Cell<Option<u64>>,
-        generation: Cell<u64>,
-        cancelled: Cell<bool>,
+    pub(super) struct World {
+        pub(super) tick: Cell<Option<u64>>,
+        pub(super) generation: Cell<u64>,
+        pub(super) cancelled: Cell<bool>,
         /// Happens during the next clock read.
         during: Cell<Event>,
         log: RefCell<Vec<Step>>,
     }
 
     impl World {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 tick: Cell::new(Some(START)),
                 generation: Cell::new(0),
@@ -470,7 +481,7 @@ mod tests {
         }
 
         /// The steps since the last call.
-        fn steps(&self) -> Vec<Step> {
+        pub(super) fn steps(&self) -> Vec<Step> {
             self.log.take()
         }
     }
@@ -490,7 +501,7 @@ mod tests {
     }
 
     /// A generated process object that logs its own release.
-    struct Object<'a> {
+    pub(super) struct Object<'a> {
         number: u32,
         owner: &'a Owner<'a>,
         world: &'a World,
@@ -502,15 +513,15 @@ mod tests {
         }
     }
 
-    fn held(owner: &Owner) -> usize {
+    pub(super) fn held(owner: &Owner) -> usize {
         owner.context.shared.held()
     }
 
-    fn stopped(owner: &Owner) -> bool {
+    pub(super) fn stopped(owner: &Owner) -> bool {
         owner.context.shared.stopped()
     }
 
-    fn owner(world: &World, tickets: usize) -> Owner<'_> {
+    pub(super) fn owner(world: &World, tickets: usize) -> Owner<'_> {
         let limits = Limits { tickets, ..LIMITS };
         Owner::new(Mode::Full, limits, world).expect("an inspecting mode and positive limits")
     }
@@ -555,7 +566,7 @@ mod tests {
     }
 
     /// A visit that must be written, and its number.
-    fn row<'a>(
+    pub(super) fn row<'a>(
         owner: &'a Owner<'a>,
         world: &'a World,
         number: u32,
@@ -566,7 +577,7 @@ mod tests {
     }
 
     /// Answers with the object's own number from a pass read just now.
-    fn answer(object: &Object) -> Result<Evidence<u32>, Refusal> {
+    pub(super) fn answer(object: &Object) -> Result<Evidence<u32>, Refusal> {
         let world = object.world;
         world.log(Check(object.number));
         Ok(Evidence {
@@ -576,7 +587,7 @@ mod tests {
         })
     }
 
-    fn accepted(completion: Completion<u32>) -> Option<(u64, u32)> {
+    pub(super) fn accepted(completion: Completion<u32>) -> Option<(u64, u32)> {
         completion
             .accept(|_| Ok(()))
             .map(|(id, marker)| (id.get(), marker))
