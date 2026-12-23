@@ -16,6 +16,10 @@
 //! want it. Until then the worker holds at most those two, in `waiting`, and
 //! sleeps between jobs and their deadlines. A second channel, which carries no
 //! message, then lets the listing thread cut the last of those waits short.
+//!
+//! `Plan::with_notice` adds a last channel, out of the worker. It tells how the
+//! worker ended and what its removal left, before the join that the `Outcome`
+//! needs, and it changes nothing else.
 
 use super::{
     Context, Envelope, Evidence, Job, Limits, Owner, Pass, Reads, Refusal, Shared, StopOnDrop,
@@ -220,6 +224,8 @@ pub struct Plan<'a> {
     limits: Limits,
     reads: &'a (dyn Reads + Sync),
     recovery: Option<Recovery>,
+    /// The only sender of this run's notice.
+    notice: Option<SyncSender<(End, Cleanup)>>,
     /// Simulates a failed thread creation. Only tests set it.
     fail_spawn: bool,
 }
@@ -234,6 +240,7 @@ impl<'a> Plan<'a> {
             limits,
             reads,
             recovery: None,
+            notice: None,
             fail_spawn: false,
         }
     }
@@ -242,6 +249,27 @@ impl<'a> Plan<'a> {
     /// if `recovery` is not valid.
     pub fn with_recovery(self, recovery: Option<Recovery>) -> Self {
         Self { recovery, ..self }
+    }
+
+    /// Also returns where the worker tells once how it ended and what is left
+    /// of its setup, the same as in the `Outcome` but before the join. It does
+    /// so after the last `observe` and the removal, and never waits, so the
+    /// receiver may be ignored or dropped. Another call replaces the channel
+    /// and disconnects the earlier receiver.
+    ///
+    /// The channel closes without a notice if there is no worker, which shows
+    /// before `listing` begins, or if the worker panics.
+    ///
+    /// A notice may come before or after `listing` ends. Never poll or wait for
+    /// it on the listing or ETW thread. It promises no `Outcome`, as
+    /// `after_close` may still panic. It is no proof of a complete listing, of
+    /// authorization or of overall success: even `Drained` and `Clean` may come
+    /// after the run was cancelled. The receiver must check cancellation and
+    /// expiry itself.
+    pub fn with_notice(self) -> (Self, Receiver<(End, Cleanup)>) {
+        let (sender, receiver) = sync_channel(1);
+        let notice = Some(sender);
+        (Self { notice, ..self }, receiver)
     }
 
     /// Runs `listing` and then `after_close` on this thread, each once, and
@@ -268,11 +296,13 @@ impl<'a> Plan<'a> {
             limits,
             reads,
             recovery,
+            notice,
             fail_spawn,
         } = self;
         let valid = u8::try_from(limits.tickets).is_ok()
             && recovery.is_none_or(|recovery| recovery.is_valid());
         let Some(owner) = valid.then(|| Owner::new(mode, limits, reads)).flatten() else {
+            drop(notice);
             let listing = listing(None);
             return Outcome {
                 listing,
@@ -297,11 +327,17 @@ impl<'a> Plan<'a> {
                 let (shared, cleanup) = (Arc::clone(shared), &cleanup);
                 move || {
                     let context = Context::new(reads, limits, shared);
-                    serve(receiver, context, recovery, cleanup, setup, observe)
+                    let end = serve(receiver, context, recovery, cleanup, setup, observe);
+                    if let Some(notice) = notice {
+                        let left = *cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+                        // The one place is free, so only a lost receiver fails.
+                        _ = notice.try_send((end, left));
+                    }
+                    end
                 }
             };
             let worker = if fail_spawn {
-                // As a real failure does, with the receiver in it.
+                // As a real failure does, with the receiver and any notice in it.
                 drop(work);
                 Err(io::Error::from(io::ErrorKind::OutOfMemory))
             } else {
@@ -630,7 +666,7 @@ pub mod tests {
         sync::{
             OnceLock,
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
-            mpsc::{Sender, channel},
+            mpsc::{Sender, TryRecvError, channel},
         },
         thread::ThreadId,
     };
@@ -1017,7 +1053,12 @@ pub mod tests {
         ] {
             let world = World::new();
             let plan = Plan::new(mode, limits, &world).with_recovery(recovery);
-            let outcome = run_plan(plan, &world, |producer| producer.is_none(), || 7);
+            let (plan, notice) = plan.with_notice();
+            let listing = |producer: Option<&mut Producer<_>>| {
+                assert_eq!(notice.try_recv(), Err(TryRecvError::Disconnected));
+                producer.is_none()
+            };
+            let outcome = run_plan(plan, &world, listing, || 7);
             assert!(outcome.listing && outcome.after_close == 7);
             assert_eq!(outcome.end, End::Bypassed);
             assert_eq!(outcome.cleanup, Cleanup::NotNeeded);
@@ -1030,10 +1071,12 @@ pub mod tests {
     fn a_run_without_a_job_sets_nothing_up() {
         bounded(|| {
             let world = World::new();
-            let outcome = run(
+            let (plan, notice) = Plan::new(Mode::Full, LIMITS, &world).with_notice();
+            let outcome = run_plan(
+                plan,
                 &world,
-                1,
                 |producer| {
+                    let producer = producer.expect("a worker");
                     assert_eq!(visit(producer, &world, 1, false, true).id, None);
                     let ineligible = visit(producer, &world, 2, true, false);
                     assert_eq!(ineligible.id, Some(NonZeroU64::MIN));
@@ -1042,6 +1085,7 @@ pub mod tests {
             );
             assert_eq!(outcome.end, End::Drained);
             assert_eq!(outcome.cleanup, Cleanup::NotNeeded);
+            assert_eq!(notice.try_recv(), Ok((End::Drained, Cleanup::NotNeeded)));
             assert_eq!(world.steps(|_| true), [Close(1, 0), Close(2, 0)]);
             world.assert_settled();
         });
@@ -1051,13 +1095,14 @@ pub mod tests {
     fn a_thread_that_cannot_be_created_costs_only_the_checks() {
         bounded(|| {
             let world = World::new();
-            let mut plan = Plan::new(Mode::Full, LIMITS, &world);
+            let (mut plan, notice) = Plan::new(Mode::Full, LIMITS, &world).with_notice();
             plan.fail_spawn = true;
             let outcome = run_plan(
                 plan,
                 &world,
                 |producer| {
                     let producer = producer.expect("a producer without a worker");
+                    assert_eq!(notice.try_recv(), Err(TryRecvError::Disconnected));
                     [1, 2, 3].map(|number| row(producer, &world, number))
                 },
                 || 7,
@@ -1318,18 +1363,28 @@ pub mod tests {
                 for (point, event) in events {
                     world.on(point, event);
                 }
-                let outcome = run(
+                let (plan, notice) = Plan::new(Mode::Full, LIMITS, &world).with_notice();
+                let outcome = run_plan(
+                    plan,
                     &world,
-                    2,
                     |producer| {
+                        let producer = producer.expect("a worker");
                         let first = row(producer, &world, 1);
                         world.set(START + 10);
                         [first, row(producer, &world, 2)]
                     },
-                    || drop(release),
+                    || {
+                        drop(release);
+                        notice.recv_timeout(PATIENCE)
+                    },
                 );
                 assert_eq!(outcome.listing, [1, 2], "{case}");
                 assert_eq!((outcome.end, outcome.cleanup), (end, cleanup), "{case}");
+                let noticed = match end {
+                    Panicked => Err(RecvTimeoutError::Disconnected),
+                    _ => Ok((end, cleanup)),
+                };
+                assert_eq!(outcome.after_close, noticed, "{case}");
                 let mut expected = ALL[..reached].to_vec();
                 expected.retain(|step| !skipped.contains(step));
                 // Everything is released before a finished setup is removed.
@@ -1999,11 +2054,13 @@ pub mod tests {
                 let world = World::new();
                 let idle = world.signal(At(Accept(1, 1)));
                 let removed = world.signal(At(Remove));
-                let outcome = run(
+                // Nobody is left to take the notice, which must not matter.
+                let (plan, _) = Plan::new(Mode::Full, LIMITS, &world).with_notice();
+                let outcome = run_plan(
+                    plan,
                     &world,
-                    1,
                     |producer| {
-                        assert_eq!(row(producer, &world, 1), 1);
+                        assert_eq!(row(producer.expect("a worker"), &world, 1), 1);
                         wait(&idle);
                         world.cancelled.store(cancel, SeqCst);
                     },
@@ -2015,6 +2072,37 @@ pub mod tests {
                 assert_eq!(world.accepted(), [Accept(1, 1)]);
                 world.assert_settled();
             }
+        });
+    }
+
+    /// The waits stand for another thread that reads the notice meanwhile.
+    #[test]
+    fn a_notice_follows_the_removal_but_not_the_join() {
+        bounded(|| {
+            let world = World::new();
+            let removing = world.signal(At(Remove));
+            let release = world.hold(At(Remove));
+            let (plan, notice) = Plan::new(Mode::Full, LIMITS, &world).with_notice();
+            let outcome = run_plan(
+                plan,
+                &world,
+                |producer| row(producer.expect("a worker"), &world, 1),
+                || {
+                    wait(&removing);
+                    // The last answer is long known, but not how the work ends.
+                    assert_eq!(world.accepted(), [Accept(1, 1)]);
+                    assert_eq!(notice.try_recv(), Err(TryRecvError::Empty));
+                    // Too late to show in the notice, which so proves no success.
+                    world.cancelled.store(true, SeqCst);
+                    drop(release);
+                    [(); 2].map(|()| notice.recv_timeout(PATIENCE))
+                },
+            );
+            let ended = (End::Drained, Cleanup::Clean);
+            let once = [Ok(ended), Err(RecvTimeoutError::Disconnected)];
+            assert_eq!(outcome.after_close, once);
+            assert_eq!((outcome.end, outcome.cleanup), ended);
+            world.assert_settled();
         });
     }
 
