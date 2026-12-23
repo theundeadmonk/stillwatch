@@ -1071,11 +1071,7 @@ pub mod tests {
     fn a_run_without_a_job_sets_nothing_up() {
         bounded(|| {
             let world = World::new();
-            let limits = Limits {
-                tickets: 1,
-                ..LIMITS
-            };
-            let (plan, notice) = Plan::new(Mode::Full, limits, &world).with_notice();
+            let (plan, notice) = Plan::new(Mode::Full, LIMITS, &world).with_notice();
             let outcome = run_plan(
                 plan,
                 &world,
@@ -1089,7 +1085,6 @@ pub mod tests {
             );
             assert_eq!(outcome.end, End::Drained);
             assert_eq!(outcome.cleanup, Cleanup::NotNeeded);
-            // Nobody took it before.
             assert_eq!(notice.try_recv(), Ok((End::Drained, Cleanup::NotNeeded)));
             assert_eq!(world.steps(|_| true), [Close(1, 0), Close(2, 0)]);
             world.assert_settled();
@@ -2059,12 +2054,8 @@ pub mod tests {
                 let world = World::new();
                 let idle = world.signal(At(Accept(1, 1)));
                 let removed = world.signal(At(Remove));
-                let limits = Limits {
-                    tickets: 1,
-                    ..LIMITS
-                };
                 // Nobody is left to take the notice, which must not matter.
-                let (plan, _) = Plan::new(Mode::Full, limits, &world).with_notice();
+                let (plan, _) = Plan::new(Mode::Full, LIMITS, &world).with_notice();
                 let outcome = run_plan(
                     plan,
                     &world,
@@ -2104,14 +2095,12 @@ pub mod tests {
                     // Too late to show in the notice, which so proves no success.
                     world.cancelled.store(true, SeqCst);
                     drop(release);
-                    let noticed = notice.recv_timeout(PATIENCE);
-                    let after = notice.recv_timeout(PATIENCE);
-                    assert_eq!(after, Err(RecvTimeoutError::Disconnected));
-                    noticed
+                    [(); 2].map(|()| notice.recv_timeout(PATIENCE))
                 },
             );
             let ended = (End::Drained, Cleanup::Clean);
-            assert_eq!(outcome.after_close, Ok(ended));
+            let once = [Ok(ended), Err(RecvTimeoutError::Disconnected)];
+            assert_eq!(outcome.after_close, once);
             assert_eq!((outcome.end, outcome.cleanup), ended);
             world.assert_settled();
         });
