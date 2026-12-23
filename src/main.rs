@@ -436,13 +436,17 @@ fn listen() -> Result<()> {
     // The session buffers new events until ProcessTrace delivers them on
     // this thread, so running processes are reported first, and an
     // executable seen by both is reported once by the shared inventory.
-    let listing = processes::for_each_running(|pid, native| {
-        let live = !LIFECYCLE.cancelled();
-        if live {
-            report(pid, native);
-        }
-        live
-    });
+    let listing = processes::for_each_running(
+        || LIFECYCLE.cancelled(),
+        |pid, native| {
+            // Shutdown may have been requested while the name was read.
+            let live = !LIFECYCLE.cancelled();
+            if live {
+                report(pid, native);
+            }
+            live
+        },
+    );
     if let Err(error) = listing {
         let _ = writeln!(
             io::stderr(),
@@ -656,13 +660,16 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap().to_owned();
         let mut native = None;
-        processes::for_each_running(|pid, name| {
-            let own = pid == std::process::id();
-            if own {
-                native = Some(name.to_owned());
-            }
-            !own
-        })
+        processes::for_each_running(
+            || false,
+            |pid, name| {
+                let own = pid == std::process::id();
+                if own {
+                    native = Some(name.to_owned());
+                }
+                !own
+            },
+        )
         .unwrap();
         let native = native.unwrap();
         // The NT name ends with the drive path after its letter and colon.
@@ -1023,13 +1030,16 @@ mod tests {
             let mut out = Vec::new();
             let mut own_native = None;
             // Startup: the running process list.
-            processes::for_each_running(|pid, native| {
-                if pid == own {
-                    deliver(&lifecycle, &mut out, pid, native);
-                    own_native = Some(native.to_owned());
-                }
-                true
-            })
+            processes::for_each_running(
+                || lifecycle.cancelled(),
+                |pid, native| {
+                    if pid == own {
+                        deliver(&lifecycle, &mut out, pid, native);
+                        own_native = Some(native.to_owned());
+                    }
+                    true
+                },
+            )
             .unwrap();
             let own_native = own_native.unwrap();
             let line = String::from_utf8(std::mem::take(&mut out)).unwrap();
@@ -1449,7 +1459,7 @@ mod tests {
                     |_| panic!("offered after shutdown"),
                 )
             };
-            // As in the monitor, only the next visit ends the listing.
+            // Only the next visit says so. The monitor's walk ends before it.
             let visit = list();
             assert!(visit.keep_listing && visit.job.is_none());
             assert_eq!((visit.written, visit.id.is_some()), (written, written));

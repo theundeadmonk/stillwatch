@@ -355,6 +355,7 @@ mod tests {
         package_freshness::Answer,
         package_match::{Index, Pass, Row, VersionCheck},
         package_scope::require_unelevated,
+        processes::for_each_pid,
     };
     use std::{
         collections::VecDeque,
@@ -1083,8 +1084,9 @@ mod tests {
         });
     }
 
-    /// The real runner and every real step, for this process alone. A package
-    /// change while it runs fails it, as nothing is then accepted.
+    /// The real runner and every real step, for this process alone. It is found
+    /// by the monitor's own walk, and no other listed process is opened. A
+    /// package change while it runs fails it, as nothing is then accepted.
     #[test]
     #[ignore = "subscribes to and lists the calling account's packages, unelevated and unpackaged only"]
     fn own_unpackaged_process_is_checked_against_one_real_pass() {
@@ -1095,6 +1097,8 @@ mod tests {
             let origin = Instant::now();
             let exe = std::env::current_exe().expect("this executable's path");
             let file = exe.file_name().expect("its name");
+            let own = process::id();
+            let cancelled = || false;
             let mut rows = Vec::new();
             let mut answers = Vec::new();
             let outcome = run(
@@ -1105,21 +1109,31 @@ mod tests {
                     pass_age: age,
                 },
                 &|| ticks(origin.elapsed()),
-                &|| false,
+                &cancelled,
                 |id, checked| answers.push((id, matches!(checked, Checked::NoPackage))),
                 |starts| {
-                    let report = |pid, image: &str| {
-                        let own = Path::new(image).file_name();
-                        rows.push((pid, own.is_some_and(|own| own.eq_ignore_ascii_case(file))));
-                        true
-                    };
                     let mut starts = starts.expect("a producer");
-                    starts.startup(process::id(), report, |_| true)
+                    let mut visited = None;
+                    let walked = for_each_pid(cancelled, |pid| {
+                        if pid != own {
+                            return true;
+                        }
+                        let report = |pid, image: &str| {
+                            let name = Path::new(image).file_name();
+                            let same = name.is_some_and(|name| name.eq_ignore_ascii_case(file));
+                            rows.push((pid, same));
+                            true
+                        };
+                        visited = Some(starts.startup(pid, report, |_| true));
+                        false
+                    });
+                    walked.map(|()| visited)
                 },
                 || (),
             );
-            assert_eq!(rows, [(process::id(), true)]);
-            let visited = outcome.listing;
+            let visited = outcome.listing.expect("a list of process IDs");
+            let visited = visited.expect("this process in that list");
+            assert_eq!(rows, [(own, true)]);
             assert!(visited.keep_listing && visited.written);
             assert_eq!(visited.id, Some(NonZeroU64::MIN));
             assert_eq!(
