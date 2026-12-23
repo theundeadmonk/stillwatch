@@ -38,6 +38,17 @@ pub enum Event {
     /// A request to reconsider the current state. It may be early, late or
     /// repeated.
     Wake,
+    /// The work behind the waiting demands was abandoned or expired. This
+    /// drops both demands of a pair, even if only one job expired. The
+    /// surviving job was already counted and must not count again. Cooldown
+    /// and failure history stay. Repeating it is harmless, but its sample
+    /// still counts as the last one.
+    ///
+    /// The schedule cannot see a job expire or interrupt an attempt. The owner
+    /// discards before it offers a new demand or acts on an old wake, and
+    /// separately cancels that wake and releases its jobs. If its account or
+    /// subscription ended or is in doubt, it must use [`Schedule::stop`].
+    Discard,
 }
 
 /// The current tick and this lifetime's cumulative change count. Neither may
@@ -157,11 +168,11 @@ impl Schedule {
     }
 
     /// Takes one step at `sample`, calling `attempt` at most once and only
-    /// when a refresh is due. `sample` is read for this step, even for a
-    /// demand observed earlier, whose own time could precede the last sample.
-    /// `attempt` returns a sample from its completion. A missing or invalid
-    /// sample, or a tick that does not fit in a `u64`, stops the schedule, as
-    /// does a panic in `attempt`.
+    /// when a refresh is due, never for a discard. `sample` is read for this
+    /// step, even for a demand observed earlier, whose own time could precede
+    /// the last sample. `attempt` returns a sample from its completion. A
+    /// missing or invalid sample, or a tick that does not fit in a `u64`,
+    /// stops the schedule, as does a panic in `attempt`.
     pub fn step(
         &mut self,
         event: Event,
@@ -195,6 +206,8 @@ impl Schedule {
             state => state,
         };
         match (state, event) {
+            // Before the due check, which could make or rearm the attempt.
+            (_, Event::Discard) => Some(State::Empty),
             (State::Empty, Event::Demand) => Some(State::Interested {
                 until: tick.checked_add(self.policy.pair)?,
             }),
@@ -324,7 +337,7 @@ mod tests {
 
     /// Shows it stays stopped, starting with a wake any live schedule accepts.
     fn assert_stopped(schedule: &mut Schedule) {
-        for event in [Wake, Demand] {
+        for event in [Wake, Demand, Discard] {
             let sample = at(u64::MAX, u64::MAX - 1);
             assert_eq!(rest(schedule, event, sample), Stopped);
         }
@@ -664,12 +677,58 @@ mod tests {
             at(210, u64::MAX),
         ];
         for sample in samples {
-            for event in [Demand, Wake] {
+            for event in [Demand, Wake, Discard] {
                 for mut schedule in resting() {
                     assert_eq!(rest(&mut schedule, event, sample), Stopped);
                     assert_stopped(&mut schedule);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_discard_drops_every_waiting_demand() {
+        // For the batch: early, due, due after a change, then expired.
+        for (tick, changes) in [(200, 5), (210, 5), (230, 6), (250, 5)] {
+            for mut schedule in resting() {
+                assert_eq!(rest(&mut schedule, Discard, at(tick, changes)), Idle);
+                // An old wake finds nothing, and only a new pair schedules.
+                assert_eq!(rest(&mut schedule, Wake, at(tick + 10, changes)), Idle);
+                assert_eq!(pair(&mut schedule, tick + 10, changes), WakeAt(tick + 20));
+            }
+        }
+    }
+
+    #[test]
+    fn a_discard_keeps_the_cooldown_and_failure_history() {
+        let end = at(500, 0);
+        for demands in 0..=2 {
+            let mut schedule = initial(POLICY, end, end, Outcome::Failure);
+            for _ in 0..demands {
+                rest(&mut schedule, Demand, at(501, 0));
+            }
+            assert_eq!(rest(&mut schedule, Discard, at(505, 0)), Idle);
+            // The quiet interval alone would give 515.
+            assert_eq!(pair(&mut schedule, 505, 0), WakeAt(520));
+            let end = at(520, 0);
+            assert_eq!(
+                attempt(&mut schedule, Wake, end, end, Outcome::Failure),
+                Idle
+            );
+            // A forgotten first failure would give 540.
+            assert_eq!(pair(&mut schedule, 520, 0), WakeAt(560));
+        }
+    }
+
+    #[test]
+    fn steps_after_a_discard_cannot_precede_it() {
+        // Neither sample precedes the first discard, only the repeated one.
+        for sample in [at(209, 6), at(210, 5)] {
+            let [.., mut schedule] = resting();
+            assert_eq!(rest(&mut schedule, Discard, at(205, 5)), Idle);
+            assert_eq!(rest(&mut schedule, Discard, at(210, 6)), Idle);
+            assert_eq!(rest(&mut schedule, Demand, sample), Stopped);
+            assert_stopped(&mut schedule);
         }
     }
 
