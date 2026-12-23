@@ -260,11 +260,12 @@ impl<'a> Plan<'a> {
     /// The channel closes without a notice if there is no worker, which shows
     /// before `listing` begins, or if the worker panics.
     ///
-    /// A notice may come before or after `listing` ends, and the listing thread
-    /// must not wait for it. It promises no `Outcome`, as `after_close` may
-    /// still panic. It is no proof of a complete listing, of authorization or
-    /// of overall success: even `Drained` and `Clean` may come after the run
-    /// was cancelled.
+    /// A notice may come before or after `listing` ends. Never poll or wait for
+    /// it on the listing or ETW thread. It promises no `Outcome`, as
+    /// `after_close` may still panic. It is no proof of a complete listing, of
+    /// authorization or of overall success: even `Drained` and `Clean` may come
+    /// after the run was cancelled. The receiver must check cancellation and
+    /// expiry itself.
     pub fn with_notice(self) -> (Self, Receiver<(End, Cleanup)>) {
         let (sender, receiver) = sync_channel(1);
         let notice = Some(sender);
