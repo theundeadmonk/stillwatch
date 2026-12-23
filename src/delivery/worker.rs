@@ -608,7 +608,7 @@ pub mod tests {
     /// The tick at which every test starts.
     const START: u64 = 1000;
     /// Longest wait for another thread. Only a failing test gets there.
-    const PATIENCE: Duration = Duration::from_secs(10);
+    pub const PATIENCE: Duration = Duration::from_secs(10);
 
     /// Fails instead of hanging if `test` never returns.
     pub fn bounded(test: impl FnOnce() + Send + 'static) {
