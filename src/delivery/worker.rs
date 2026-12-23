@@ -526,10 +526,11 @@ fn replace<'a, B: Backend>(
     if context.limits.tickets < 2 {
         return Err(waiting::observe(context).map_or(End::Stopped, |_| End::NoPass));
     }
-    // From a new clock sample, which also checks the run. A valid policy asks
-    // for no longer wait, so one that is too long means that something is wrong.
+    // From a new sample, after which the run must still go on. A valid policy
+    // asks for no longer wait, so one that is too long means that something is
+    // wrong.
     let remaining = |until: u64| {
-        let left = context.sample().map(|now| until.saturating_sub(now));
+        let left = waiting::observe(context).map(|now| until.saturating_sub(now.tick));
         left.filter(|&left| left <= max_wait)
             .map(Duration::from_micros)
             .ok_or(End::Stopped)
@@ -554,11 +555,8 @@ fn replace<'a, B: Backend>(
             }
             Decision::WaitUntil(until) => until,
         };
-        let left = remaining(until)?;
-        if left.is_zero() {
-            continue;
-        }
-        match receiver.recv_timeout(left) {
+        // Even with no time left, as only this shows that the input is closed.
+        match receiver.recv_timeout(remaining(until)?) {
             Ok(envelope) => {
                 job = Some(context.bind(envelope));
                 continue;
@@ -570,7 +568,10 @@ fn replace<'a, B: Backend>(
                     continue;
                 }
                 // A closed channel no longer waits, so this must.
-                thread::sleep(remaining(until)?);
+                let left = remaining(until)?;
+                if !left.is_zero() {
+                    thread::sleep(left);
+                }
             }
         }
         // Waiting again could go on forever with a clock that stands still.
@@ -1516,6 +1517,11 @@ pub mod tests {
                         5,
                         Stopped,
                     ),
+                    (
+                        vec![LOST, (Clock(Some(Qualify(3))), Defer(Box::new(Exhaust)))],
+                        5,
+                        Stopped,
+                    ),
                     // No failure or change leads to a third read.
                     (vec![LOST, (At(Reread), Refuse(Discard))], 6, ReadFailed),
                     (vec![LOST, (At(Reread), Change)], 6, ReadFailed),
@@ -1636,6 +1642,71 @@ pub mod tests {
                 let case = format!("{events:?}, {} places", limits.tickets);
                 let ended = recover(&striding(), limits, jobs, open, events);
                 assert_eq!(ended, (expected.to_vec(), end), "{case}");
+            }
+        });
+    }
+
+    /// With a closed input, the wait of the pair ends 295 ticks after the start,
+    /// or 495 if a third job was offered. With an open one it ends 10 earlier.
+    #[test]
+    fn a_due_pair_still_finds_its_input_closed_or_takes_the_next_job() {
+        const PAIRED: &[Step] = &[Read, Qualify(1), Qualify(2)];
+        const REPLACED: &[Step] = &[
+            Read,
+            Qualify(1),
+            Qualify(2),
+            Reread,
+            Check(1),
+            Validate(1),
+            Accept(1, 1),
+            Check(2),
+            Validate(2),
+            Accept(2, 2),
+        ];
+        // As the worker first asks how long the pair must wait.
+        let at = Clock(Some(Qualify(2)));
+        let events = move |ticks, changes| {
+            let mut events = vec![
+                (At(Read), Refuse(Discard)),
+                (at, Defer(Box::new(Tick(Some(START + ticks))))),
+            ];
+            if changes {
+                events.push((at, Defer(Box::new(Change))));
+            }
+            events
+        };
+        bounded(move || {
+            let last = Some(Accept(2, 2));
+            for (jobs, open, ticks, changes, expected, end) in [
+                // Just before, at and after the end of the wait.
+                (2, None, 294, true, PAIRED, End::NoPass),
+                (2, None, 295, true, PAIRED, End::NoPass),
+                (2, None, 300, true, PAIRED, End::NoPass),
+                (2, None, 300, false, REPLACED, End::Drained),
+                (2, last, 300, true, REPLACED, End::Drained),
+                // The third is released, as it is before the wait ends.
+                (3, None, 500, false, REPLACED, End::Drained),
+            ] {
+                let case = format!("{jobs} jobs, {ticks}, {changes}, open until {open:?}");
+                let ended = recover(&striding(), AGES, jobs, open, events(ticks, changes));
+                assert_eq!(ended, (expected.to_vec(), end), "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_run_that_ends_as_a_wait_is_measured_takes_no_other_job() {
+        bounded(|| {
+            for ends in [Cancel, Exhaust] {
+                let case = format!("{ends:?}");
+                let world = striding();
+                let at = Clock(Some(Qualify(2)));
+                let events = vec![(At(Read), Refuse(Discard)), (at, Defer(Box::new(ends)))];
+                let (_, end) = recover(&world, AGES, 3, None, events);
+                assert_eq!(end, End::Stopped, "{case}");
+                // The held pair goes first, and the third with the channel.
+                let closed = world.steps(|step| matches!(step, Close(..)));
+                assert_eq!(closed, [Close(1, 3), Close(2, 2), Close(3, 1)], "{case}");
             }
         });
     }
