@@ -190,7 +190,7 @@ impl<C: Cleanup> Lifecycle<C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::{
         sync::Barrier,
@@ -199,8 +199,9 @@ mod tests {
     };
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
 
+    /// Records each handle that is closed or stopped.
     #[derive(Default)]
-    struct Fake {
+    pub struct Fake {
         closed: Mutex<Vec<u64>>,
         stopped: Mutex<Vec<u64>>,
         close_status: WIN32_ERROR,
@@ -218,10 +219,10 @@ mod tests {
         }
     }
 
-    const SESSION: u64 = 7;
-    const CONSUMER: u64 = 9;
+    pub const SESSION: u64 = 7;
+    pub const CONSUMER: u64 = 9;
 
-    fn running(fake: Fake) -> Lifecycle<Fake> {
+    pub fn running(fake: Fake) -> Lifecycle<Fake> {
         let lifecycle = Lifecycle::new(fake);
         assert!(lifecycle.start(|| Ok(SESSION)).unwrap());
         assert!(lifecycle.enable(|_| Ok(())).unwrap());
@@ -229,7 +230,8 @@ mod tests {
         lifecycle
     }
 
-    fn calls(lifecycle: &Lifecycle<Fake>) -> (Vec<u64>, Vec<u64>) {
+    /// The closed consumers and the stopped sessions.
+    pub fn calls(lifecycle: &Lifecycle<Fake>) -> (Vec<u64>, Vec<u64>) {
         let fake = &lifecycle.cleanup;
         (
             fake.closed.lock().unwrap().clone(),

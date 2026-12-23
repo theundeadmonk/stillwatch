@@ -605,16 +605,14 @@ mod tests {
             },
         },
         inspect::CHECKS,
+        lifecycle::tests::{CONSUMER, Fake, SESSION, calls, running},
         pe::{le32, listed_fixture},
     };
     use std::{
         io::Cursor,
         num::NonZeroU64,
         os::windows::ffi::OsStringExt,
-        sync::{
-            atomic::{AtomicU32, Ordering::SeqCst},
-            mpsc::{channel, sync_channel},
-        },
+        sync::mpsc::{channel, sync_channel},
     };
     use windows::Win32::Foundation::ERROR_SUCCESS;
 
@@ -1379,29 +1377,10 @@ mod tests {
         });
     }
 
-    /// Counts how often the consumer was closed and the session stopped.
-    struct Counting<'a>(&'a [AtomicU32; 2]);
-
-    impl Cleanup for Counting<'_> {
-        fn close(&self, _: u64) -> WIN32_ERROR {
-            self.0[0].fetch_add(1, SeqCst);
-            ERROR_SUCCESS
-        }
-        fn stop(&self, _: u64) -> WIN32_ERROR {
-            self.0[1].fetch_add(1, SeqCst);
-            ERROR_SUCCESS
-        }
-    }
-
     #[test]
     fn a_blocked_worker_does_not_keep_the_session_alive() {
         bounded(|| {
-            let counts = <[AtomicU32; 2]>::default();
-            let calls = || counts.each_ref().map(|count| count.load(SeqCst));
-            let lifecycle = Lifecycle::new(Counting(&counts));
-            assert!(lifecycle.start(|| Ok(7)).unwrap());
-            assert_eq!(lifecycle.open(|| Ok(9)).unwrap(), Some(9));
-
+            let lifecycle = running(Fake::default());
             let session = Session(&lifecycle);
             let (arrive, arrived) = sync_channel(1);
             let (release, released) = sync_channel::<()>(1);
@@ -1428,14 +1407,14 @@ mod tests {
                 // Owns `release`, so a panic here or above frees the worker too.
                 || {
                     let ended = lifecycle.finish(|| {
-                        assert_eq!(calls(), [0, 0]);
+                        assert_eq!(calls(&lifecycle), (vec![], vec![]));
                         // As the callback does while ProcessTrace runs.
                         lifecycle.cancel();
-                        assert_eq!(calls(), [1, 0]);
+                        assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![]));
                         ERROR_SUCCESS
                     });
                     // Before the worker is released, and so before the join.
-                    assert_eq!(calls(), [1, 1]);
+                    assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![SESSION]));
                     drop(release);
                     ended
                 },
@@ -1448,7 +1427,7 @@ mod tests {
             assert_eq!(accepted, 0);
             // As at the end of `watch`.
             lifecycle.shutdown();
-            assert_eq!(calls(), [1, 1]);
+            assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![SESSION]));
             assert!(lifecycle.result().is_ok());
         });
     }
