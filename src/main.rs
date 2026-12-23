@@ -378,8 +378,9 @@ fn warn(pid: u32, path: &str, reason: Reason) {
 }
 
 /// Starts the session and consumer, reports running processes, then
-/// processes events until shutdown. Setup stops early once shutdown is
-/// requested; cleanup is left to the caller.
+/// processes events until shutdown and stops the session. Setup stops early
+/// once shutdown is requested; cleanup is then left to the caller, as it is
+/// after a setup error.
 fn listen() -> Result<()> {
     let mut name: Vec<u16> = "Stillwatch\0".encode_utf16().collect();
     let mut log = EVENT_TRACE_LOGFILEW {
@@ -448,19 +449,15 @@ fn listen() -> Result<()> {
             "Stillwatch: could not list running processes: {error}"
         );
     }
-    // Skip ProcessTrace once shutdown was requested. A request just before
-    // it closes the consumer, so its failure then counts as a clean stop.
-    if LIFECYCLE.cancelled() {
-        return Ok(());
-    }
-    let status = unsafe { ProcessTrace(&[PROCESSTRACE_HANDLE { Value: trace }], None, None) };
-    LIFECYCLE.end(status)
+    LIFECYCLE
+        .finish(|| unsafe { ProcessTrace(&[PROCESSTRACE_HANDLE { Value: trace }], None, None) })
 }
 
 fn watch() -> Result<()> {
     // The handler is registered before any session exists to clean up.
     unsafe { SetConsoleCtrlHandler(Some(interrupt), true)? };
     let result = listen();
+    // Cleans up after an early return. Otherwise nothing is left to do.
     LIFECYCLE.shutdown();
     result.and(LIFECYCLE.result())
 }
@@ -604,13 +601,19 @@ mod tests {
             Evidence, Limits, Owner, Reads, Refusal,
             worker::{
                 Backend, Cleanup as Removal, End, Plan,
-                tests::{bounded, wait},
+                tests::{PATIENCE, bounded, wait},
             },
         },
         inspect::CHECKS,
+        lifecycle::tests::{CONSUMER, Fake, SESSION, calls, running},
         pe::{le32, listed_fixture},
     };
-    use std::{io::Cursor, num::NonZeroU64, os::windows::ffi::OsStringExt, sync::mpsc::channel};
+    use std::{
+        io::Cursor,
+        num::NonZeroU64,
+        os::windows::ffi::OsStringExt,
+        sync::mpsc::{channel, sync_channel},
+    };
     use windows::Win32::Foundation::ERROR_SUCCESS;
 
     /// Cleanup that touches no real ETW session, so tests never cancel the
@@ -1192,9 +1195,9 @@ mod tests {
 
     /// Optional work that reads a real lifecycle, with a clock and a pass
     /// that never change.
-    struct Session<'a>(&'a Lifecycle<NoEtw>);
+    struct Session<'a, C>(&'a Lifecycle<C>);
 
-    impl Reads for Session<'_> {
+    impl<C: Cleanup + Sync> Reads for Session<'_, C> {
         fn tick(&self) -> Option<u64> {
             Some(1)
         }
@@ -1371,6 +1374,61 @@ mod tests {
             let out = out.into_inner();
             assert_eq!(out.iter().filter(|&&byte| byte == b'\n').count(), 3);
             assert!(out == ordinary, "the worker changed the output");
+        });
+    }
+
+    #[test]
+    fn a_blocked_worker_does_not_keep_the_session_alive() {
+        bounded(|| {
+            let lifecycle = running(Fake::default());
+            let session = Session(&lifecycle);
+            let (arrive, arrived) = sync_channel(1);
+            let (release, released) = sync_channel::<()>(1);
+            let mut accepted = 0;
+            let outcome = Plan::new(Mode::Full, LIMITS, &session).run(
+                move || {
+                    arrive.send(()).unwrap();
+                    wait(&released);
+                    Ok(Echo)
+                },
+                |_, _| accepted += 1,
+                |producer| {
+                    let visited = producer.unwrap().startup(
+                        3,
+                        |_| Some(10),
+                        |_| Some(String::new()),
+                        |_, _| true,
+                        |_| true,
+                    );
+                    assert!(visited.keep_listing && visited.written);
+                    // Unlike `wait`, this fails if the worker never got there.
+                    assert_eq!(arrived.recv_timeout(PATIENCE), Ok(()));
+                },
+                // Owns `release`, so a panic here or above frees the worker too.
+                || {
+                    let ended = lifecycle.finish(|| {
+                        assert_eq!(calls(&lifecycle), (vec![], vec![]));
+                        // As the callback does while ProcessTrace runs.
+                        lifecycle.cancel();
+                        assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![]));
+                        ERROR_SUCCESS
+                    });
+                    // Before the worker is released, and so before the join.
+                    assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![SESSION]));
+                    drop(release);
+                    ended
+                },
+            );
+            assert!(outcome.after_close.is_ok());
+            assert_eq!(
+                (outcome.end, outcome.cleanup),
+                (End::Stopped, Removal::Clean)
+            );
+            assert_eq!(accepted, 0);
+            // As at the end of `watch`.
+            lifecycle.shutdown();
+            assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![SESSION]));
+            assert!(lifecycle.result().is_ok());
         });
     }
 

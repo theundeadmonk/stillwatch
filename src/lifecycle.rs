@@ -146,10 +146,29 @@ impl<C: Cleanup> Lifecycle<C> {
         }
     }
 
+    /// Runs `process`, which must return only when `ProcessTrace` did, unless
+    /// shutdown was requested. Then shuts down, so that the session is gone
+    /// before the caller waits for anything else. Returns how processing ended;
+    /// cleanup errors are left to `result`.
+    ///
+    /// Only for the thread that opened the consumer, after its startup listing.
+    /// Never call this from the ETW callback.
+    pub fn finish(&self, process: impl FnOnce() -> WIN32_ERROR) -> Result<()> {
+        // A request just after this check closes the consumer, so the failure
+        // of `process` then counts as a clean stop.
+        let result = if self.cancelled() {
+            Ok(())
+        } else {
+            self.end(process())
+        };
+        self.shutdown();
+        result
+    }
+
     /// Interprets how `ProcessTrace` ended. A successful end without a
     /// shutdown request means the session was stopped externally: it is
     /// relinquished without stopping, since its handle may be reused.
-    pub fn end(&self, status: WIN32_ERROR) -> Result<()> {
+    fn end(&self, status: WIN32_ERROR) -> Result<()> {
         let mut session = self.lock();
         if self.cancelled() {
             // A consumer closed during or just before ProcessTrace.
@@ -171,7 +190,7 @@ impl<C: Cleanup> Lifecycle<C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::{
         sync::Barrier,
@@ -180,8 +199,9 @@ mod tests {
     };
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
 
+    /// Records each handle that is closed or stopped.
     #[derive(Default)]
-    struct Fake {
+    pub struct Fake {
         closed: Mutex<Vec<u64>>,
         stopped: Mutex<Vec<u64>>,
         close_status: WIN32_ERROR,
@@ -199,10 +219,10 @@ mod tests {
         }
     }
 
-    const SESSION: u64 = 7;
-    const CONSUMER: u64 = 9;
+    pub const SESSION: u64 = 7;
+    pub const CONSUMER: u64 = 9;
 
-    fn running(fake: Fake) -> Lifecycle<Fake> {
+    pub fn running(fake: Fake) -> Lifecycle<Fake> {
         let lifecycle = Lifecycle::new(fake);
         assert!(lifecycle.start(|| Ok(SESSION)).unwrap());
         assert!(lifecycle.enable(|_| Ok(())).unwrap());
@@ -210,7 +230,8 @@ mod tests {
         lifecycle
     }
 
-    fn calls(lifecycle: &Lifecycle<Fake>) -> (Vec<u64>, Vec<u64>) {
+    /// The closed consumers and the stopped sessions.
+    pub fn calls(lifecycle: &Lifecycle<Fake>) -> (Vec<u64>, Vec<u64>) {
         let fake = &lifecycle.cleanup;
         (
             fake.closed.lock().unwrap().clone(),
@@ -357,10 +378,18 @@ mod tests {
     }
 
     #[test]
+    fn finishing_after_a_cancel_skips_processing_and_stops_the_session() {
+        let lifecycle = running(Fake::default());
+        lifecycle.cancel();
+        assert!(lifecycle.finish(|| panic!("processed")).is_ok());
+        assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![SESSION]));
+    }
+
+    #[test]
     fn external_stop_relinquishes_the_session_without_stopping_it() {
         let lifecycle = running(Fake::default());
         assert_eq!(
-            lifecycle.end(ERROR_SUCCESS).unwrap_err().code(),
+            lifecycle.finish(|| ERROR_SUCCESS).unwrap_err().code(),
             EXTERNAL_STOP
         );
         lifecycle.shutdown();
@@ -369,11 +398,19 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_end_stops_the_session() {
-        let lifecycle = running(Fake::default());
-        assert!(lifecycle.end(ERROR_ACCESS_DENIED).is_err());
-        lifecycle.shutdown();
+    fn unexpected_end_stops_the_session_and_outranks_a_cleanup_error() {
+        let lifecycle = running(Fake {
+            stop_status: ERROR_INVALID_HANDLE,
+            ..Fake::default()
+        });
+        let ended = lifecycle.finish(|| ERROR_ACCESS_DENIED);
         assert_eq!(calls(&lifecycle), (vec![CONSUMER], vec![SESSION]));
+        assert_eq!(ended.unwrap_err().code(), ERROR_ACCESS_DENIED.to_hresult());
+        // Kept apart, for the caller to report only after a clean end.
+        assert_eq!(
+            lifecycle.result().unwrap_err().code(),
+            ERROR_INVALID_HANDLE.to_hresult()
+        );
     }
 
     #[test]
