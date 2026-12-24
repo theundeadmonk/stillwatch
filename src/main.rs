@@ -10,7 +10,8 @@ mod inspect;
 mod inspection_worker;
 mod lifecycle;
 mod native;
-/// Holds one existing lock file for its owner, also test-only.
+/// Holds one existing lock file for its owner once its folder and the file
+/// pass their checks, also test-only.
 #[cfg(test)]
 mod owner_lock;
 /// Limits how long one supplied list may answer matches, also test-only.
@@ -34,8 +35,8 @@ mod permissions;
 mod processes;
 mod registry;
 mod tree;
-/// Checks the owner and rules of a data folder, data file or owner lock, also
-/// test-only.
+/// Checks the owner and rules of a data folder, a data file, the owner lock or
+/// the lock's own folder, also test-only.
 #[cfg(test)]
 mod writer_directory;
 /// Checks this process's token against one service profile, also test-only.

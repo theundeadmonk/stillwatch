@@ -3,13 +3,26 @@
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
 //! nothing in the monitor takes this lock.
 //!
-//! The caller must already trust and pin the parent, a private folder on a
-//! local NTFS disk whose own parents are protected and which is separate from
-//! the replaceable data. It must know from elsewhere which file the lock is and
-//! which service it is for, and must check separately that it runs as that
-//! service: the file's rules do not show who is asking. None of that is checked
-//! here. In particular, file IDs can be reused, so a match does not prove who
-//! made the file.
+//! The lock has a folder of its own on a local NTFS disk, separate from the
+//! replaceable data. The folder's owner and rules are checked before the file is
+//! opened, but not where the folder is. The caller must know from elsewhere
+//! which folder and file these are and which service they are for, and must
+//! check separately that it runs as that service: the rules do not show who is
+//! asking. File IDs can be reused, so a match does not prove who made the file.
+//!
+//! Holding the folder does not pin its name. In a test on Windows, an
+//! administrator could rename a folder held only for its attributes and
+//! permissions, even though that handle did not share deleting. The folder
+//! stays in place only if its own parents are protected and SYSTEM and
+//! Administrators, setup included, are trusted not to move it while it is in
+//! use. The file is therefore opened relative to the held folder, which must
+//! not be opened again by path. This is meant for the lock's folder alone, not
+//! for a data folder or for files that SQLite opens by path.
+//!
+//! The folder's rules do not let the service pass through it. Opening the file
+//! relies on the service's token having `SeChangeNotifyPrivilege` enabled, which
+//! is neither checked nor enabled here. Without it the lock is unavailable, and
+//! no other access is tried.
 //!
 //! The lock only coordinates owners that all take it through this module. On
 //! the Windows builds tested, while one holds it, another that also asks to
@@ -18,11 +31,12 @@
 //! nothing: others that share reading could still open the file's data. Its
 //! attributes can still be read.
 //!
-//! What is checked about the file held true at some moment while the lock was
-//! being taken. The file information and the permissions are read separately,
-//! so they may describe different moments. Holding the lock gives no permission
-//! to open, change, report or delete anything. A missing lock is never created,
-//! and a refusal must never lead to replacing, repairing or deleting one.
+//! What is checked about the folder and the file held true at some moment while
+//! the lock was being taken. The attributes or file information and the
+//! permissions of each are read separately, so they may describe different
+//! moments. Holding the lock gives no permission to open, change, report or
+//! delete anything. A missing lock is never created, and a refusal must never
+//! lead to replacing, repairing or deleting a lock or its folder.
 
 use crate::{
     candidates::MARKED,
@@ -43,10 +57,12 @@ const NAME: &str = "owner.lock";
 /// Why the lock was not taken. Nothing is held then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// Some handle, not necessarily another owner's, conflicts with this one.
+    /// The folder passed its check, but some handle to the file, not necessarily
+    /// another owner's, conflicts with this one.
     Busy,
-    /// Anything else: missing, not the expected file, without the expected
-    /// owner and rules, or not confirmed.
+    /// Anything else: the folder or file is missing, not the expected one,
+    /// without the expected owner and rules, or not confirmed. If the folder is
+    /// refused, the file is not tried, so it may also be busy.
     Unavailable,
 }
 
@@ -59,11 +75,16 @@ pub struct OwnerLock<'p> {
 
 impl<'p> OwnerLock<'p> {
     /// Tries once to take the lock in `parent`, which must be the file with
-    /// index `id` on the volume with serial number `volume`, and must have the
-    /// owner and rules of the lock for the service with SID `S-1-5-80-` and then
-    /// `service`. All three must come from a trusted source independent of the
-    /// file. Does not wait for another holder, though the calls to Windows can
-    /// still block.
+    /// index `id` on the volume with serial number `volume`. The folder and the
+    /// file must each have the owner and rules proposed for the service with SID
+    /// `S-1-5-80-` and then `service`. All three must come from a trusted source
+    /// independent of the folder and file. Does not wait for another holder,
+    /// though the calls to Windows can still block.
+    ///
+    /// `parent` must be a synchronous handle with `FILE_READ_ATTRIBUTES`,
+    /// `READ_CONTROL` and `SYNCHRONIZE`, opened unfollowed and with cloud
+    /// placeholders exposed. The caller must have established independently that
+    /// it is the expected folder. It stays borrowed until the lock is dropped.
     pub fn acquire(
         parent: BorrowedHandle<'p>,
         volume: u32,
@@ -72,6 +93,10 @@ impl<'p> OwnerLock<'p> {
     ) -> Result<Self, Refusal> {
         // Covers the open and every check, and ends before this returns.
         let exposed = Exposure::new().ok_or(Refusal::Unavailable)?;
+        // Comes first, so that nothing in an unsuitable folder is opened.
+        if !writer_directory::matches_lock_parent(parent, service) {
+            return Err(Refusal::Unavailable);
+        }
         let file = open_expected(&exposed, parent, volume, id)?;
         if !writer_directory::matches_owner_lock(file.as_handle(), service) {
             return Err(Refusal::Unavailable);
@@ -83,8 +108,9 @@ impl<'p> OwnerLock<'p> {
     }
 }
 
-/// Opens the lock file, requesting zero sharing, and checks everything but its
-/// owner and rules. The handle alone is therefore not the lock.
+/// Opens the lock file, requesting zero sharing, and checks everything about it
+/// but its owner and rules, and nothing about `parent`. The handle alone is
+/// therefore not the lock.
 fn open_expected(
     _exposed: &Exposure,
     parent: BorrowedHandle<'_>,
@@ -207,13 +233,15 @@ mod tests {
             (identity.volume, identity.id)
         }
 
-        /// Opens and checks the lock file apart from its owner and rules,
-        /// which only an administrator could set up as expected.
+        /// Opens and checks the lock file apart from its owner and rules and
+        /// those of the folder, which only an administrator could set up as
+        /// expected.
         fn open(&self, (volume, id): (u32, u64)) -> Result<OwnedHandle, Refusal> {
             let exposed = Exposure::new().unwrap();
             open_expected(&exposed, self.parent.as_handle(), volume, id)
         }
 
+        /// Always refused, as an ordinary folder does not suit the lock.
         fn acquire(&self, (volume, id): (u32, u64)) -> Result<OwnerLock<'_>, Refusal> {
             OwnerLock::acquire(self.parent.as_handle(), volume, id, &SERVICE)
         }
@@ -245,7 +273,7 @@ mod tests {
         };
         for _ in 0..2 {
             let held = fixture.open(identity).unwrap();
-            assert_eq!(fixture.acquire(identity).err(), Some(Refusal::Busy));
+            assert_eq!(fixture.open(identity).err(), Some(Refusal::Busy));
             for (read, write) in [(true, false), (false, true), (true, true)] {
                 for share in [0, 7] {
                     let error = open(read, write, share)
@@ -264,6 +292,20 @@ mod tests {
         assert!(fixture.open(identity).is_ok());
     }
 
+    /// The busy file shows that the folder is refused before the file is tried.
+    #[test]
+    fn refuses_an_ordinary_parent_even_if_the_lock_is_busy() {
+        let fixture = Fixture::new("parent");
+        let identity = fixture.create();
+        let held = fixture.open(identity).unwrap();
+        assert_eq!(fixture.open(identity).err(), Some(Refusal::Busy));
+        assert_eq!(fixture.acquire(identity).err(), Some(Refusal::Unavailable));
+        drop(held);
+        assert_eq!(fixture.acquire(identity).err(), Some(Refusal::Unavailable));
+        // Nothing was kept open or changed.
+        assert!(fixture.open(identity).is_ok());
+    }
+
     /// The file is as expected apart from its owner and rules, which can be read
     /// through the same handle.
     #[test]
@@ -272,7 +314,7 @@ mod tests {
         let identity = fixture.create();
         // Asks only for the size, so it always fails: for want of space if the
         // handle may read permissions, and otherwise for want of access.
-        let size_error = |file: OwnedHandle| {
+        let size_error = |file: &OwnedHandle| {
             let mut bytes = 0;
             // The size is a live local, no buffer is passed, and the handle is
             // open.
@@ -288,13 +330,14 @@ mod tests {
             read.unwrap_err().code()
         };
         let data = native::open(Some(fixture.parent.as_handle()), NAME, Open::Data).unwrap();
-        assert_eq!(size_error(data), ERROR_ACCESS_DENIED.to_hresult());
+        assert_eq!(size_error(&data), ERROR_ACCESS_DENIED.to_hresult());
+        drop(data);
         let file = fixture.open(identity).unwrap();
-        assert_eq!(size_error(file), ERROR_INSUFFICIENT_BUFFER.to_hresult());
-
-        assert_eq!(fixture.acquire(identity).err(), Some(Refusal::Unavailable));
-        // Nothing was kept open or changed.
-        assert!(fixture.open(identity).is_ok());
+        assert_eq!(size_error(&file), ERROR_INSUFFICIENT_BUFFER.to_hresult());
+        assert!(!writer_directory::matches_owner_lock(
+            file.as_handle(),
+            &SERVICE
+        ));
     }
 
     #[test]
@@ -302,7 +345,7 @@ mod tests {
         let fixture = Fixture::new("missing");
         let identity = fixture.create();
         fs::remove_file(fixture.path(NAME)).unwrap();
-        assert_eq!(fixture.acquire(identity).err(), Some(Refusal::Unavailable));
+        assert_eq!(fixture.open(identity).err(), Some(Refusal::Unavailable));
         assert_eq!(fs::read_dir(&fixture.folder.0).unwrap().count(), 0);
     }
 
