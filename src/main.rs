@@ -34,7 +34,8 @@ mod permissions;
 mod processes;
 mod registry;
 mod tree;
-/// Checks a data folder's or file's owner and rules, also test-only.
+/// Checks the owner and rules of a data folder, data file or owner lock, also
+/// test-only.
 #[cfg(test)]
 mod writer_directory;
 /// Checks this process's token against one service profile, also test-only.
