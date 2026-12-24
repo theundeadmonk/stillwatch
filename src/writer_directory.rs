@@ -835,14 +835,18 @@ mod tests {
     const OTHER: &str = "other";
 
     /// A new folder in the temp folder that this test alone owns. Dropping it
-    /// removes the two names used here, which must be empty folders, and then
-    /// the folder itself.
+    /// removes the two names used here, which must be folders holding at most
+    /// empty ones with the same names, and then the folder itself.
     struct Folder(PathBuf);
 
     impl Drop for Folder {
         fn drop(&mut self) {
             for name in [NAME, OTHER] {
-                let _ = fs::remove_dir(self.0.join(name));
+                let path = self.0.join(name);
+                for inside in [NAME, OTHER] {
+                    let _ = fs::remove_dir(path.join(inside));
+                }
+                let _ = fs::remove_dir(path);
             }
             let removed = fs::remove_dir(&self.0);
             if !std::thread::panicking() {
@@ -1049,11 +1053,13 @@ mod tests {
         let folder = parent.folder.as_handle();
         let data = native::open(Some(folder), NAME, Open::SyncFolder).unwrap();
         let id = native::identity(data.as_handle()).unwrap().id;
+        // An open handle inside could itself keep the parent from being renamed.
+        drop(data);
         assert!(parent.hold_data(NAME, id).is_none());
         fs::rename(&inside, &moved).unwrap();
         // Refusing it did not release the parent.
         assert!(!fixture.renames());
-        drop((data, parent));
+        drop(parent);
         fs::remove_dir(&moved).unwrap();
         assert!(fixture.renames());
     }
