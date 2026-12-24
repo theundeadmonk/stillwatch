@@ -460,15 +460,13 @@ mod tests {
     #[test]
     fn every_part_of_the_profile_is_required() {
         let fits = |user: &[u32], owner: &[u32], normal: &List, restricting: &List, held, name| {
-            let [mut a, mut b, mut c] = [const { Answer::new() }; 3];
-            let units = fill_owner(&mut a, owner);
-            let owned = owned_by(&a.0[..units], name).expect("a whole owner");
-            let units = (fill(&mut b, normal), fill(&mut c, restricting));
-            let normal = groups(&b.0[..units.0]).expect("a whole list");
-            let restricting = groups(&c.0[..units.1]).expect("a whole list");
+            let (mut a, mut b) = (Answer::new(), Answer::new());
+            let units = (fill(&mut a, normal), fill(&mut b, restricting));
+            let normal = groups(&a.0[..units.0]).expect("a whole list");
+            let restricting = groups(&b.0[..units.1]).expect("a whole list");
             fits(
                 user,
-                owned,
+                is_service(owner, name),
                 &normal,
                 &restricting,
                 &[[held, 0, 3]],
@@ -523,11 +521,16 @@ mod tests {
     fn an_owner_must_lie_whole_within_the_reported_size() {
         let mut answer = Answer::new();
         let units = fill_owner(&mut answer, &service(SERVICE));
-        let read = |answer: &Answer, bytes: usize| owned_by(answer.whole(bytes as u32)?, &SERVICE);
-        assert_eq!(read(&answer, units * UNIT), Some(true));
-        for short in 0..units * UNIT {
-            assert_eq!(read(&answer, short), None, "{short} bytes");
+        assert_eq!(owned_by(&answer.0[..units], &SERVICE), Some(true));
+        for short in 0..units {
+            let owned = owned_by(&answer.0[..short], &SERVICE);
+            assert_eq!(owned, None, "{short} units");
         }
+
+        // A valid SID is still refused where the header or entries should be.
+        let at = |start| sid_at(&answer.0, answer.0[0], answer.0[1], start);
+        assert!(at(OWNER).is_some_and(|sid| sid == service(SERVICE)));
+        assert!(at(OWNER + 1).is_none());
 
         let base = answer.0.as_ptr().addr();
         for bad in [
@@ -542,14 +545,8 @@ mod tests {
             usize::MAX,
         ] {
             point(&mut answer, 0, bad);
-            assert_eq!(read(&answer, units * UNIT), None);
+            assert_eq!(owned_by(&answer.0[..units], &SERVICE), None);
         }
-
-        // A valid SID is still refused where the header or entries should be.
-        let address = (base + OWNER * UNIT) as u64;
-        let at = |start| sid_at(&answer.0, address as u32, (address >> 32) as u32, start);
-        assert!(at(OWNER).is_some_and(|sid| sid == service(SERVICE)));
-        assert!(at(OWNER + 1).is_none());
     }
 
     #[test]
