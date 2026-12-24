@@ -64,8 +64,8 @@ use windows::Win32::{
     },
 };
 
-/// The only lock file name opened.
-const NAME: &str = "owner.lock";
+/// The only lock file name opened, and the one `create_location` creates.
+pub const NAME: &str = "owner.lock";
 
 /// Which folder and file the lock is, both on one local NTFS volume.
 ///

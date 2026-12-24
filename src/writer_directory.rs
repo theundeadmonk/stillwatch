@@ -4,8 +4,9 @@
 //! and holding such a data folder and its parent in place, also together with
 //! the lock in one storage location.
 //!
-//! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
-//! nothing creates such a folder or file yet.
+//! This module is test-only. The binary declares it behind `#[cfg(test)]`. Only
+//! `create_location` creates such folders and the lock file, all new and empty,
+//! and nothing calls it outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
 //! permission to use, change, replace or delete anything, and does not show
@@ -32,6 +33,14 @@ use windows::Win32::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, GetFileInformationByHandle,
     },
 };
+
+mod setup;
+
+pub use setup::create_location;
+
+/// The names of the lock's folder and the data folder's parent in a location.
+const COORDINATION: &str = "coordination";
+const INVENTORY: &str = "inventory";
 
 /// Bytes in the only descriptor accepted for a data folder.
 const BYTES: usize = 188;
@@ -285,9 +294,6 @@ pub fn with_locked_location<R>(
     service: &[u32; 5],
     use_it: impl FnOnce(&LockedParent<'_>) -> R,
 ) -> Result<R, Refusal> {
-    const COORDINATION: &str = "coordination";
-    const INVENTORY: &str = "inventory";
-
     let ExpectedLocation {
         location_id,
         lock,
@@ -738,7 +744,7 @@ mod tests {
         },
     };
 
-    const SERVICE: [u32; 5] = [11, 22, 33, 44, 55];
+    pub const SERVICE: [u32; 5] = [11, 22, 33, 44, 55];
     const FOLDER: u32 = FILE_ATTRIBUTE_DIRECTORY.0;
     /// A made-up volume and folder on it, with both halves of the ID in use.
     const VOLUME: u32 = 7;
@@ -941,22 +947,27 @@ mod tests {
     const HELD: [Held; 2] = [Held::Parent, Held::Data];
 
     /// The name each test gives the folder to hold, and the only other one used.
-    const NAME: &str = "data";
-    const OTHER: &str = "other";
+    pub const NAME: &str = "data";
+    pub const OTHER: &str = "other";
 
     /// A new folder in the temp folder that this test alone owns. Dropping it
-    /// removes the two names used here, which must be folders holding at most
-    /// empty ones with the same names, and then the folder itself.
-    struct Folder(PathBuf);
+    /// removes the two names used here, each a file or a folder holding at most
+    /// files or empty folders with the same names, and then the folder itself.
+    pub struct Folder(pub PathBuf);
 
     impl Drop for Folder {
         fn drop(&mut self) {
+            let remove = |path: PathBuf| {
+                if fs::remove_file(&path).is_err() {
+                    let _ = fs::remove_dir(path);
+                }
+            };
             for name in [NAME, OTHER] {
                 let path = self.0.join(name);
                 for inside in [NAME, OTHER] {
-                    let _ = fs::remove_dir(path.join(inside));
+                    remove(path.join(inside));
                 }
-                let _ = fs::remove_dir(path);
+                remove(path);
             }
             let removed = fs::remove_dir(&self.0);
             if !std::thread::panicking() {
@@ -967,14 +978,14 @@ mod tests {
 
     /// The parent, held so that it cannot be renamed, is closed before the
     /// folder is removed.
-    struct Fixture {
-        parent: File,
-        folder: Folder,
+    pub struct Fixture {
+        pub parent: File,
+        pub folder: Folder,
     }
 
     impl Fixture {
         /// Expects the temp folder on a local NTFS disk.
-        fn new(label: &str) -> Self {
+        pub fn new(label: &str) -> Self {
             let id = std::process::id();
             let path = std::env::temp_dir().join(format!("stillwatch-data-folder-{id}-{label}"));
             // Fails if the name is taken, so nothing existing is adopted.
@@ -991,12 +1002,12 @@ mod tests {
             Self { parent, folder }
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub fn path(&self, name: &str) -> PathBuf {
             self.folder.0.join(name)
         }
 
         /// Creates the folder to hold and returns its volume and ID.
-        fn create(&self) -> (u32, u64) {
+        pub fn create(&self) -> (u32, u64) {
             fs::create_dir(self.path(NAME)).unwrap();
             let parent = Some(self.parent.as_handle());
             let folder = native::open(parent, NAME, Open::SyncFolder).unwrap();
@@ -1028,8 +1039,8 @@ mod tests {
             self.hold_found(held, self.look_up(NAME, identity)?, identity)
         }
 
-        /// Whether the folder can be renamed. If so, it is renamed back.
-        fn renames(&self) -> bool {
+        /// Whether it can be renamed. If so, it is renamed back.
+        pub fn renames(&self) -> bool {
             let renamed = fs::rename(self.path(NAME), self.path(OTHER)).is_ok();
             if renamed {
                 fs::rename(self.path(OTHER), self.path(NAME)).unwrap();
