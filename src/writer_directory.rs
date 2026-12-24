@@ -207,6 +207,15 @@ impl<'p> HeldDirectory<'p> {
     }
 }
 
+/// Does nothing itself: the folder's handle is closed right after, as it would
+/// be without this. Its presence makes the borrow of `parent` last until this is
+/// dropped, even at the end of a scope. Without it, the borrow could end at the
+/// last use, so a parent or lock that lent it could be released first. Leaking
+/// this, as with `mem::forget`, still ends the borrow and leaves the handle open.
+impl Drop for HeldDirectory<'_> {
+    fn drop(&mut self) {}
+}
+
 /// Which folder is held. Decides both how it is opened and what it must match.
 #[derive(Clone, Copy, Debug)]
 enum Held {
