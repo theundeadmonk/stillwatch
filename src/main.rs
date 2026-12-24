@@ -11,7 +11,7 @@ mod inspection_worker;
 mod lifecycle;
 mod native;
 /// Holds one existing lock file for its owner once its folder and the file
-/// pass their checks, also test-only.
+/// pass their checks, alone or with the data folder's parent, also test-only.
 #[cfg(test)]
 mod owner_lock;
 /// Limits how long one supplied list may answer matches, also test-only.
