@@ -207,13 +207,12 @@ fn conclude<T>(probe: impl FnOnce() -> Probe, thread: impl FnOnce() -> Result<T>
 ///
 /// As for `check`.
 unsafe fn probe(process: HANDLE) -> Probe {
-    // SAFETY: the caller keeps `process` valid, and the current process
-    // pseudo-handle always is. On success each open call stores a new
-    // handle that only `open` receives. `decide` passes only live tokens
-    // opened with TOKEN_QUERY, and `name` holds `length` units.
+    // SAFETY: the caller keeps `process` valid. On success the open call
+    // stores a new handle that only `open` receives. `decide` passes only
+    // live tokens opened with TOKEN_QUERY, and `name` holds `length` units.
     decide(
         current_thread_token,
-        || unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) },
+        current_process_token,
         || unsafe { open(|token| OpenProcessToken(process, TOKEN_QUERY, token)) },
         |token, user| unsafe { read_user(**token, user) },
         |token| {
@@ -275,6 +274,13 @@ pub(super) fn current_thread_token() -> Result<Owned<HANDLE>> {
     unsafe { open(|token| OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, false, token)) }
 }
 
+/// Opens this process's primary token.
+pub(super) fn current_process_token() -> Result<Owned<HANDLE>> {
+    // SAFETY: the pseudo-handle is always valid, and on success the call
+    // stores a new token handle that only `open` receives.
+    unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) }
+}
+
 /// Whether `probe`, an attempt to open the thread's token, shows that the
 /// thread is not impersonating. Only an explicit absence does. A token that
 /// did open is closed here.
@@ -285,10 +291,7 @@ pub(super) fn no_thread_token<T>(probe: Result<T>) -> bool {
 /// Panics unless this process is known to be unelevated. For opt-in tests
 /// that read real account data. The messages hold no Windows error text.
 pub(super) fn require_unelevated() {
-    // SAFETY: the pseudo-handle is always valid, and on success the call
-    // stores a new token handle that only `open` receives.
-    let token = unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) };
-    let Ok(token) = token else {
+    let Ok(token) = current_process_token() else {
         panic!("could not open this process's token");
     };
     let mut elevation = TOKEN_ELEVATION::default();
@@ -319,7 +322,7 @@ pub(super) fn require_unelevated() {
 /// If `query` succeeds, the handle it stores must be null,
 /// `INVALID_HANDLE_VALUE` or an open handle that `CloseHandle` may close and
 /// that nothing else owns or will close. Its ownership passes to the result.
-pub(super) unsafe fn open(query: impl FnOnce(&mut HANDLE) -> Result<()>) -> Result<Owned<HANDLE>> {
+unsafe fn open(query: impl FnOnce(&mut HANDLE) -> Result<()>) -> Result<Owned<HANDLE>> {
     let mut token = HANDLE::default();
     query(&mut token)?;
     if token.is_invalid() {

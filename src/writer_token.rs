@@ -12,7 +12,7 @@
 //! nothing read is kept.
 
 use super::package_scope::{
-    User, current_thread_token, no_thread_token, open, read_user, whole_sid,
+    User, current_process_token, current_thread_token, no_thread_token, read_user, whole_sid,
 };
 use std::mem::offset_of;
 use windows::{
@@ -21,10 +21,9 @@ use windows::{
         Security::{
             GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_CHANGE_NOTIFY_NAME,
             SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED, SID_AND_ATTRIBUTES, TOKEN_GROUPS,
-            TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenGroups, TokenPrivileges,
+            TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TokenGroups, TokenPrivileges,
             TokenRestrictedSids,
         },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
     },
     core::{PCWSTR, Result},
 };
@@ -77,10 +76,7 @@ fn unimpersonated<T>(thread: impl Fn() -> Result<T>, check: impl FnOnce() -> boo
 /// Reads and judges this process's primary token. `None` if a read failed or
 /// was not understood.
 fn sample(service: &[u32; 5]) -> Option<bool> {
-    // SAFETY: the pseudo-handle is always valid, and on success the call
-    // stores a new token handle that only `open` receives.
-    let token = unsafe { open(|token| OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token)) };
-    let token = token.ok()?;
+    let token = current_process_token().ok()?;
     let mut user = User::new();
     let [mut normal, mut restricting, mut held] = [const { Answer::new() }; 3];
     // SAFETY: the token is open with TOKEN_QUERY throughout.
@@ -144,13 +140,17 @@ fn restricts_to(groups: &[Group], service: &[u32; 5]) -> bool {
     groups.len() == 4
         && groups.iter().all(Group::active)
         && has(&|sid| matches!(nt(sid), Some([80, name @ ..]) if name == service))
-        && has(&|sid| sid == EVERYONE.map(u32::from_ne_bytes))
+        && has(&|sid| sid == EVERYONE)
         && has(&|sid| nt(sid) == Some(&[33]))
         && has(&|sid| matches!(nt(sid), Some([5, _, _])))
 }
 
 /// `S-1-1-0`, in the form `whole_sid` returns.
-const EVERYONE: [[u8; UNIT]; 3] = [[1, 1, 0, 0], [0, 0, 0, 1], [0; UNIT]];
+const EVERYONE: [u32; 3] = [
+    u32::from_ne_bytes([1, 1, 0, 0]),
+    u32::from_ne_bytes([0, 0, 0, 1]),
+    0,
+];
 
 /// The subauthorities of a whole `sid` issued by the NT authority.
 fn nt(sid: &[u32]) -> Option<&[u32]> {
@@ -272,6 +272,8 @@ mod tests {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_TOKEN};
 
     const SERVICE: [u32; 5] = [11, 22, 33, 44, 55];
+    /// Differs from `SERVICE` in the last part only.
+    const OTHER: [u32; 5] = [11, 22, 33, 44, 56];
     const TRAVERSAL: LUID = LUID {
         LowPart: 23,
         HighPart: 0,
@@ -284,17 +286,13 @@ mod tests {
         sid(&[&[80], &name[..]].concat())
     }
 
-    fn everyone() -> Vec<u32> {
-        EVERYONE.map(u32::from_ne_bytes).to_vec()
-    }
-
     /// The groups measured for the profile, without most unrelated ones.
     fn normal() -> List {
         vec![
             (service(SERVICE), 14),
             (sid(&[6]), 7),
             (sid(&[80, 0]), 7),
-            (everyone(), 7),
+            (EVERYONE.to_vec(), 7),
             (sid(&[32, 545]), 7),
         ]
     }
@@ -302,7 +300,7 @@ mod tests {
     fn restricting() -> List {
         vec![
             (service(SERVICE), 7),
-            (everyone(), 7),
+            (EVERYONE.to_vec(), 7),
             (sid(&[5, 0, 1234]), 7),
             (sid(&[33]), 7),
         ]
@@ -355,10 +353,8 @@ mod tests {
                 assert!(!judged(runs_service, &list));
             }
         }
-        let mut other = SERVICE;
-        other[4] += 1;
         let mut list = normal();
-        list[0].0 = service(other);
+        list[0].0 = service(OTHER);
         assert!(!judged(runs_service, &list));
         // The same numbers from another authority name no service.
         list[0].0 = service(SERVICE);
@@ -367,7 +363,7 @@ mod tests {
 
         // Beside the expected ones, whatever their attributes.
         for extra in [
-            service(other),
+            service(OTHER),
             sid(&[80]),
             sid(&[80, 1]),
             sid(&[80, 11, 22, 33, 44, 55, 66]),
@@ -384,10 +380,8 @@ mod tests {
     #[test]
     fn restricting_groups_must_be_exactly_the_measured_four() {
         assert!(judged(restricts_to, &restricting()));
-        let mut other = SERVICE;
-        other[4] += 1;
         let wrong = [
-            service(other),
+            service(OTHER),
             sid(&[80, 0]),
             sid(&[11]),
             sid(&[5, 1234]),
@@ -436,8 +430,6 @@ mod tests {
         let user = sid(&[19]);
         let mut authority = user.clone();
         authority[0] = u32::from_ne_bytes([1, 1, 0, 1]);
-        let mut other = SERVICE;
-        other[4] += 1;
         assert!(fits(&user, &normal(), &restricting(), 23, &SERVICE));
         for user in [sid(&[18]), sid(&[19, 19]), service(SERVICE), authority] {
             assert!(!fits(&user, &normal(), &restricting(), 23, &SERVICE));
@@ -445,7 +437,7 @@ mod tests {
         assert!(!fits(&user, &restricting(), &restricting(), 23, &SERVICE));
         assert!(!fits(&user, &normal(), &Vec::new(), 23, &SERVICE));
         assert!(!fits(&user, &normal(), &restricting(), 24, &SERVICE));
-        assert!(!fits(&user, &normal(), &restricting(), 23, &other));
+        assert!(!fits(&user, &normal(), &restricting(), 23, &OTHER));
     }
 
     #[test]
