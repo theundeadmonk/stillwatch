@@ -1,7 +1,8 @@
 //! Checking that a data folder, a data file made inside it, the data folder's
 //! parent, the owner lock or the separate folder that holds the lock has the one
 //! owner and set of access rules proposed for it and a future inventory writer,
-//! and holding such a data folder and its parent in place.
+//! and holding such a data folder and its parent in place, also together with
+//! the lock in one storage location.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
 //! nothing creates such a folder or file yet.
@@ -17,6 +18,8 @@ use crate::{
     candidates::MARKED,
     inspect,
     native::{self, Exposure, Open},
+    owner_lock::{ExpectedLock, LockedParent, Refusal},
+    permissions,
 };
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use windows::Win32::{
@@ -224,6 +227,95 @@ impl<'p> HeldDirectory<'p> {
 /// this, as with `mem::forget`, still ends the borrow and leaves the handle open.
 impl Drop for HeldDirectory<'_> {
     fn drop(&mut self) {}
+}
+
+/// Which existing folders and lock file make up one storage location, all on the
+/// volume of its lock.
+///
+/// These must come from one trusted source outside the location that says they
+/// belong together. Reading them from the location would make any one match.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedLocation {
+    /// The file ID of the location's top folder, high part first.
+    pub location_id: u64,
+    /// The volume, and the lock's folder and file.
+    pub lock: ExpectedLock,
+    /// The file ID of the data folder's parent, high part first.
+    pub inventory_id: u64,
+}
+
+/// Tries once to hold the existing storage location `name` directly in `root`,
+/// take its lock and hold its data folder's parent, then calls `use_it` with both
+/// and returns its result. Everything is released before this returns.
+///
+/// The top folder `name` must have the owner and rules that `HeldParent` requires,
+/// reused here although it holds no data folder itself. In it, `coordination`
+/// must be the lock's folder and `inventory` the data folder's parent, which
+/// `LockedParent::acquire` checks. Both are opened only in the held top folder,
+/// never by path. Nothing is created, listed, changed or repaired.
+///
+/// The caller must supply a synchronous handle to the root of the fixed local
+/// NTFS volume that Windows runs from, opened unfollowed, and must have checked
+/// its owner, rules and place. The handle must stay open and the volume mounted
+/// throughout. That it is the live volume matters: a clone or snapshot can have
+/// the same serial number and IDs. Only that `root` is on a local NTFS disk is
+/// checked here. `name` and `service` must come from the same trusted source as
+/// `expected`. Which account this process runs as is not checked.
+///
+/// `Busy` comes only from opening the lock file and does not prove that another
+/// owner has it. `Unavailable` is anything else, including all that comes before
+/// the lock, such as another handle that conflicts with holding the top folder.
+/// Neither may lead to repairing the location or using another one.
+///
+/// `use_it` must be trusted. It runs at most once, on this thread, with the lock
+/// held for as long as it takes. It cannot return the guard or a folder held
+/// through it, but leaking such a folder leaves that one held. The calls to
+/// Windows can block too.
+///
+/// The top folder and the data folder's parent keep their names meanwhile, as
+/// `HeldParent` describes. The lock's folder does not, so SYSTEM and
+/// Administrators must cooperate. As IDs can be reused, success does not show
+/// who made any of this. It does not make a whole path safe, for SQLite or
+/// anything else, and is no permission to write. The order of release is not
+/// known to hold if the process is ended.
+pub fn with_locked_location<R>(
+    root: BorrowedHandle<'_>,
+    name: &str,
+    expected: ExpectedLocation,
+    service: &[u32; 5],
+    use_it: impl FnOnce(&LockedParent<'_>) -> R,
+) -> Result<R, Refusal> {
+    const COORDINATION: &str = "coordination";
+    const INVENTORY: &str = "inventory";
+
+    let ExpectedLocation {
+        location_id,
+        lock,
+        inventory_id,
+    } = expected;
+    if !permissions::local_disk(root) || !native::ntfs(root) {
+        return Err(Refusal::Unavailable);
+    }
+    // Dropped in reverse: the data folder's parent, the lock, the lock's folder,
+    // then the top folder.
+    let location = HeldParent::hold(root, name, lock.volume, location_id, service)
+        .ok_or(Refusal::Unavailable)?;
+    let top = location.folder.as_handle();
+    let coordination = {
+        // Ends before `use_it` is called.
+        let _exposed = Exposure::new().ok_or(Refusal::Unavailable)?;
+        native::open(Some(top), COORDINATION, Open::FolderAndPermissions)
+            .map_err(|_| Refusal::Unavailable)?
+    };
+    let locked = LockedParent::acquire(
+        coordination.as_handle(),
+        lock,
+        top,
+        INVENTORY,
+        inventory_id,
+        service,
+    )?;
+    Ok(use_it(&locked))
 }
 
 /// Which folder is held. Decides both how it is opened and what it must match.
@@ -629,7 +721,6 @@ fn each_once(mut rules: &[u32], expected: &mut [&[u32]]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::permissions;
     use std::{
         fs::{self, File, OpenOptions},
         os::windows::fs::OpenOptionsExt,
@@ -1081,6 +1172,36 @@ mod tests {
         drop(parent);
         fs::remove_dir(&moved).unwrap();
         assert!(fixture.renames());
+    }
+
+    /// Stops at the ordinary or absent top folder, before anything inside it is
+    /// tried: only an administrator could set up a location that suits.
+    #[test]
+    fn an_ordinary_or_absent_location_is_refused_without_a_call() {
+        let fixture = Fixture::new("location");
+        let (volume, id) = fixture.create();
+        // Only its owner and rules are at fault.
+        assert!(fixture.hold(Held::Parent, (volume, id)).is_some());
+        let expected = ExpectedLocation {
+            location_id: id,
+            lock: ExpectedLock {
+                volume,
+                parent_id: ID,
+                file_id: ID,
+            },
+            inventory_id: ID,
+        };
+        for name in [NAME, OTHER] {
+            let mut called = false;
+            let root = fixture.parent.as_handle();
+            let used = with_locked_location(root, name, expected, &SERVICE, |_| called = true);
+            assert_eq!(used, Err(Refusal::Unavailable), "{name}");
+            assert!(!called, "{name}");
+            // Nothing was created or kept held.
+            assert_eq!(fs::read_dir(&fixture.folder.0).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(fixture.path(NAME)).unwrap().count(), 0);
+            assert!(fixture.renames(), "{name}");
+        }
     }
 
     #[test]
