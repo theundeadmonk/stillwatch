@@ -14,6 +14,8 @@ use std::{
     marker::PhantomData,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
 };
+#[cfg(test)]
+use windows::Win32::{Foundation::STATUS_INVALID_PARAMETER, Storage::FileSystem::FILE_ADD_FILE};
 use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
@@ -100,6 +102,14 @@ pub enum Open {
     /// share reading. Only for the test-only owner lock.
     #[cfg(test)]
     OwnerLock,
+    /// A folder that is already open, opened again by an empty name to hold it
+    /// in place: also allowed to add files and read the folder's permissions,
+    /// but not sharing deletion. Any other name, or no parent, is refused, as on
+    /// a file the same access bit allows writing data. The caller must have
+    /// checked that `parent` is a plain folder. Only for the test-only data
+    /// folder.
+    #[cfg(test)]
+    HoldFolder,
 }
 
 /// Opens `name` relative to `parent`, or as an absolute native name without
@@ -158,6 +168,14 @@ pub fn open(
         ),
         #[cfg(test)]
         Open::OwnerLock => (data | READ_CONTROL, FILE_SHARE_MODE(0), file),
+        #[cfg(test)]
+        Open::HoldFolder if parent.is_some() && name.is_empty() => (
+            sync | READ_CONTROL | FILE_ADD_FILE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
+        ),
+        #[cfg(test)]
+        Open::HoldFolder => return Err(STATUS_INVALID_PARAMETER),
     };
     let mut handle = HANDLE::default();
     let mut io_status = IO_STATUS_BLOCK::default();

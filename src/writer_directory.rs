@@ -1,6 +1,7 @@
 //! Checking that a data folder, a data file made inside it, the owner lock or
 //! the separate folder that holds the lock has the one owner and set of access
-//! rules proposed for it and a future inventory writer.
+//! rules proposed for it and a future inventory writer, and holding such a data
+//! folder in place.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
 //! nothing creates such a folder or file yet.
@@ -12,8 +13,12 @@
 //! never lead to replacing data: only the encodings measured on Windows are
 //! accepted, so an equivalent one may be refused. Nothing read is kept.
 
-use crate::{candidates::MARKED, native};
-use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use crate::{
+    candidates::MARKED,
+    inspect,
+    native::{self, Exposure, Open},
+};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use windows::Win32::{
     Foundation::HANDLE,
     Security::{
@@ -65,23 +70,121 @@ const HEADER: [u32; 11] = [
     5,
 ];
 
-/// Whether `handle` is a plain folder owned by Administrators whose protected
-/// rules are exactly those proposed for the data folder of the service with SID
+/// An existing data folder, held so that it stays under its name.
+///
+/// While this is held, an ordinary rename of the folder is refused, as measured
+/// on local NTFS disks: renaming needs an open that may delete, which the hold
+/// does not share. Nothing is promised about other file systems or other ways
+/// to move a folder.
+///
+/// This is not a lock. Any number of these can hold one folder at once, and
+/// others may still open it, list it and change what is in it. An open that asks
+/// to delete the folder, or does not share writing, conflicts with the hold, and
+/// one that already exists prevents it.
+///
+/// The folder, its name, owner and rules were as expected at some moment while
+/// it was being taken, not all at the same one. Nothing keeps its attributes or
+/// permissions, or anything inside it, from changing later. Someone with enough
+/// rights, perhaps the trusted service itself, might even turn it into a reparse
+/// point; whether the service could was not tested. The folders above it are not
+/// held here either. So this does not show that a path to the folder is safe to
+/// use, for SQLite or anything else, which still relies on trusted parties
+/// cooperating.
+#[must_use = "the folder is released when this is dropped"]
+pub struct HeldDirectory<'p> {
+    _folder: OwnedHandle,
+    _parent: BorrowedHandle<'p>,
+}
+
+impl<'p> HeldDirectory<'p> {
+    /// Tries once to hold the folder `name` in `parent`, which must have file ID
+    /// `id` on the volume with serial number `volume`, and the owner and rules
+    /// that `matches` requires for `service`. Nothing is created, changed or
+    /// listed. `None` gives no reason, leaves nothing held, and must never lead
+    /// to repairing or replacing the folder or to expecting another one. The
+    /// calls to Windows can block, and a refused folder may be held briefly.
+    ///
+    /// `parent` must be a synchronous handle to a protected folder on a local
+    /// NTFS disk, opened unfollowed, with cloud placeholders exposed. The caller
+    /// must have pinned it and the folders above it, for which a handle that only
+    /// reads attributes is not enough, and must keep it open while this is held.
+    /// `name`, `volume`, `id` and `service` must come from a trusted source
+    /// independent of the folder. None of this is checked, except that `name` is
+    /// a single valid one.
+    pub fn hold(
+        parent: BorrowedHandle<'p>,
+        name: &str,
+        volume: u32,
+        id: u64,
+        service: &[u32; 5],
+    ) -> Option<Self> {
+        // Covers every open and check, and ends before this returns.
+        let exposed = Exposure::new()?;
+        let found = look_up(&exposed, parent, name, volume, id)?;
+        let folder = hold_found(&exposed, found, parent, name, volume, id)?;
+        matches(folder.as_handle(), volume, id, service).then_some(Self {
+            _folder: folder,
+            _parent: parent,
+        })
+    }
+}
+
+/// Opens `name` in `parent` for its attributes only, if it is the plain folder
+/// with the usable ID `id` on `volume`. The handle does not hold it in place.
+fn look_up(
+    _exposed: &Exposure,
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    volume: u32,
+    id: u64,
+) -> Option<OwnedHandle> {
+    if !inspect::valid_name(name) {
+        return None;
+    }
+    let folder = native::open(Some(parent), name, Open::SyncFolder).ok()?;
+    let found = native::identity(folder.as_handle()).ok()?;
+    expected_folder(found, volume, id).then_some(folder)
+}
+
+/// Holds the folder that `look_up` returned as `found` for the same arguments,
+/// if it still has that name once held. Its owner and rules are not checked.
+fn hold_found(
+    exposed: &Exposure,
+    found: OwnedHandle,
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    volume: u32,
+    id: u64,
+) -> Option<OwnedHandle> {
+    // Not by name, which could by now be a file that this would open for writing.
+    let folder = native::open(Some(found.as_handle()), "", Open::HoldFolder).ok()?;
+    // The folder could be moved, and another put in its place, until it was held.
+    look_up(exposed, parent, name, volume, id)?;
+    Some(folder)
+}
+
+/// Whether `handle` is the plain folder with file ID `id` on the volume with
+/// serial number `volume`, owned by Administrators, whose protected rules are
+/// exactly those proposed for the data folder of the service with SID
 /// `S-1-5-80-` and then `service`. The owner lock's folder has other rules, which
 /// `matches_lock_parent` checks.
 ///
 /// The caller must supply a synchronous handle with `READ_CONTROL` and
 /// `FILE_READ_ATTRIBUTES` to a folder on a local NTFS disk. It must have opened
 /// the folder unfollowed, with cloud placeholders exposed, under parents it
-/// trusts, pinned it and established which folder it is. `service` must come
-/// from a trusted source independent of the folder. Of all that, only that it is
-/// an unmarked folder is checked.
-pub fn matches(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
-    let Ok(attributes) = native::attributes(handle) else {
+/// trusts, and pinned it, as `HeldDirectory` does. `volume`, `id` and `service`
+/// must come from a trusted source independent of the folder. Of all that, only
+/// the folder's attributes, volume, ID, owner and rules are checked.
+///
+/// The attributes and ID are read together, before the owner and rules, so the
+/// two reads may describe different moments, and either call can block.
+pub fn matches(handle: BorrowedHandle<'_>, volume: u32, id: u64, service: &[u32; 5]) -> bool {
+    let Ok(found) = native::identity(handle) else {
         return false;
     };
-    read_descriptor(handle)
-        .is_some_and(|(descriptor, bytes)| fits(attributes, bytes, &descriptor, service))
+    expected_folder(found, volume, id)
+        && read_descriptor(handle)
+            .is_some_and(|(descriptor, bytes)| fits(found.attributes, bytes, &descriptor, service))
 }
 
 /// Whether `handle` is a plain file with a single link, owned by the service
@@ -193,6 +296,16 @@ fn plain_folder(attributes: u32) -> bool {
     attributes & (directory | MARKED) == directory
 }
 
+/// Whether what was `found` is an unmarked folder with the usable ID `id` on
+/// `volume`.
+fn expected_folder(found: native::Identity, volume: u32, id: u64) -> bool {
+    plain_folder(found.attributes)
+        && found.volume == volume
+        && found.id == id
+        && id != 0
+        && id != u64::MAX
+}
+
 /// Whether the attributes and the descriptor, reported as `bytes` long, are
 /// those of a data folder set up for `service`.
 fn fits(attributes: u32, bytes: u32, descriptor: &[u32; UNITS], service: &[u32; 5]) -> bool {
@@ -291,12 +404,7 @@ fn parent_fits(
     id: u64,
     service: &[u32; 5],
 ) -> bool {
-    plain_folder(found.attributes)
-        && found.volume == volume
-        && found.id == id
-        && id != 0
-        && id != u64::MAX
-        && lock_fits(Lock::Folder, bytes, descriptor, service)
+    expected_folder(found, volume, id) && lock_fits(Lock::Folder, bytes, descriptor, service)
 }
 
 /// Whether the descriptor, reported as `bytes` long, is that of `lock` set up
@@ -360,14 +468,21 @@ fn each_once(mut rules: &[u32], expected: &mut [&[u32]]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::permissions;
     use std::{
-        fs::OpenOptions,
-        os::windows::{fs::OpenOptionsExt, io::AsHandle},
+        fs::{self, File, OpenOptions},
+        os::windows::fs::OpenOptionsExt,
+        path::PathBuf,
     };
-    use windows::Win32::Storage::FileSystem::{
-        DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_ARCHIVE,
-        FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, READ_CONTROL, SYNCHRONIZE,
+    use windows::Win32::{
+        Foundation::STATUS_INVALID_PARAMETER,
+        Storage::FileSystem::{
+            DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_ARCHIVE,
+            FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+            SYNCHRONIZE,
+        },
     };
 
     const SERVICE: [u32; 5] = [11, 22, 33, 44, 55];
@@ -559,7 +674,7 @@ mod tests {
             let found = native::identity(handle).unwrap();
             assert_eq!(found.attributes & (FOLDER | MARKED), FOLDER);
             assert!(![0, u64::MAX].contains(&found.id));
-            assert!(!matches(handle, &SERVICE));
+            assert!(!matches(handle, found.volume, found.id, &SERVICE));
             assert!(!matches_lock_parent(
                 handle,
                 found.volume,
@@ -567,6 +682,200 @@ mod tests {
                 &SERVICE
             ));
         }
+    }
+
+    /// The name each test gives the folder to hold, and the only other one used.
+    const NAME: &str = "data";
+    const OTHER: &str = "other";
+
+    /// A new folder in the temp folder that this test alone owns. Dropping it
+    /// removes the two names used here, which must be empty folders, and then
+    /// the folder itself.
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            for name in [NAME, OTHER] {
+                let _ = fs::remove_dir(self.0.join(name));
+            }
+            let removed = fs::remove_dir(&self.0);
+            if !std::thread::panicking() {
+                removed.expect("could not remove a fixture folder");
+            }
+        }
+    }
+
+    /// The parent, held so that it cannot be renamed, is closed before the
+    /// folder is removed.
+    struct Fixture {
+        parent: File,
+        folder: Folder,
+    }
+
+    impl Fixture {
+        /// Expects the temp folder on a local NTFS disk.
+        fn new(label: &str) -> Self {
+            let id = std::process::id();
+            let path = std::env::temp_dir().join(format!("stillwatch-data-folder-{id}-{label}"));
+            // Fails if the name is taken, so nothing existing is adopted.
+            fs::create_dir(&path).unwrap();
+            let folder = Folder(path);
+            let parent = OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                .open(&folder.0)
+                .unwrap();
+            assert!(permissions::local_disk(parent.as_handle()));
+            assert!(native::ntfs(parent.as_handle()));
+            Self { parent, folder }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.folder.0.join(name)
+        }
+
+        /// Creates the folder to hold and returns its volume and ID.
+        fn create(&self) -> (u32, u64) {
+            fs::create_dir(self.path(NAME)).unwrap();
+            let parent = Some(self.parent.as_handle());
+            let folder = native::open(parent, NAME, Open::SyncFolder).unwrap();
+            let found = native::identity(folder.as_handle()).unwrap();
+            (found.volume, found.id)
+        }
+
+        fn look_up(&self, name: &str, (volume, id): (u32, u64)) -> Option<OwnedHandle> {
+            let exposed = Exposure::new().unwrap();
+            look_up(&exposed, self.parent.as_handle(), name, volume, id)
+        }
+
+        /// Everything `HeldDirectory::hold` does after the first lookup, apart
+        /// from checking the owner and rules, which only an administrator could
+        /// set up as expected.
+        fn hold_found(&self, found: OwnedHandle, (volume, id): (u32, u64)) -> Option<OwnedHandle> {
+            let exposed = Exposure::new().unwrap();
+            let parent = self.parent.as_handle();
+            hold_found(&exposed, found, parent, NAME, volume, id)
+        }
+
+        /// Both steps with nothing in between.
+        fn hold(&self, identity: (u32, u64)) -> Option<OwnedHandle> {
+            self.hold_found(self.look_up(NAME, identity)?, identity)
+        }
+
+        /// Whether the folder can be renamed. If so, it is renamed back.
+        fn renames(&self) -> bool {
+            let renamed = fs::rename(self.path(NAME), self.path(OTHER)).is_ok();
+            if renamed {
+                fs::rename(self.path(OTHER), self.path(NAME)).unwrap();
+            }
+            renamed
+        }
+    }
+
+    #[test]
+    fn a_held_folder_cannot_be_renamed_until_every_hold_is_dropped() {
+        let fixture = Fixture::new("held");
+        let identity = fixture.create();
+        // Finding the folder is not enough to keep it in place.
+        let found = fixture.look_up(NAME, identity).unwrap();
+        assert!(fixture.renames());
+        let first = fixture.hold_found(found, identity).unwrap();
+        let second = fixture.hold(identity).unwrap();
+        for held in [first, second] {
+            assert!(!fixture.renames());
+            drop(held);
+        }
+        assert!(fixture.renames());
+    }
+
+    /// The folder found first is moved before it is held, and so is no longer the
+    /// one with that name.
+    #[test]
+    fn a_folder_moved_before_it_is_held_is_refused() {
+        let fixture = Fixture::new("moved");
+        let identity = fixture.create();
+        for replaced in [false, true] {
+            let found = fixture.look_up(NAME, identity).unwrap();
+            fs::rename(fixture.path(NAME), fixture.path(OTHER)).unwrap();
+            if replaced {
+                assert_ne!(fixture.create(), identity);
+            }
+            // Holding it still works, so only looking it up again can refuse it.
+            assert!(native::open(Some(found.as_handle()), "", Open::HoldFolder).is_ok());
+            assert!(fixture.hold_found(found, identity).is_none());
+            if replaced {
+                fs::remove_dir(fixture.path(NAME)).unwrap();
+            }
+            // It is not left held, and is accepted again once back.
+            fs::rename(fixture.path(OTHER), fixture.path(NAME)).unwrap();
+            assert!(fixture.hold(identity).is_some());
+        }
+    }
+
+    #[test]
+    fn only_the_expected_folder_is_found_and_none_is_created() {
+        let fixture = Fixture::new("found");
+        let (volume, id) = fixture.create();
+        assert!(fixture.look_up(NAME, (volume, id)).is_some());
+        for other in [(!volume, id), (volume, id ^ 1), (volume, id ^ 1 << 32)] {
+            assert!(fixture.look_up(NAME, other).is_none(), "{other:x?}");
+        }
+        // Windows would open the expected folder by either of these names.
+        let parent = native::identity(fixture.parent.as_handle()).unwrap();
+        assert!(fixture.look_up("", (parent.volume, parent.id)).is_none());
+        let trailing = format!("{NAME}\\");
+        assert!(fixture.look_up(&trailing, (volume, id)).is_none());
+        // Missing.
+        fs::remove_dir(fixture.path(NAME)).unwrap();
+        assert!(fixture.look_up(NAME, (volume, id)).is_none());
+        assert_eq!(fs::read_dir(&fixture.folder.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_conflicting_open_prevents_holding_until_closed() {
+        let fixture = Fixture::new("conflict");
+        let identity = fixture.create();
+        let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        for (access, share) in [
+            (DELETE, all),
+            (FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_DELETE),
+        ] {
+            let other = OpenOptions::new()
+                .access_mode((access | SYNCHRONIZE).0)
+                .share_mode(share.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(fixture.path(NAME))
+                .unwrap();
+            assert!(fixture.look_up(NAME, identity).is_some());
+            assert!(fixture.hold(identity).is_none(), "{access:?}");
+            drop(other);
+            assert!(fixture.hold(identity).is_some(), "{access:?}");
+        }
+    }
+
+    /// The folder is as expected apart from its owner and rules.
+    #[test]
+    fn an_ordinary_folder_is_not_held() {
+        let fixture = Fixture::new("ordinary");
+        let (volume, id) = fixture.create();
+        assert!(fixture.hold((volume, id)).is_some());
+        let parent = fixture.parent.as_handle();
+        let held = HeldDirectory::hold(parent, NAME, volume, id, &SERVICE);
+        assert!(held.is_none());
+        assert!(fixture.renames());
+    }
+
+    #[test]
+    fn a_folder_is_opened_to_hold_only_by_an_empty_name_in_a_parent() {
+        let fixture = Fixture::new("mode");
+        fixture.create();
+        let parent = Some(fixture.parent.as_handle());
+        let folder = native::open(parent, NAME, Open::SyncFolder).unwrap();
+        let open = |parent, name| native::open(parent, name, Open::HoldFolder).err();
+        assert_eq!(open(Some(folder.as_handle()), ""), None);
+        assert_eq!(open(parent, NAME), Some(STATUS_INVALID_PARAMETER));
+        assert_eq!(open(None, ""), Some(STATUS_INVALID_PARAMETER));
     }
 
     /// The SID of the service with these last parts.
