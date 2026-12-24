@@ -19,10 +19,10 @@
 //! not be opened again by path. This is meant for the lock's folder alone, not
 //! for a data folder or for files that SQLite opens by path.
 //!
-//! The folder's rules do not let the service pass through it. Opening the file
-//! relies on the service's token having `SeChangeNotifyPrivilege` enabled, which
-//! is neither checked nor enabled here. Without it the lock is unavailable, and
-//! no other access is tried.
+//! The folder's rules do not grant the service the right to pass through it. To
+//! open the file, the proposed service relies on having `SeChangeNotifyPrivilege`
+//! enabled, which is neither checked nor enabled here. If Windows denies passing
+//! through, the lock is unavailable, and no other access is tried.
 //!
 //! The lock only coordinates owners that all take it through this module. On
 //! the Windows builds tested, while one holds it, another that also asks to

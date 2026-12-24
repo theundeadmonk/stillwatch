@@ -25,7 +25,7 @@ use windows::Win32::{
     },
 };
 
-/// Bytes in the only descriptor accepted for a folder.
+/// Bytes in the only descriptor accepted for a data folder.
 const BYTES: usize = 188;
 /// The same in little-endian 32-bit units, which all its parts are aligned to.
 const UNITS: usize = BYTES / size_of::<u32>();
@@ -46,7 +46,7 @@ const SIX_PARTS: u32 = 0x0601;
 const CREATOR: u32 = 3 << 24;
 const NT: u32 = 5 << 24;
 
-/// Everything before a folder's rules.
+/// Everything before a data folder's rules.
 const HEADER: [u32; 11] = [
     // Revision 1 and control 0x9004: self-relative, with a protected DACL.
     0x9004_0001,
@@ -66,8 +66,9 @@ const HEADER: [u32; 11] = [
 ];
 
 /// Whether `handle` is a plain folder owned by Administrators whose protected
-/// rules are exactly those proposed for the service with SID `S-1-5-80-` and
-/// then `service`.
+/// rules are exactly those proposed for the data folder of the service with SID
+/// `S-1-5-80-` and then `service`. The owner lock's folder has other rules, which
+/// `matches_lock_parent` checks.
 ///
 /// The caller must supply a synchronous handle with `READ_CONTROL` and
 /// `FILE_READ_ATTRIBUTES` to a folder on a local NTFS disk. It must have opened
@@ -182,7 +183,7 @@ fn plain_folder(attributes: u32) -> bool {
 }
 
 /// Whether the attributes and the descriptor, reported as `bytes` long, are
-/// those of a folder set up for `service`.
+/// those of a data folder set up for `service`.
 fn fits(attributes: u32, bytes: u32, descriptor: &[u32; UNITS], service: &[u32; 5]) -> bool {
     plain_folder(attributes)
         && bytes as usize == BYTES
@@ -191,7 +192,7 @@ fn fits(attributes: u32, bytes: u32, descriptor: &[u32; UNITS], service: &[u32; 
             .is_some_and(|rules| only_expected(rules, service))
 }
 
-/// Whether `rules` are the five expected for a folder.
+/// Whether `rules` are the five expected for a data folder.
 fn only_expected(rules: &[u32], service: &[u32; 5]) -> bool {
     let &[a, b, c, d, e] = service;
     // Each starts with its size in bytes, inheritance flags and type, 0 to
