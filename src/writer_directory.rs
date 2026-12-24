@@ -70,15 +70,16 @@ pub fn matches(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
         return false;
     };
     let mut descriptor = [0; UNITS];
+    let size = size_of_val(&descriptor) as u32;
     let mut bytes = 0;
-    // SAFETY: `descriptor` is a live local of BYTES bytes, aligned for a
+    // SAFETY: `descriptor` is a live local of `size` bytes, aligned for a
     // self-relative descriptor, and the handle is borrowed open.
     let read = unsafe {
         GetKernelObjectSecurity(
             HANDLE(handle.as_raw_handle()),
             (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0,
             Some(PSECURITY_DESCRIPTOR(descriptor.as_mut_ptr().cast())),
-            BYTES as u32,
+            size,
             &mut bytes,
         )
     };
