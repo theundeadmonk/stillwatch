@@ -95,6 +95,10 @@ pub enum Open {
     /// as the access bit is shared with reading data: callers check the
     /// attributes before listing anything.
     Listing,
+    /// As `Data`, but no one else may open the file's data meanwhile. Only for
+    /// the test-only owner lock.
+    #[cfg(test)]
+    OwnerLock,
 }
 
 /// Opens `name` relative to `parent`, or as an absolute native name without
@@ -151,6 +155,8 @@ pub fn open(
             all,
             unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
         ),
+        #[cfg(test)]
+        Open::OwnerLock => (data, FILE_SHARE_MODE(0), file),
     };
     let mut handle = HANDLE::default();
     let mut io_status = IO_STATUS_BLOCK::default();
