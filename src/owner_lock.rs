@@ -4,11 +4,17 @@
 //! nothing in the monitor takes this lock.
 //!
 //! The lock has a folder of its own on a local NTFS disk, separate from the
-//! replaceable data. The folder's owner and rules are checked before the file is
-//! opened, but not where the folder is. The caller must know from elsewhere
-//! which folder and file these are and which service they are for, and must
-//! check separately that it runs as that service: the rules do not show who is
-//! asking. File IDs can be reused, so a match does not prove who made the file.
+//! replaceable data. Which folder it is, its owner and its rules are checked
+//! before the file is opened, but not where the folder is. The caller must know
+//! from elsewhere which folder and file these are and which service they are
+//! for, and must check separately that it runs as that service: the rules do not
+//! show who is asking.
+//!
+//! The folder and the file are told apart from others by their volume's serial
+//! number and their 64-bit file IDs, which is enough on NTFS but not on every
+//! file system. Another folder is refused even if it has the same rules and the
+//! expected file was moved into it. IDs can be reused, so a match does not prove
+//! who made the folder or file, where it is, or that it was never replaced.
 //!
 //! Holding the folder does not pin its name. In a test on Windows, an
 //! administrator could rename a folder held only for its attributes and
@@ -32,11 +38,12 @@
 //! attributes can still be read.
 //!
 //! What is checked about the folder and the file held true at some moment while
-//! the lock was being taken. The attributes or file information and the
-//! permissions of each are read separately, so they may describe different
-//! moments. Holding the lock gives no permission to open, change, report or
-//! delete anything. A missing lock is never created, and a refusal must never
-//! lead to replacing, repairing or deleting a lock or its folder.
+//! the lock was being taken. The file information and the permissions of each
+//! are read separately, so they may describe different moments. Holding the lock
+//! gives no permission to open, change, report or delete anything. A missing
+//! lock is never created. A refusal must never lead to replacing, repairing or
+//! deleting a lock or its folder, to trying again by path, or to expecting
+//! whatever is found there instead.
 
 use crate::{
     candidates::MARKED,
@@ -54,12 +61,27 @@ use windows::Win32::{
 /// The only name ever opened.
 const NAME: &str = "owner.lock";
 
+/// Which folder and file the lock is, both on one local NTFS volume.
+///
+/// These must come from a trusted source independent of the folder and file
+/// being checked. Reading them from those would make any folder and file match.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedLock {
+    /// The volume's serial number.
+    pub volume: u32,
+    /// The folder's file ID, high part first.
+    pub parent_id: u64,
+    /// The lock file's own file ID, high part first.
+    pub file_id: u64,
+}
+
 /// Why the lock was not taken. Nothing is held then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The folder passed its check, but opening the file in it was a sharing
     /// violation: some handle, not necessarily another owner's, conflicts with
-    /// this one. Which file it is and its permissions are not confirmed by then.
+    /// this one. Which file it is and its permissions are not confirmed by then,
+    /// so once it is free it may still turn out to be unavailable.
     Busy,
     /// Anything else: the folder or file is missing, not the expected one,
     /// without the expected owner and rules, or not confirmed. If the folder is
@@ -75,31 +97,34 @@ pub struct OwnerLock<'p> {
 }
 
 impl<'p> OwnerLock<'p> {
-    /// Tries once to take the lock in `parent`, which must be the file with
-    /// index `id` on the volume with serial number `volume`. The folder and the
-    /// file must each have the owner and rules proposed for the service with SID
-    /// `S-1-5-80-` and then `service`. All three must come from a trusted source
-    /// independent of the folder and file. Does not wait for another holder,
-    /// though the calls to Windows can still block.
+    /// Tries once to take the lock in `parent`. That folder and the lock file in
+    /// it must be the `expected` ones, and each must have the owner and rules
+    /// proposed for the service with SID `S-1-5-80-` and then `service`, which
+    /// must come from a trusted source as `expected` does. Does not wait for
+    /// another holder, though the calls to Windows can still block.
     ///
     /// `parent` must be a synchronous handle with `FILE_READ_ATTRIBUTES`,
-    /// `READ_CONTROL` and `SYNCHRONIZE`, opened unfollowed and with cloud
-    /// placeholders exposed. The caller must have established independently that
-    /// it is the expected folder, and must keep `parent` open until it releases
-    /// the lock.
+    /// `READ_CONTROL` and `SYNCHRONIZE` to a folder on a local NTFS disk, opened
+    /// unfollowed, with cloud placeholders exposed and under parents the caller
+    /// trusts. Of all that, only that it is an unmarked folder is checked. The
+    /// caller must keep `parent` open until it releases the lock.
     pub fn acquire(
         parent: BorrowedHandle<'p>,
-        volume: u32,
-        id: u64,
+        expected: ExpectedLock,
         service: &[u32; 5],
     ) -> Result<Self, Refusal> {
         // Covers the open and every check, and ends before this returns.
         let exposed = Exposure::new().ok_or(Refusal::Unavailable)?;
-        // Comes first, so that nothing in an unsuitable folder is opened.
-        if !writer_directory::matches_lock_parent(parent, service) {
+        let ExpectedLock {
+            volume,
+            parent_id,
+            file_id,
+        } = expected;
+        // Comes first, so that nothing in another or unsuitable folder is opened.
+        if !writer_directory::matches_lock_parent(parent, volume, parent_id, service) {
             return Err(Refusal::Unavailable);
         }
-        let file = open_expected(&exposed, parent, volume, id)?;
+        let file = open_expected(&exposed, parent, volume, file_id)?;
         if !writer_directory::matches_owner_lock(file.as_handle(), service) {
             return Err(Refusal::Unavailable);
         }
@@ -243,9 +268,18 @@ mod tests {
             open_expected(&exposed, self.parent.as_handle(), volume, id)
         }
 
-        /// Always refused, as an ordinary folder does not suit the lock.
-        fn acquire(&self, (volume, id): (u32, u64)) -> Result<OwnerLock<'_>, Refusal> {
-            OwnerLock::acquire(self.parent.as_handle(), volume, id, &SERVICE)
+        /// Always refused, as an ordinary folder does not suit the lock. The IDs
+        /// expected are the right ones, so only its owner and rules are at fault.
+        fn acquire(&self, (volume, file_id): (u32, u64)) -> Result<OwnerLock<'_>, Refusal> {
+            let parent = native::identity(self.parent.as_handle()).unwrap();
+            assert_eq!(parent.volume, volume);
+            assert!(![0, u64::MAX, file_id].contains(&parent.id));
+            let expected = ExpectedLock {
+                volume,
+                parent_id: parent.id,
+                file_id,
+            };
+            OwnerLock::acquire(self.parent.as_handle(), expected, &SERVICE)
         }
 
         /// Expects a refusal that left no handle on the lock file.
