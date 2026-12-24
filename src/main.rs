@@ -34,6 +34,9 @@ mod permissions;
 mod processes;
 mod registry;
 mod tree;
+/// Checks this process's token against one service profile, also test-only.
+#[cfg(test)]
+mod writer_token;
 
 use failures::Failures;
 use inspect::{
