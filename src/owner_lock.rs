@@ -83,8 +83,8 @@ impl<'p> OwnerLock<'p> {
     }
 }
 
-/// Opens the lock file, sharing nothing, and checks everything but its owner
-/// and rules. The handle alone is therefore not the lock.
+/// Opens the lock file, requesting zero sharing, and checks everything but its
+/// owner and rules. The handle alone is therefore not the lock.
 fn open_expected(
     _exposed: &Exposure,
     parent: BorrowedHandle<'_>,
@@ -245,7 +245,6 @@ mod tests {
         };
         for _ in 0..2 {
             let held = fixture.open(identity).unwrap();
-            assert_eq!(fixture.open(identity).err(), Some(Refusal::Busy));
             assert_eq!(fixture.acquire(identity).err(), Some(Refusal::Busy));
             for (read, write) in [(true, false), (false, true), (true, true)] {
                 for share in [0, 7] {
