@@ -106,8 +106,11 @@ impl<'p> OwnerLock<'p> {
     /// `parent` must be a synchronous handle with `FILE_READ_ATTRIBUTES`,
     /// `READ_CONTROL` and `SYNCHRONIZE` to a folder on a local NTFS disk, opened
     /// unfollowed, with cloud placeholders exposed and under parents the caller
-    /// trusts. Of all that, only that it is an unmarked folder is checked. The
-    /// caller must keep `parent` open until it releases the lock.
+    /// trusts. The caller must keep `parent` open until it releases the lock.
+    ///
+    /// The folder's attributes, volume, ID, owner and rules are checked. Its disk
+    /// and file system, how it was opened, its parents, and where `expected` and
+    /// `service` came from are not, and remain up to the caller.
     pub fn acquire(
         parent: BorrowedHandle<'p>,
         expected: ExpectedLock,

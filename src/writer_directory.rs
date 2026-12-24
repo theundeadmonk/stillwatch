@@ -130,9 +130,12 @@ pub fn matches_data_file(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool
 /// `FILE_READ_ATTRIBUTES` to a folder on a local NTFS disk. It must have opened
 /// the folder unfollowed, with cloud placeholders exposed, under parents it
 /// trusts. `volume`, `id` and `service` must come from a trusted source
-/// independent of the folder. Of all that, only that it is an unmarked folder is
-/// checked. IDs can be reused, so a match does not show where the folder is or
-/// who made it.
+/// independent of the folder.
+///
+/// The folder's attributes, volume, ID, owner and rules are checked. Its disk
+/// and file system, how it was opened, its parents, and where `volume`, `id` and
+/// `service` came from are not, and remain up to the caller. A match does not
+/// show where the folder is or, as IDs can be reused, who made it.
 ///
 /// The attributes and ID are read together, before the owner and rules, so the
 /// two reads may describe different moments, and either call can block.
