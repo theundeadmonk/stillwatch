@@ -23,7 +23,8 @@
 //! Administrators, setup included, are trusted not to move it while it is in
 //! use. The file is therefore opened relative to the held folder, which must
 //! not be opened again by path. This is meant for the lock's folder alone, not
-//! for a data folder or for files that SQLite opens by path.
+//! for files that SQLite opens by path or for a data folder, which
+//! `writer_directory::HeldDirectory` holds in another way.
 //!
 //! The folder's rules do not grant the service the right to pass through it. To
 //! open the file, the proposed service relies on having `SeChangeNotifyPrivilege`
