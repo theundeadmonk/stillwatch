@@ -30,7 +30,9 @@ mod registry;
 mod tree;
 
 use failures::Failures;
-use inspect::{Change, Failure, Inspector, Launch, Metadata, Mode, Reason, Scope, Sighting};
+use inspect::{
+    Change, Failure, FileFacts, Found, Inspector, Launch, Metadata, Mode, Reason, Scope, Sighting,
+};
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
 use permissions::{Permissions, Replacement};
 use std::{
@@ -197,7 +199,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     }
     let pid = u32::from_le_bytes(pid);
     match image_name(&image) {
-        Some(native) => report(pid, &native),
+        Some(native) => report(Route::Live, pid, &native),
         None => warn(pid, "", Reason::UnsafePath),
     }
 }
@@ -210,12 +212,39 @@ fn image_name(buffer: &[u16]) -> Option<String> {
     String::from_utf16(&buffer[..end]).ok()
 }
 
+/// What led to a report: the startup process list or a process start event.
+/// It does not say when the process started, as events buffered while the list
+/// is reported are delivered after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Startup,
+    Live,
+}
+
+/// A new or changed executable inspected in full mode, borrowed from the
+/// report under way. Text is untrusted, and `path` is not made safe to print.
+#[derive(Debug, PartialEq, Eq)]
+struct Inspected<'a> {
+    route: Route,
+    /// The resolved drive path the file was opened by, in the letter case it
+    /// was reported in. Not a canonical path.
+    path: &'a str,
+    facts: &'a FileFacts,
+    arch: Option<&'a str>,
+    /// The version details could not be read completely, so both versions are
+    /// `None`. If false, a version that is `None` is missing from the file.
+    incomplete: bool,
+    file_version: Option<&'a str>,
+    product_version: Option<&'a str>,
+}
+
 /// Prints a process if its executable is new or changed, or in paths-only
 /// mode if its path is new, or a sampled warning to stderr if it could not be
 /// checked. A printed process whose version details are incomplete is
 /// followed by a sampled diagnostic. Stops listening if stdout is closed.
-fn report(pid: u32, native: &str) {
-    deliver(&LIFECYCLE, &mut io::stdout(), pid, native);
+fn report(route: Route, pid: u32, native: &str) {
+    // Nothing takes the inspected files yet.
+    deliver_observed(&LIFECYCLE, &mut io::stdout(), route, pid, native, |_| {});
 }
 
 /// Reports through this thread's inspector to `out`, cancelling `lifecycle`
@@ -224,14 +253,28 @@ fn report(pid: u32, native: &str) {
 ///
 /// Returns whether `out` accepted a whole launch row, even if shutdown was
 /// requested meanwhile. Nothing is flushed, and a paths-only row never counts.
-fn deliver<C: Cleanup>(
+///
+/// In full mode, `observe` is offered each new or changed file inspected, once
+/// and before its row is formatted or written, unless shutdown was requested
+/// during the lookup. A failed write or later shutdown does not take the offer
+/// back, so an offer does not mean the row was written.
+///
+/// `observe` runs on the reporting thread, inside the ETW callback for live
+/// events. It must not panic, as that would cross the native callback, and must
+/// not block, do I/O or log what it is given. It cannot keep the borrowed view,
+/// only copy from it.
+fn deliver_observed<C: Cleanup>(
     lifecycle: &Lifecycle<C>,
     out: &mut impl Write,
+    route: Route,
     pid: u32,
     native: &str,
+    observe: impl FnOnce(Inspected<'_>),
 ) -> bool {
-    let found =
-        INSPECTOR.with_borrow_mut(|slot| slot.as_mut().map(|inspector| inspector.lookup(native)));
+    let found = INSPECTOR.with_borrow_mut(|slot| {
+        slot.as_mut()
+            .map(|inspector| inspector.lookup_with_facts(native))
+    });
     let Some(found) = found else {
         lifecycle.cancel();
         return false;
@@ -240,14 +283,25 @@ fn deliver<C: Cleanup>(
     if lifecycle.cancelled() {
         return false;
     }
-    let sighting = match found {
-        Ok(Some(sighting)) => sighting,
+    let Found { sighting, facts } = match found {
+        Ok(Some(found)) => found,
         Ok(None) => return false,
         Err(Failure { path, reason }) => {
             warn(pid, &path, reason);
             return false;
         }
     };
+    if let (Sighting::Launch(launch), Some(facts)) = (&sighting, &facts) {
+        observe(Inspected {
+            route,
+            path: &launch.path,
+            facts,
+            arch: launch.metadata.arch.as_deref(),
+            incomplete: launch.incomplete,
+            file_version: launch.metadata.file_version.as_deref(),
+            product_version: launch.metadata.product_version.as_deref(),
+        });
+    }
     // Never panic across the native callback if stdout is closed.
     if writeln!(out, "{}", row(pid, &sighting)).is_err() {
         lifecycle.cancel();
@@ -442,7 +496,7 @@ fn listen() -> Result<()> {
             // Shutdown may have been requested while the name was read.
             let live = !LIFECYCLE.cancelled();
             if live {
-                report(pid, native);
+                report(Route::Startup, pid, native);
             }
             live
         },
@@ -613,9 +667,10 @@ mod tests {
         pe::{le32, listed_fixture},
     };
     use std::{
+        cell::Cell,
         io::Cursor,
         num::NonZeroU64,
-        os::windows::ffi::OsStringExt,
+        os::windows::{ffi::OsStringExt, fs::MetadataExt},
         sync::mpsc::{channel, sync_channel},
     };
     use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -636,6 +691,16 @@ mod tests {
     /// Runs `test` on a new thread, with an empty inspector slot and no failures.
     fn fresh<T: Send>(test: impl FnOnce() -> T + Send) -> T {
         std::thread::scope(|scope| scope.spawn(test).join().unwrap())
+    }
+
+    /// `deliver_observed` for tests that need neither the route nor the offer.
+    fn deliver<C: Cleanup>(
+        lifecycle: &Lifecycle<C>,
+        out: &mut impl Write,
+        pid: u32,
+        native: &str,
+    ) -> bool {
+        deliver_observed(lifecycle, out, Route::Live, pid, native, |_| {})
     }
 
     /// Output that is always closed.
@@ -1200,6 +1265,218 @@ mod tests {
             let summary = summary().unwrap();
             assert!(summary.contains("incomplete version checks"), "{summary}");
             assert!(summary.ends_with(" = 2.\n"), "{summary}");
+        });
+    }
+
+    /// Reports `path`, a new or changed x64 file with the given completeness,
+    /// file version and product version. Returns the facts offered, which must
+    /// match the file on disk, and the row.
+    fn offered(
+        route: Route,
+        path: &str,
+        (incomplete, file_version, product_version): (bool, Option<&str>, Option<&str>),
+    ) -> (FileFacts, String) {
+        let lifecycle = Lifecycle::new(NoEtw);
+        let mut out = Vec::new();
+        let mut offer = None;
+        let written = deliver_observed(&lifecycle, &mut out, route, 3, path, |seen| {
+            let expected = Inspected {
+                route,
+                path,
+                facts: seen.facts,
+                arch: Some("x64"),
+                incomplete,
+                file_version,
+                product_version,
+            };
+            assert_eq!(seen, expected);
+            offer = Some(*seen.facts);
+        });
+        assert!(written && !lifecycle.cancelled());
+        let facts = offer.unwrap();
+        let disk = std::fs::metadata(path).unwrap();
+        assert_eq!(
+            (facts.size, facts.created, facts.modified),
+            (
+                disk.file_size(),
+                disk.creation_time(),
+                disk.last_write_time()
+            )
+        );
+        (facts, String::from_utf8(out).unwrap())
+    }
+
+    /// Reports `native`, which must not be offered.
+    fn unoffered(lifecycle: &Lifecycle<NoEtw>, out: &mut Vec<u8>, native: &str) -> bool {
+        deliver_observed(lifecycle, out, Route::Live, 3, native, |_| {
+            panic!("offered")
+        })
+    }
+
+    #[test]
+    fn each_new_or_changed_file_is_offered_once_with_its_route() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let folder = Fixture::new("offered");
+            let file = folder.path("a.exe");
+            let path = file.to_str().unwrap();
+            let checks = CHECKS.get();
+            std::fs::write(&file, incomplete(0)).unwrap();
+            let (listed, _) = offered(Route::Startup, path, (true, None, None));
+            // The same file started again adds nothing.
+            let mut out = Vec::new();
+            assert!(!unoffered(&Lifecycle::new(NoEtw), &mut out, path));
+            assert!(out.is_empty());
+            // Rewritten in place, it is the same file with new evidence.
+            std::fs::write(&file, incomplete(4)).unwrap();
+            let (started, _) = offered(Route::Live, path, (true, None, None));
+            assert_eq!(started.size, listed.size + 4);
+            assert_eq!(started.file, listed.file);
+            assert_eq!(CHECKS.get(), checks + 3);
+        });
+    }
+
+    #[test]
+    fn offered_paths_are_exact_and_missing_versions_are_not_incomplete() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let folder = Fixture::new("exact");
+            // A line separator and a right-to-left override, which names may
+            // hold, asked for in another case than the file has.
+            let file = folder.path("tool\u{2028}\u{202e}a.exe");
+            std::fs::write(&file, listed_fixture()).unwrap();
+            let asked = folder.path("TOOL\u{2028}\u{202e}A.Exe");
+            let asked = asked.to_str().unwrap();
+            let versions = (false, Some("1.2.3.4 (release)"), Some("1.2"));
+            let (_, row) = offered(Route::Live, asked, versions);
+            assert!(row.contains(asked));
+
+            // Without its resource directory, an image has no versions to
+            // read. Cut short, it may have had some.
+            let mut unversioned = listed_fixture();
+            let header = le32(&unversioned, 0x3c).unwrap() as usize;
+            unversioned[header + 24 + 128..][..8].fill(0);
+            for (name, image, incomplete) in [
+                ("none.exe", unversioned, false),
+                ("cut.exe", self::incomplete(0), true),
+            ] {
+                let file = folder.path(name);
+                std::fs::write(&file, image).unwrap();
+                let path = file.to_str().unwrap();
+                offered(Route::Startup, path, (incomplete, None, None));
+            }
+        });
+    }
+
+    #[test]
+    fn only_full_mode_launches_are_offered() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        // Without an inspector.
+        fresh(|| {
+            let lifecycle = Lifecycle::new(NoEtw);
+            assert!(!unoffered(&lifecycle, &mut Vec::new(), exe));
+            assert!(lifecycle.cancelled());
+        });
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let mut out = Vec::new();
+            // A failed inspection and a refused name.
+            for native in [&missing().0, "C:\\a.exe:stream"] {
+                assert!(!unoffered(&lifecycle, &mut out, native));
+            }
+            // An unchanged repeat.
+            assert!(deliver(&lifecycle, &mut Vec::new(), 3, exe));
+            assert!(!unoffered(&lifecycle, &mut out, exe));
+            assert!(out.is_empty() && !lifecycle.cancelled());
+        });
+        // A first launch looked up once shutdown was requested.
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            lifecycle.cancel();
+            let checks = CHECKS.get();
+            let mut out = Vec::new();
+            assert!(!unoffered(&lifecycle, &mut out, exe));
+            assert!(out.is_empty());
+            assert_eq!(CHECKS.get(), checks + 1);
+        });
+        // The other modes still write their row.
+        for (mode, launch) in [
+            (Mode::PathsOnly, false),
+            (Mode::FilePermissions, true),
+            (Mode::Permissions, true),
+        ] {
+            fresh(|| {
+                assert!(install(Inspector::new(mode)));
+                let mut out = Vec::new();
+                let written = unoffered(&Lifecycle::new(NoEtw), &mut out, exe);
+                assert_eq!(written, launch, "{mode:?}");
+                assert!(out.ends_with(b"\n"), "{mode:?}");
+            });
+        }
+    }
+
+    /// Output that fails the test if it is used before the one offer.
+    struct AfterOffer<'a, W> {
+        offers: &'a Cell<u32>,
+        writes: u32,
+        out: W,
+    }
+
+    impl<W: Write> Write for AfterOffer<'_, W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert_eq!(self.offers.get(), 1);
+            self.writes += 1;
+            self.out.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.out.flush()
+        }
+    }
+
+    #[test]
+    fn a_launch_is_offered_before_its_row_whatever_the_output_does() {
+        /// Reports a first launch. Returns whether its row was written and
+        /// whether listening was cancelled.
+        fn first(lifecycle: &Lifecycle<NoEtw>, out: impl Write) -> (bool, bool) {
+            assert!(install(Inspector::new(Mode::Full)));
+            let exe = std::env::current_exe().unwrap();
+            let exe = exe.to_str().unwrap();
+            let offers = Cell::new(0);
+            let mut out = AfterOffer {
+                offers: &offers,
+                writes: 0,
+                out,
+            };
+            let written = deliver_observed(lifecycle, &mut out, Route::Live, 3, exe, |_| {
+                offers.set(offers.get() + 1);
+            });
+            assert!(out.writes > 0);
+            assert_eq!(offers.get(), 1);
+            (written, lifecycle.cancelled())
+        }
+        let row = fresh(|| {
+            let mut row = Vec::new();
+            assert_eq!(first(&Lifecycle::new(NoEtw), &mut row), (true, false));
+            row
+        });
+        fresh(|| assert_eq!(first(&Lifecycle::new(NoEtw), Closed), (false, true)));
+        // Room for nothing, a part, and all but the final line break.
+        for room in [0, 3, row.len() - 1] {
+            fresh(|| {
+                let mut short = vec![0; room];
+                let out = Cursor::new(&mut short[..]);
+                assert_eq!(first(&Lifecycle::new(NoEtw), out), (false, true));
+                assert!(short == row[..room]);
+            });
+        }
+        fresh(|| {
+            let lifecycle = Lifecycle::new(NoEtw);
+            let mut out = Cancelling(&lifecycle, Vec::new());
+            assert_eq!(first(&lifecycle, &mut out), (true, true));
+            assert!(out.1 == row);
         });
     }
 

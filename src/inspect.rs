@@ -764,6 +764,30 @@ impl Stamp {
     }
 }
 
+/// What a file's own handle showed when a full-mode inspection read it. Values
+/// are as Windows reported them, not proof of the content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileFacts {
+    pub size: u64,
+    /// Creation and last write times, in 100 ns units since 1601 (UTC).
+    pub created: u64,
+    pub modified: u64,
+    /// Volume serial number and file ID, which only identify a file together.
+    /// `None` if they could not be read.
+    pub file: Option<(u64, [u8; 16])>,
+}
+
+impl FileFacts {
+    fn of(stamp: &Stamp) -> Self {
+        Self {
+            size: stamp.size,
+            created: stamp.created,
+            modified: stamp.modified,
+            file: stamp.file,
+        }
+    }
+}
+
 /// Returns the volume serial number and 128-bit file ID of an open file.
 fn file_id(handle: HANDLE) -> Option<(u64, [u8; 16])> {
     let mut info = FILE_ID_INFO::default();
@@ -1028,6 +1052,14 @@ pub enum Sighting {
     Path { path: String, cached: bool },
 }
 
+/// A sighting, with the facts of the file inspected for it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Found {
+    pub sighting: Sighting,
+    /// Set for every launch in full mode, and never in another mode.
+    pub facts: Option<FileFacts>,
+}
+
 /// Resolves ETW image names and reports new and changed local executables,
 /// or in paths-only mode their first resolved paths.
 pub struct Inspector {
@@ -1062,7 +1094,7 @@ impl Inspector {
     /// repeats and for images that are not on a local disk, or why a local
     /// image name could not be checked. Every mode applies the same name and
     /// drive checks; only paths-only mode then opens nothing on the path.
-    pub fn lookup(&mut self, native: &str) -> Result<Option<Sighting>, Failure> {
+    pub fn lookup_with_facts(&mut self, native: &str) -> Result<Option<Found>, Failure> {
         let mut resolved = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, and a moved one on a
         // lookup after its letter was found remapped, at most every few seconds.
@@ -1100,16 +1132,19 @@ impl Inspector {
                 if found.as_ref().is_some_and(|found| paths.filled_by(found)) {
                     warn_full();
                 }
-                return Ok(found);
+                return Ok(found.map(|sighting| Found {
+                    sighting,
+                    facts: None,
+                }));
             }
         };
         let checked = check(&target, inventory, assess);
         let path = target.path;
         let (
             Observation {
+                stamp,
                 metadata,
                 incomplete,
-                ..
             },
             change,
             permissions,
@@ -1122,14 +1157,24 @@ impl Inspector {
         if inventory.filled_by(&change) {
             warn_full();
         }
-        Ok(Some(Sighting::Launch(Launch {
-            path,
-            metadata,
-            change,
-            incomplete,
-            permissions,
-            replacement,
-        })))
+        Ok(Some(Found {
+            sighting: Sighting::Launch(Launch {
+                path,
+                metadata,
+                change,
+                incomplete,
+                permissions,
+                replacement,
+            }),
+            facts: (assess == Assess::Off).then(|| FileFacts::of(&stamp)),
+        }))
+    }
+
+    /// `lookup_with_facts` for tests that only need the sighting.
+    #[cfg(test)]
+    pub fn lookup(&mut self, native: &str) -> Result<Option<Sighting>, Failure> {
+        let found = self.lookup_with_facts(native)?;
+        Ok(found.map(|found| found.sighting))
     }
 }
 
@@ -2981,6 +3026,73 @@ mod tests {
         assert_eq!(inventory.seen.len(), MAX_INVENTORY);
         assert!(!inventory.seen.contains_key("c:\\extra.exe"));
         assert_eq!(warnings, 1);
+    }
+
+    #[test]
+    fn file_facts_keep_every_bit_and_a_missing_id() {
+        let mut id = [0; 16];
+        (id[0], id[15]) = (1, 0xff);
+        let high = Stamp {
+            size: u64::MAX,
+            modified: u64::MAX - 1,
+            created: 1 << 63,
+            file: Some((u64::MAX - 2, id)),
+            ..stamp(1)
+        };
+        let facts = FileFacts {
+            size: u64::MAX,
+            created: 1 << 63,
+            modified: u64::MAX - 1,
+            file: Some((u64::MAX - 2, id)),
+        };
+        assert_eq!(FileFacts::of(&high), facts);
+        assert_eq!(
+            FileFacts::of(&Stamp { file: None, ..high }),
+            FileFacts {
+                file: None,
+                ..facts
+            }
+        );
+    }
+
+    #[test]
+    fn full_lookups_return_the_facts_of_the_file_inspected() {
+        let path = scratch("facts.exe");
+        let name = path.to_str().unwrap();
+        let mut inspector = Inspector::new(Mode::Full);
+        // Looks up the file, whose launch must carry the facts now on disk.
+        let check = |inspector: &mut Inspector| {
+            let found = inspector.lookup_with_facts(name).unwrap().unwrap();
+            assert_eq!(found.facts, Some(FileFacts::of(&probe(name).unwrap())));
+            (
+                found.facts.unwrap().size,
+                launched(Ok(Some(found.sighting))).change,
+            )
+        };
+        std::fs::write(&path, pe(0x8664, 0x80)).unwrap();
+        assert_eq!(check(&mut inspector), (0x86, Change::New));
+        assert_eq!(inspector.lookup_with_facts(name), Ok(None));
+        // A changed file has its own facts, not those recorded before.
+        std::fs::write(&path, pe(0x8664, 0x100)).unwrap();
+        let (size, change) = check(&mut inspector);
+        assert_eq!(size, 0x106);
+        assert!(matches!(change, Change::Changed { .. }));
+        // So has a file the full inventory does not record, every time.
+        let mut full = Inspector::new(Mode::Full);
+        let Tracking::Full { inventory, .. } = &mut full.tracking else {
+            unreachable!();
+        };
+        inventory.seen.extend((0..MAX_INVENTORY).map(|i| {
+            let seen = Seen {
+                stamp: stamp(1),
+                file_version: None,
+            };
+            (format!("c:\\tools\\{i}.exe"), seen)
+        }));
+        for _ in 0..2 {
+            assert_eq!(check(&mut full), (0x106, Change::Uncached));
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
