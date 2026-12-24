@@ -1,7 +1,7 @@
-//! Checking that a data folder, a data file made inside it, the owner lock or
-//! the separate folder that holds the lock has the one owner and set of access
-//! rules proposed for it and a future inventory writer, and holding such a data
-//! folder in place.
+//! Checking that a data folder, a data file made inside it, the data folder's
+//! parent, the owner lock or the separate folder that holds the lock has the one
+//! owner and set of access rules proposed for it and a future inventory writer,
+//! and holding such a data folder and its parent in place.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
 //! nothing creates such a folder or file yet.
@@ -37,10 +37,9 @@ const UNITS: usize = BYTES / size_of::<u32>();
 /// Bytes and units in the only descriptor accepted for a data file.
 const FILE_BYTES: usize = 164;
 const FILE_UNITS: usize = FILE_BYTES / size_of::<u32>();
-/// Bytes and units in the only descriptor accepted for the owner lock, and in
-/// the only one accepted for its folder.
-const LOCK_BYTES: usize = 128;
-const LOCK_UNITS: usize = LOCK_BYTES / size_of::<u32>();
+/// Bytes and units in the only descriptor accepted for each `Role`.
+const ROLE_BYTES: usize = 128;
+const ROLE_UNITS: usize = ROLE_BYTES / size_of::<u32>();
 
 /// The first two units of a SID hold its revision, 1, then how many parts
 /// follow, then its authority in six big-endian bytes. These are the first
@@ -70,6 +69,81 @@ const HEADER: [u32; 11] = [
     5,
 ];
 
+/// An existing folder set up as the parent of a data folder, held so that it
+/// stays under its name.
+///
+/// While this is held, an ordinary rename of the parent is refused, as measured
+/// on local NTFS disks. Nothing is promised about other file systems or other
+/// ways to move a folder. The data folder inside can still be renamed until
+/// `hold_data` holds it too.
+///
+/// This is not a lock. Any number of these can hold one folder at once. An open
+/// conflicts with the hold if it asks to delete the folder, or if it asks to
+/// list it, pass through it or add to it without sharing reading. That differs
+/// from `HeldDirectory`, which needs writing to be shared. An open that already
+/// conflicts prevents the hold.
+///
+/// The folder, its name, owner and rules were as expected at some moment while
+/// it was being taken, not all at the same one. Its attributes, permissions and
+/// contents may change later, and it may be reachable by other paths. As IDs can
+/// be reused, this does not show who made it. The folders above it are not held,
+/// so this does not show that a whole path is safe to use, for SQLite or
+/// anything else.
+#[must_use = "the folder is released when this is dropped"]
+pub struct HeldParent<'r> {
+    folder: OwnedHandle,
+    _root: BorrowedHandle<'r>,
+    volume: u32,
+    service: [u32; 5],
+}
+
+impl<'r> HeldParent<'r> {
+    /// Tries once to hold the folder `name` in `root`, which must have file ID
+    /// `id` on the volume with serial number `volume`, and the owner and rules
+    /// proposed for the parent of the data folder of the service with SID
+    /// `S-1-5-80-` and then `service`. Nothing is created, changed or listed, and
+    /// nothing inside the folder is looked up. `None` gives no reason, leaves
+    /// nothing held, and must never lead to repairing or replacing the folder or
+    /// to expecting another one. The calls to Windows can block, and a refused
+    /// folder may be held briefly.
+    ///
+    /// The caller must supply, trust and pin `root` and the folders above it just
+    /// as `HeldDirectory::hold` requires for its `parent`, from before this call
+    /// until the hold is dropped. `name`, `volume`, `id` and `service` must come
+    /// from a trusted source independent of the folder. None of that is checked,
+    /// nor whether this process may pass through the folders or is the only one
+    /// using them.
+    pub fn hold(
+        root: BorrowedHandle<'r>,
+        name: &str,
+        volume: u32,
+        id: u64,
+        service: &[u32; 5],
+    ) -> Option<Self> {
+        let folder = hold_expected(Held::Parent, root, name, volume, id, service)?;
+        Some(Self {
+            folder,
+            _root: root,
+            volume,
+            service: *service,
+        })
+    }
+
+    /// Tries once to hold the data folder `name` in this one, as
+    /// `HeldDirectory::hold` does, for the same volume and service. `name` and
+    /// the folder's file ID `id` must come from a trusted source independent of
+    /// both folders. This parent stays held at least as long as the result.
+    pub fn hold_data(&self, name: &str, id: u64) -> Option<HeldDirectory<'_>> {
+        HeldDirectory::hold(
+            self.folder.as_handle(),
+            name,
+            self.volume,
+            id,
+            &self.service,
+        )
+    }
+}
+
 /// An existing data folder, held so that it stays under its name.
 ///
 /// While this is held, an ordinary rename of the folder is refused, as measured
@@ -89,9 +163,9 @@ const HEADER: [u32; 11] = [
 /// permissions, or anything inside it, from changing later. Someone with enough
 /// rights, perhaps the trusted service itself, might even turn it into a reparse
 /// point; whether the service could was not tested. The folders above it are not
-/// held here either. So this does not show that a path to the folder is safe to
-/// use, for SQLite or anything else, which still relies on trusted parties
-/// cooperating.
+/// held here either, though `HeldParent` can hold the nearest. So this does not
+/// show that a path to the folder is safe to use, for SQLite or anything else,
+/// which still relies on trusted parties cooperating.
 #[must_use = "the folder is released when this is dropped"]
 pub struct HeldDirectory<'p> {
     _folder: OwnedHandle,
@@ -125,15 +199,53 @@ impl<'p> HeldDirectory<'p> {
         id: u64,
         service: &[u32; 5],
     ) -> Option<Self> {
-        // Covers every open and check, and ends before this returns.
-        let exposed = Exposure::new()?;
-        let found = look_up(&exposed, parent, name, volume, id)?;
-        let folder = hold_found(&exposed, found, parent, name, volume, id)?;
-        matches(folder.as_handle(), volume, id, service).then_some(Self {
+        let folder = hold_expected(Held::Data, parent, name, volume, id, service)?;
+        Some(Self {
             _folder: folder,
             _parent: parent,
         })
     }
+}
+
+/// Which folder is held. Decides both how it is opened and what it must match.
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    /// The parent of the data folder.
+    Parent,
+    /// The data folder.
+    Data,
+}
+
+impl Held {
+    /// Asks for a right that the folder's rules give the service.
+    fn mode(self) -> Open {
+        match self {
+            Held::Parent => Open::HoldParent,
+            Held::Data => Open::HoldFolder,
+        }
+    }
+}
+
+/// Holds the folder `name` in `parent` if it is the expected one, still has that
+/// name once held, and has the owner and rules that `held` requires.
+fn hold_expected(
+    held: Held,
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    volume: u32,
+    id: u64,
+    service: &[u32; 5],
+) -> Option<OwnedHandle> {
+    // Covers every open and check, and ends before this returns.
+    let exposed = Exposure::new()?;
+    let found = look_up(&exposed, parent, name, volume, id)?;
+    let folder = hold_found(&exposed, held, found, parent, name, volume, id)?;
+    let handle = folder.as_handle();
+    let matched = match held {
+        Held::Parent => matches_parent(Role::DataParent, handle, volume, id, service),
+        Held::Data => matches(handle, volume, id, service),
+    };
+    matched.then_some(folder)
 }
 
 /// Opens `name` in `parent` for its attributes only, if it is the plain folder
@@ -157,14 +269,16 @@ fn look_up(
 /// if it still has that name once held. Its owner and rules are not checked.
 fn hold_found(
     exposed: &Exposure,
+    held: Held,
     found: OwnedHandle,
     parent: BorrowedHandle<'_>,
     name: &str,
     volume: u32,
     id: u64,
 ) -> Option<OwnedHandle> {
-    // Not by name, which could by now be a file that this would open for writing.
-    let folder = native::open(Some(found.as_handle()), "", Open::HoldFolder).ok()?;
+    // Not by name, which could by now be a file that this would open for writing
+    // or executing.
+    let folder = native::open(Some(found.as_handle()), "", held.mode()).ok()?;
     // The folder could be moved, and another put in its place, until it was held.
     look_up(exposed, parent, name, volume, id)?;
     Some(folder)
@@ -173,8 +287,8 @@ fn hold_found(
 /// Whether `handle` is the plain folder with file ID `id` on the volume with
 /// serial number `volume`, owned by Administrators, whose protected rules are
 /// exactly those proposed for the data folder of the service with SID
-/// `S-1-5-80-` and then `service`. The owner lock's folder has other rules, which
-/// `matches_lock_parent` checks.
+/// `S-1-5-80-` and then `service`. The data folder's parent and the owner lock's
+/// folder each have other rules.
 ///
 /// The caller must supply a synchronous handle with `READ_CONTROL` and
 /// `FILE_READ_ATTRIBUTES` to a folder on a local NTFS disk. It must have opened
@@ -255,11 +369,22 @@ pub fn matches_lock_parent(
     id: u64,
     service: &[u32; 5],
 ) -> bool {
+    matches_parent(Role::LockFolder, handle, volume, id, service)
+}
+
+/// What `matches_lock_parent` describes, for the folder that `role` names.
+fn matches_parent(
+    role: Role,
+    handle: BorrowedHandle<'_>,
+    volume: u32,
+    id: u64,
+    service: &[u32; 5],
+) -> bool {
     let Ok(found) = native::identity(handle) else {
         return false;
     };
     read_descriptor(handle).is_some_and(|(descriptor, bytes)| {
-        parent_fits(found, bytes, &descriptor, volume, id, service)
+        parent_fits(role, found, bytes, &descriptor, volume, id, service)
     })
 }
 
@@ -273,7 +398,7 @@ pub fn matches_lock_parent(
 /// come from a trusted source independent of the file. The call can block.
 pub fn matches_owner_lock(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
     read_descriptor(handle)
-        .is_some_and(|(descriptor, bytes)| lock_fits(Lock::File, bytes, &descriptor, service))
+        .is_some_and(|(descriptor, bytes)| role_fits(Role::LockFile, bytes, &descriptor, service))
 }
 
 /// Reads the owner and rules of `handle`, and the size reported for them in
@@ -391,38 +516,48 @@ fn file_fits(bytes: u32, descriptor: &[u32; FILE_UNITS], service: &[u32; 5]) -> 
             .is_some_and(|rules| each_once(rules, &mut expected))
 }
 
-/// What is set up for the owner lock. Only the service's rights differ.
-#[derive(Clone, Copy, Debug)]
-enum Lock {
+/// What is set up with one rule each for SYSTEM, Administrators and the service.
+/// Only the service's rights and what is inherited differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
     /// The folder that holds the lock file.
-    Folder,
+    LockFolder,
     /// The lock file itself.
-    File,
+    LockFile,
+    /// The folder that holds the data folder.
+    DataParent,
 }
 
 /// Whether what was `found` and the descriptor, reported as `bytes` long, are
-/// those of the owner lock's folder set up for `service`, with the usable ID `id`
-/// on `volume`.
+/// those of the folder that `role` names, set up for `service`, with the usable
+/// ID `id` on `volume`.
 fn parent_fits(
+    role: Role,
     found: native::Identity,
     bytes: u32,
-    descriptor: &[u32; LOCK_UNITS],
+    descriptor: &[u32; ROLE_UNITS],
     volume: u32,
     id: u64,
     service: &[u32; 5],
 ) -> bool {
-    expected_folder(found, volume, id) && lock_fits(Lock::Folder, bytes, descriptor, service)
+    expected_folder(found, volume, id) && role_fits(role, bytes, descriptor, service)
 }
 
-/// Whether the descriptor, reported as `bytes` long, is that of `lock` set up
+/// Whether the descriptor, reported as `bytes` long, is that of `role` set up
 /// for `service`.
-fn lock_fits(lock: Lock, bytes: u32, descriptor: &[u32; LOCK_UNITS], service: &[u32; 5]) -> bool {
+fn role_fits(role: Role, bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> bool {
     let &[a, b, c, d, e] = service;
-    // Read attributes and permissions, and synchronize. The file also lets its
-    // data be read, with the bit that would allow listing on a folder.
-    let rights = match lock {
-        Lock::Folder => 0x0012_0080,
-        Lock::File => 0x0012_0081,
+    // The service may read attributes and permissions, and synchronize. The lock
+    // file also lets its data be read, with the bit that would allow listing on a
+    // folder. The data folder's parent also lets the service pass through it.
+    //
+    // Only that parent has its rules for SYSTEM and Administrators inherited, by
+    // everything, so that something made in it by mistake would have them. The
+    // data folder does not rely on this, as its own rules are protected.
+    let (flags, rights) = match role {
+        Role::LockFolder => (0, 0x0012_0080),
+        Role::LockFile => (0, 0x0012_0081),
+        Role::DataParent => (0x0300, 0x0012_00A0),
     };
     let header = [
         // Revision 1 and control 0x9004: self-relative, with a protected DACL.
@@ -441,15 +576,15 @@ fn lock_fits(lock: Lock, bytes: u32, descriptor: &[u32; LOCK_UNITS], service: &[
         0x005C_0002,
         3,
     ];
-    // Laid out as a folder's, all without flags.
+    // Laid out as a data folder's.
     let mut expected: [&[u32]; 3] = [
         // SYSTEM and Administrators: full access.
-        &[0x0014_0000, 0x001F_01FF, ONE_PART, NT, 18],
-        &[0x0018_0000, 0x001F_01FF, TWO_PARTS, NT, 32, 544],
-        // The service.
+        &[0x0014_0000 | flags, 0x001F_01FF, ONE_PART, NT, 18],
+        &[0x0018_0000 | flags, 0x001F_01FF, TWO_PARTS, NT, 32, 544],
+        // The service, never inherited.
         &[0x0028_0000, rights, SIX_PARTS, NT, 80, a, b, c, d, e],
     ];
-    bytes as usize == LOCK_BYTES
+    bytes as usize == ROLE_BYTES
         && descriptor
             .strip_prefix(&header)
             .is_some_and(|rules| each_once(rules, &mut expected))
@@ -483,12 +618,13 @@ mod tests {
     };
     use windows::Win32::{
         Foundation::STATUS_INVALID_PARAMETER,
+        Security::{CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE},
         Storage::FileSystem::{
             DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_ARCHIVE,
             FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
-            SYNCHRONIZE,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+            READ_CONTROL, SYNCHRONIZE,
         },
     };
 
@@ -618,50 +754,53 @@ mod tests {
     #[test]
     fn only_an_unmarked_folder_is_accepted() {
         let (data, data_bytes) = descriptor(&rules());
-        let (parent, parent_bytes) = lock_descriptor(&lock_rules(Lock::Folder));
+        let parents = PARENTS.map(|role| (role, role_descriptor(&role_rules(role))));
         let accepted = |attributes| {
             let found = native::Identity {
                 attributes,
                 volume: VOLUME,
                 id: ID,
             };
-            [
-                fits(attributes, data_bytes, &data, &SERVICE),
-                parent_fits(found, parent_bytes, &parent, VOLUME, ID, &SERVICE),
-            ]
+            let [lock, data_parent] = parents.map(|(role, (units, bytes))| {
+                parent_fits(role, found, bytes, &units, VOLUME, ID, &SERVICE)
+            });
+            let data = fits(attributes, data_bytes, &data, &SERVICE);
+            [data, lock, data_parent]
         };
-        assert_eq!(accepted(FOLDER), [true; 2]);
-        assert_eq!(accepted(FOLDER | FILE_ATTRIBUTE_HIDDEN.0), [true; 2]);
-        assert_eq!(accepted(0), [false; 2]);
-        assert_eq!(accepted(FILE_ATTRIBUTE_ARCHIVE.0), [false; 2]);
+        assert_eq!(accepted(FOLDER), [true; 3]);
+        assert_eq!(accepted(FOLDER | FILE_ATTRIBUTE_HIDDEN.0), [true; 3]);
+        assert_eq!(accepted(0), [false; 3]);
+        assert_eq!(accepted(FILE_ATTRIBUTE_ARCHIVE.0), [false; 3]);
         for marker in (0..32).map(|bit| 1 << bit).filter(|bit| MARKED & bit != 0) {
-            assert_eq!(accepted(FOLDER | marker), [false; 2], "{marker:#x}");
+            assert_eq!(accepted(FOLDER | marker), [false; 3], "{marker:#x}");
         }
     }
 
     /// Everything else about the folder is as expected, as it would be for
     /// another folder set up for the same service.
     #[test]
-    fn only_the_expected_lock_folder_is_accepted() {
-        let (units, bytes) = lock_descriptor(&lock_rules(Lock::Folder));
-        let accepted = |(found_volume, found_id), (volume, id)| {
-            let found = native::Identity {
-                attributes: FOLDER,
-                volume: found_volume,
-                id: found_id,
+    fn only_the_expected_lock_folder_or_data_parent_is_accepted() {
+        for role in PARENTS {
+            let (units, bytes) = role_descriptor(&role_rules(role));
+            let accepted = |(found_volume, found_id), (volume, id)| {
+                let found = native::Identity {
+                    attributes: FOLDER,
+                    volume: found_volume,
+                    id: found_id,
+                };
+                parent_fits(role, found, bytes, &units, volume, id, &SERVICE)
             };
-            parent_fits(found, bytes, &units, volume, id, &SERVICE)
-        };
-        let expected = (VOLUME, ID);
-        assert!(accepted(expected, expected));
-        // The volume and each half of the ID count.
-        for other in [(VOLUME + 1, ID), (VOLUME, ID ^ 1), (VOLUME, ID ^ 1 << 32)] {
-            assert!(!accepted(other, expected), "{other:x?}");
-            assert!(accepted(other, other), "{other:x?}");
-        }
-        // Unusable IDs never match, even each other.
-        for id in [0, u64::MAX] {
-            assert!(!accepted((VOLUME, id), (VOLUME, id)), "{id:#x}");
+            let expected = (VOLUME, ID);
+            assert!(accepted(expected, expected));
+            // The volume and each half of the ID count.
+            for other in [(VOLUME + 1, ID), (VOLUME, ID ^ 1), (VOLUME, ID ^ 1 << 32)] {
+                assert!(!accepted(other, expected), "{role:?} {other:x?}");
+                assert!(accepted(other, other), "{role:?} {other:x?}");
+            }
+            // Unusable IDs never match, even each other.
+            for id in [0, u64::MAX] {
+                assert!(!accepted((VOLUME, id), (VOLUME, id)), "{role:?} {id:#x}");
+            }
         }
     }
 
@@ -682,28 +821,32 @@ mod tests {
             assert_eq!(found.attributes & (FOLDER | MARKED), FOLDER);
             assert!(![0, u64::MAX].contains(&found.id));
             assert!(!matches(handle, found.volume, found.id, &SERVICE));
-            assert!(!matches_lock_parent(
-                handle,
-                found.volume,
-                found.id,
-                &SERVICE
-            ));
+            for role in PARENTS {
+                let matched = matches_parent(role, handle, found.volume, found.id, &SERVICE);
+                assert!(!matched, "{role:?}");
+            }
         }
     }
+
+    const HELD: [Held; 2] = [Held::Parent, Held::Data];
 
     /// The name each test gives the folder to hold, and the only other one used.
     const NAME: &str = "data";
     const OTHER: &str = "other";
 
     /// A new folder in the temp folder that this test alone owns. Dropping it
-    /// removes the two names used here, which must be empty folders, and then
-    /// the folder itself.
+    /// removes the two names used here, which must be folders holding at most
+    /// empty ones with the same names, and then the folder itself.
     struct Folder(PathBuf);
 
     impl Drop for Folder {
         fn drop(&mut self) {
             for name in [NAME, OTHER] {
-                let _ = fs::remove_dir(self.0.join(name));
+                let path = self.0.join(name);
+                for inside in [NAME, OTHER] {
+                    let _ = fs::remove_dir(path.join(inside));
+                }
+                let _ = fs::remove_dir(path);
             }
             let removed = fs::remove_dir(&self.0);
             if !std::thread::panicking() {
@@ -756,18 +899,23 @@ mod tests {
             look_up(&exposed, self.parent.as_handle(), name, volume, id)
         }
 
-        /// Everything `HeldDirectory::hold` does after the first lookup, apart
-        /// from checking the owner and rules, which only an administrator could
-        /// set up as expected.
-        fn hold_found(&self, found: OwnedHandle, (volume, id): (u32, u64)) -> Option<OwnedHandle> {
+        /// Everything `hold_expected` does after the first lookup, apart from
+        /// checking the owner and rules, which only an administrator could set
+        /// up as expected.
+        fn hold_found(
+            &self,
+            held: Held,
+            found: OwnedHandle,
+            (volume, id): (u32, u64),
+        ) -> Option<OwnedHandle> {
             let exposed = Exposure::new().unwrap();
             let parent = self.parent.as_handle();
-            hold_found(&exposed, found, parent, NAME, volume, id)
+            hold_found(&exposed, held, found, parent, NAME, volume, id)
         }
 
         /// Both steps with nothing in between.
-        fn hold(&self, identity: (u32, u64)) -> Option<OwnedHandle> {
-            self.hold_found(self.look_up(NAME, identity)?, identity)
+        fn hold(&self, held: Held, identity: (u32, u64)) -> Option<OwnedHandle> {
+            self.hold_found(held, self.look_up(NAME, identity)?, identity)
         }
 
         /// Whether the folder can be renamed. If so, it is renamed back.
@@ -784,16 +932,18 @@ mod tests {
     fn a_held_folder_cannot_be_renamed_until_every_hold_is_dropped() {
         let fixture = Fixture::new("held");
         let identity = fixture.create();
-        // Finding the folder is not enough to keep it in place.
-        let found = fixture.look_up(NAME, identity).unwrap();
-        assert!(fixture.renames());
-        let first = fixture.hold_found(found, identity).unwrap();
-        let second = fixture.hold(identity).unwrap();
-        for held in [first, second] {
-            assert!(!fixture.renames());
-            drop(held);
+        for held in HELD {
+            // Finding the folder is not enough to keep it in place.
+            let found = fixture.look_up(NAME, identity).unwrap();
+            assert!(fixture.renames());
+            let first = fixture.hold_found(held, found, identity).unwrap();
+            let second = fixture.hold(held, identity).unwrap();
+            for folder in [first, second] {
+                assert!(!fixture.renames(), "{held:?}");
+                drop(folder);
+            }
+            assert!(fixture.renames(), "{held:?}");
         }
-        assert!(fixture.renames());
     }
 
     /// The folder found first is moved before it is held, and so is no longer the
@@ -802,21 +952,24 @@ mod tests {
     fn a_folder_moved_before_it_is_held_is_refused() {
         let fixture = Fixture::new("moved");
         let identity = fixture.create();
-        for replaced in [false, true] {
+        for (held, replaced) in HELD
+            .into_iter()
+            .flat_map(|held| [(held, false), (held, true)])
+        {
             let found = fixture.look_up(NAME, identity).unwrap();
             fs::rename(fixture.path(NAME), fixture.path(OTHER)).unwrap();
             if replaced {
                 assert_ne!(fixture.create(), identity);
             }
             // Holding it still works, so only looking it up again can refuse it.
-            assert!(native::open(Some(found.as_handle()), "", Open::HoldFolder).is_ok());
-            assert!(fixture.hold_found(found, identity).is_none());
+            assert!(native::open(Some(found.as_handle()), "", held.mode()).is_ok());
+            assert!(fixture.hold_found(held, found, identity).is_none());
             if replaced {
                 fs::remove_dir(fixture.path(NAME)).unwrap();
             }
             // It is not left held, and is accepted again once back.
             fs::rename(fixture.path(OTHER), fixture.path(NAME)).unwrap();
-            assert!(fixture.hold(identity).is_some());
+            assert!(fixture.hold(held, identity).is_some());
         }
     }
 
@@ -839,14 +992,20 @@ mod tests {
         assert_eq!(fs::read_dir(&fixture.folder.0).unwrap().count(), 0);
     }
 
+    /// Passing through a folder needs others to share reading, and adding files
+    /// to it needs them to share writing.
     #[test]
     fn a_conflicting_open_prevents_holding_until_closed() {
         let fixture = Fixture::new("conflict");
         let identity = fixture.create();
         let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-        for (access, share) in [
-            (DELETE, all),
-            (FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_DELETE),
+        let no_read = FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let no_write = FILE_SHARE_READ | FILE_SHARE_DELETE;
+        // Whether the parent and the data folder can be held meanwhile.
+        for (access, share, holds) in [
+            (DELETE, all, [false, false]),
+            (FILE_LIST_DIRECTORY, no_read, [false, true]),
+            (FILE_LIST_DIRECTORY, no_write, [true, false]),
         ] {
             let other = OpenOptions::new()
                 .access_mode((access | SYNCHRONIZE).0)
@@ -855,9 +1014,10 @@ mod tests {
                 .open(fixture.path(NAME))
                 .unwrap();
             assert!(fixture.look_up(NAME, identity).is_some());
-            assert!(fixture.hold(identity).is_none(), "{access:?}");
+            let held = || HELD.map(|held| fixture.hold(held, identity).is_some());
+            assert_eq!(held(), holds, "{access:?} {share:?}");
             drop(other);
-            assert!(fixture.hold(identity).is_some(), "{access:?}");
+            assert_eq!(held(), [true; 2], "{access:?} {share:?}");
         }
     }
 
@@ -866,10 +1026,41 @@ mod tests {
     fn an_ordinary_folder_is_not_held() {
         let fixture = Fixture::new("ordinary");
         let (volume, id) = fixture.create();
-        assert!(fixture.hold((volume, id)).is_some());
+        for held in HELD {
+            assert!(fixture.hold(held, (volume, id)).is_some(), "{held:?}");
+        }
         let parent = fixture.parent.as_handle();
-        let held = HeldDirectory::hold(parent, NAME, volume, id, &SERVICE);
-        assert!(held.is_none());
+        assert!(HeldDirectory::hold(parent, NAME, volume, id, &SERVICE).is_none());
+        assert!(fixture.renames());
+        assert!(HeldParent::hold(parent, NAME, volume, id, &SERVICE).is_none());
+        assert!(fixture.renames());
+    }
+
+    /// Both folders are as expected apart from their owners and rules. The parent
+    /// is held without checking its own, so that the one inside can be tried.
+    #[test]
+    fn a_held_parent_does_not_hold_the_folder_inside_it() {
+        let fixture = Fixture::new("inside");
+        let identity = fixture.create();
+        let parent = HeldParent {
+            folder: fixture.hold(Held::Parent, identity).unwrap(),
+            _root: fixture.parent.as_handle(),
+            volume: identity.0,
+            service: SERVICE,
+        };
+        let [inside, moved] = [NAME, OTHER].map(|name| fixture.path(NAME).join(name));
+        fs::create_dir(&inside).unwrap();
+        let folder = parent.folder.as_handle();
+        let data = native::open(Some(folder), NAME, Open::SyncFolder).unwrap();
+        let id = native::identity(data.as_handle()).unwrap().id;
+        // An open handle inside could itself keep the parent from being renamed.
+        drop(data);
+        assert!(parent.hold_data(NAME, id).is_none());
+        fs::rename(&inside, &moved).unwrap();
+        // Refusing it did not release the parent.
+        assert!(!fixture.renames());
+        drop(parent);
+        fs::remove_dir(&moved).unwrap();
         assert!(fixture.renames());
     }
 
@@ -879,10 +1070,12 @@ mod tests {
         fixture.create();
         let parent = Some(fixture.parent.as_handle());
         let folder = native::open(parent, NAME, Open::SyncFolder).unwrap();
-        let open = |parent, name| native::open(parent, name, Open::HoldFolder).err();
-        assert_eq!(open(Some(folder.as_handle()), ""), None);
-        assert_eq!(open(parent, NAME), Some(STATUS_INVALID_PARAMETER));
-        assert_eq!(open(None, ""), Some(STATUS_INVALID_PARAMETER));
+        for held in HELD {
+            let open = |parent, name| native::open(parent, name, held.mode()).err();
+            assert_eq!(open(Some(folder.as_handle()), ""), None);
+            assert_eq!(open(parent, NAME), Some(STATUS_INVALID_PARAMETER));
+            assert_eq!(open(None, ""), Some(STATUS_INVALID_PARAMETER));
+        }
     }
 
     /// The SID of the service with these last parts.
@@ -1021,39 +1214,51 @@ mod tests {
         }
     }
 
-    const LOCKS: [Lock; 2] = [Lock::Folder, Lock::File];
+    const ROLES: [Role; 3] = [Role::LockFolder, Role::LockFile, Role::DataParent];
+    /// Those that are folders.
+    const PARENTS: [Role; 2] = [Role::LockFolder, Role::DataParent];
 
-    /// What the service may do with the lock's folder or file.
-    fn lock_rights(lock: Lock) -> FILE_ACCESS_RIGHTS {
-        let folder = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
-        match lock {
-            Lock::Folder => folder,
-            Lock::File => folder | FILE_READ_DATA,
+    /// What the service may do with what `role` names.
+    fn role_rights(role: Role) -> FILE_ACCESS_RIGHTS {
+        let common = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+        match role {
+            Role::LockFolder => common,
+            Role::LockFile => common | FILE_READ_DATA,
+            Role::DataParent => common | FILE_TRAVERSE,
         }
     }
 
-    /// The rules proposed for the lock of `SERVICE`: SYSTEM, Administrators, the
+    /// The flags of the rules for SYSTEM and Administrators.
+    fn role_flags(role: Role) -> u8 {
+        match role {
+            Role::LockFolder | Role::LockFile => 0,
+            Role::DataParent => (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8,
+        }
+    }
+
+    /// The rules proposed for `role` and `SERVICE`: SYSTEM, Administrators, the
     /// service.
-    fn lock_rules(lock: Lock) -> [Vec<u8>; 3] {
+    fn role_rules(role: Role) -> [Vec<u8>; 3] {
+        let flags = role_flags(role);
         [
-            allow(0, FILE_ALL_ACCESS.0, &sid(5, &[18])),
-            allow(0, FILE_ALL_ACCESS.0, &sid(5, &[32, 544])),
-            allow(0, lock_rights(lock).0, &service_sid(SERVICE)),
+            allow(flags, FILE_ALL_ACCESS.0, &sid(5, &[18])),
+            allow(flags, FILE_ALL_ACCESS.0, &sid(5, &[32, 544])),
+            allow(0, role_rights(role).0, &service_sid(SERVICE)),
         ]
     }
 
-    /// The descriptor of the lock's folder or file, as `encode` returns it.
-    fn lock_descriptor(rules: &[Vec<u8>]) -> ([u32; LOCK_UNITS], u32) {
+    /// The descriptor of any role holding `rules`, as `encode` returns it.
+    fn role_descriptor(rules: &[Vec<u8>]) -> ([u32; ROLE_UNITS], u32) {
         encode(0x9004, &sid(5, &[32, 544]), rules)
     }
 
     /// Tries every choice of up to three rules in every order, under the header
     /// of a complete descriptor, so that only the rules can be refused.
     #[test]
-    fn each_lock_rule_is_needed_exactly_once_in_any_order() {
-        for lock in LOCKS {
-            let mut choices = lock_rules(lock).to_vec();
-            let (complete, bytes) = lock_descriptor(&choices);
+    fn each_role_rule_is_needed_exactly_once_in_any_order() {
+        for role in ROLES {
+            let mut choices = role_rules(role).to_vec();
+            let (complete, bytes) = role_descriptor(&choices);
             assert_eq!(bytes, 128);
             // The fourth choice leaves a rule out.
             choices.push(Vec::new());
@@ -1061,11 +1266,11 @@ mod tests {
             for number in 0..4_usize.pow(3) {
                 let mut order = [1, 4, 16].map(|place| number / place % 4);
                 let rules = order.map(|index| choices[index].clone());
-                let (mut units, _) = lock_descriptor(&rules);
+                let (mut units, _) = role_descriptor(&rules);
                 units[..11].copy_from_slice(&complete[..11]);
-                let fits = lock_fits(lock, bytes, &units, &SERVICE);
+                let fits = role_fits(role, bytes, &units, &SERVICE);
                 order.sort_unstable();
-                assert_eq!(fits, order == [0, 1, 2], "{lock:?} {number}");
+                assert_eq!(fits, order == [0, 1, 2], "{role:?} {number}");
                 accepted += usize::from(fits);
             }
             assert_eq!(accepted, 6);
@@ -1074,62 +1279,100 @@ mod tests {
 
     /// Covers every field of the owner, header and rules.
     #[test]
-    fn every_bit_of_a_lock_descriptor_counts() {
-        for lock in LOCKS {
-            let (units, bytes) = lock_descriptor(&lock_rules(lock));
-            for bit in 0..LOCK_BYTES * 8 {
+    fn every_bit_of_a_role_descriptor_counts() {
+        for role in ROLES {
+            let (units, bytes) = role_descriptor(&role_rules(role));
+            for bit in 0..ROLE_BYTES * 8 {
                 let mut changed = units;
                 changed[bit / 32] ^= 1 << (bit % 32);
                 assert!(
-                    !lock_fits(lock, bytes, &changed, &SERVICE),
-                    "{lock:?} bit {bit}"
+                    !role_fits(role, bytes, &changed, &SERVICE),
+                    "{role:?} bit {bit}"
                 );
             }
-            assert!(lock_fits(lock, bytes, &units, &SERVICE));
+            assert!(role_fits(role, bytes, &units, &SERVICE));
         }
     }
 
     #[test]
-    fn a_lock_must_be_granted_to_the_expected_service() {
-        for lock in LOCKS {
-            let (units, bytes) = lock_descriptor(&lock_rules(lock));
+    fn a_role_must_be_granted_to_the_expected_service() {
+        for role in ROLES {
+            let (units, bytes) = role_descriptor(&role_rules(role));
             for part in 0..5 {
                 let mut other = SERVICE;
                 other[part] += 1;
                 assert!(
-                    !lock_fits(lock, bytes, &units, &other),
-                    "{lock:?} part {part}"
+                    !role_fits(role, bytes, &units, &other),
+                    "{role:?} part {part}"
                 );
             }
         }
     }
 
-    /// The folder must not allow listing, nor the file lack reading. Generic
-    /// read also allows reading extended attributes, which neither needs.
     #[test]
-    fn a_lock_granting_other_rights_is_refused() {
-        for (lock, other) in [(Lock::Folder, Lock::File), (Lock::File, Lock::Folder)] {
-            for rights in [lock_rights(other), FILE_GENERIC_READ] {
-                let mut rules = lock_rules(lock);
+    fn no_role_is_accepted_as_another() {
+        for role in ROLES {
+            let (units, bytes) = role_descriptor(&role_rules(role));
+            for expected in ROLES {
+                assert_eq!(
+                    role_fits(expected, bytes, &units, &SERVICE),
+                    role == expected,
+                    "{role:?} as {expected:?}"
+                );
+            }
+        }
+    }
+
+    /// Only the service's rights are wrong. Neither folder may allow listing, nor
+    /// may the lock file lack reading. Generic read also allows reading extended
+    /// attributes, which none needs.
+    #[test]
+    fn a_role_granting_other_rights_is_refused() {
+        for role in ROLES {
+            let others = ROLES.into_iter().filter(|&other| other != role);
+            for rights in others.map(role_rights).chain([FILE_GENERIC_READ]) {
+                let mut rules = role_rules(role);
                 rules[2] = allow(0, rights.0, &service_sid(SERVICE));
-                let (units, bytes) = lock_descriptor(&rules);
+                let (units, bytes) = role_descriptor(&rules);
                 assert_eq!(bytes, 128);
                 assert!(
-                    !lock_fits(lock, bytes, &units, &SERVICE),
-                    "{lock:?} {rights:?}"
+                    !role_fits(role, bytes, &units, &SERVICE),
+                    "{role:?} {rights:?}"
+                );
+            }
+        }
+    }
+
+    /// Only what is inherited is wrong, in one rule or in both of those that
+    /// always agree. All the rights are as expected.
+    #[test]
+    fn a_role_with_other_inheritance_is_refused() {
+        let inherited = role_flags(Role::DataParent);
+        for role in ROLES {
+            for changed in [&[0][..], &[1], &[0, 1], &[2]] {
+                let mut rules = role_rules(role);
+                for &rule in changed {
+                    // The byte after the type.
+                    rules[rule][1] ^= inherited;
+                }
+                let (units, bytes) = role_descriptor(&rules);
+                assert_eq!(bytes, 128);
+                assert!(
+                    !role_fits(role, bytes, &units, &SERVICE),
+                    "{role:?} {changed:?}"
                 );
             }
         }
     }
 
     #[test]
-    fn the_size_of_a_lock_descriptor_must_be_exact() {
-        for lock in LOCKS {
-            let (units, _) = lock_descriptor(&lock_rules(lock));
+    fn the_size_of_a_role_descriptor_must_be_exact() {
+        for role in ROLES {
+            let (units, _) = role_descriptor(&role_rules(role));
             for bytes in [0, 124, 127, 129, 132, 164, u32::MAX] {
                 assert!(
-                    !lock_fits(lock, bytes, &units, &SERVICE),
-                    "{lock:?} {bytes} bytes"
+                    !role_fits(role, bytes, &units, &SERVICE),
+                    "{role:?} {bytes} bytes"
                 );
             }
         }

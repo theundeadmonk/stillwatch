@@ -15,7 +15,10 @@ use std::{
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
 };
 #[cfg(test)]
-use windows::Win32::{Foundation::STATUS_INVALID_PARAMETER, Storage::FileSystem::FILE_ADD_FILE};
+use windows::Win32::{
+    Foundation::STATUS_INVALID_PARAMETER,
+    Storage::FileSystem::{FILE_ADD_FILE, FILE_TRAVERSE},
+};
 use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
@@ -110,6 +113,11 @@ pub enum Open {
     /// folder.
     #[cfg(test)]
     HoldFolder,
+    /// As `HoldFolder`, but allowed to pass through the folder instead of adding
+    /// files, a bit that allows executing on a file. Only for the test-only
+    /// parent of the data folder.
+    #[cfg(test)]
+    HoldParent,
 }
 
 /// Opens `name` relative to `parent`, or as an absolute native name without
@@ -169,13 +177,21 @@ pub fn open(
         #[cfg(test)]
         Open::OwnerLock => (data | READ_CONTROL, FILE_SHARE_MODE(0), file),
         #[cfg(test)]
-        Open::HoldFolder if parent.is_some() && name.is_empty() => (
+        Open::HoldFolder | Open::HoldParent if parent.is_none() || !name.is_empty() => {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        #[cfg(test)]
+        Open::HoldFolder => (
             sync | READ_CONTROL | FILE_ADD_FILE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
         ),
         #[cfg(test)]
-        Open::HoldFolder => return Err(STATUS_INVALID_PARAMETER),
+        Open::HoldParent => (
+            sync | READ_CONTROL | FILE_TRAVERSE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
+        ),
     };
     let mut handle = HANDLE::default();
     let mut io_status = IO_STATUS_BLOCK::default();
