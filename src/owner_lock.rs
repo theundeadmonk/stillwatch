@@ -38,18 +38,23 @@
 //! nothing: others that share reading could still open the file's data. Its
 //! attributes can still be read.
 //!
+//! `LockedParent` takes the lock and then holds the data folder's parent, and
+//! keeps both while data folders inside are held, released and held again. The
+//! lock stays separate from the data. Owners that take only the lock are kept
+//! out too, but anything that holds the folders without it is not.
+//!
 //! What is checked about the folder and the file held true at some moment while
 //! the lock was being taken. The file information and the permissions of each
 //! are read separately, so they may describe different moments. Holding the lock
 //! gives no permission to open, change, report or delete anything. A missing
-//! lock is never created. A refusal must never lead to replacing, repairing or
-//! deleting a lock or its folder, to trying again by path, or to expecting
-//! whatever is found there instead.
+//! lock or folder is never created. A refusal must never lead to replacing,
+//! repairing or deleting a lock or a folder, to trying again by path, or to
+//! expecting whatever is found there instead.
 
 use crate::{
     candidates::MARKED,
     native::{self, Exposure, Open},
-    writer_directory,
+    writer_directory::{self, HeldDirectory, HeldParent},
 };
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use windows::Win32::{
@@ -76,17 +81,23 @@ pub struct ExpectedLock {
     pub file_id: u64,
 }
 
-/// Why the lock was not taken. Nothing is held then.
+/// Why the lock, or the lock and the data folder's parent, was not taken.
+/// Nothing is held then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The folder passed its check, but opening the file in it was a sharing
-    /// violation: some handle, not necessarily another owner's, conflicts with
-    /// this one. Which file it is and its permissions are not confirmed by then,
-    /// so once it is free it may still turn out to be unavailable.
+    /// The lock's folder passed its check, but opening the file in it was a
+    /// sharing violation: some handle, not necessarily another owner's, conflicts
+    /// with this one. Which file it is and its permissions are not confirmed by
+    /// then, so once it is free it may still turn out to be unavailable. The data
+    /// folder's parent was not examined, so it may be unavailable too.
     Busy,
-    /// Anything else: the folder or file is missing, not the expected one,
-    /// without the expected owner and rules, or not confirmed. If the folder is
-    /// refused, the file is not tried, so it may also be busy.
+    /// Anything else: the lock's folder or file is missing, not the expected
+    /// one, without the expected owner and rules, or not confirmed. If the folder
+    /// is refused, the file is not tried, so it may also be busy.
+    ///
+    /// From `LockedParent::acquire`, this can also mean that the data folder's
+    /// parent is any of these or that another handle conflicts with holding it.
+    /// The lock was then held briefly and released again before returning.
     Unavailable,
 }
 
@@ -136,6 +147,70 @@ impl<'p> OwnerLock<'p> {
             _file: file,
             _parent: parent,
         })
+    }
+}
+
+/// The held lock and, with it, the held parent of the data folder. Both are
+/// released only together, by dropping this or by the end of the process.
+///
+/// This coordinates only owners that take the same lock. It does not keep others
+/// from holding or using the folders without it, and is no permission to write.
+/// What `OwnerLock` and `HeldParent` say about their limits applies here too.
+#[must_use = "the lock and the folder are released when this is dropped"]
+pub struct LockedParent<'a> {
+    // Fields drop in this order, so the folder is released before the lock. That
+    // makes for an orderly release, and nothing may rely on it for safety: it is
+    // not known to hold if the process is ended.
+    parent: HeldParent<'a>,
+    _owner: OwnerLock<'a>,
+}
+
+impl<'a> LockedParent<'a> {
+    /// Tries once to take the lock in `lock_folder`, as `OwnerLock::acquire`
+    /// does, and only then to hold the data folder's parent `parent_name` in
+    /// `root`, as `HeldParent::hold` does. That parent must have file ID
+    /// `parent_id` on the volume of the `expected` lock, and the owner and rules
+    /// proposed for the same `service`.
+    ///
+    /// A refused lock is reported as it is, without examining the parent. Any
+    /// refusal of the parent is `Unavailable`, and releases the lock again.
+    /// Until then another owner may find the lock busy, although this attempt
+    /// fails. Nothing is created or changed. The calls to Windows can block, those
+    /// for the parent while the lock is held.
+    ///
+    /// The caller must supply, trust and keep `lock_folder` and `root`, and the
+    /// folders above them, just as those two functions require, until this is
+    /// dropped. The lock's folder must be a lasting one, outside the data that may
+    /// be replaced. `expected`, `parent_name`, `parent_id` and `service` must come
+    /// from one trusted source outside both folders that says they belong
+    /// together, all on one local NTFS volume. An equal volume serial number does
+    /// not show that. None of this is checked, nor which account this process runs
+    /// as or whether it may pass through the folders. Administrators and SYSTEM
+    /// are trusted to cooperate.
+    pub fn acquire(
+        lock_folder: BorrowedHandle<'a>,
+        expected: ExpectedLock,
+        root: BorrowedHandle<'a>,
+        parent_name: &str,
+        parent_id: u64,
+        service: &[u32; 5],
+    ) -> Result<Self, Refusal> {
+        let owner = OwnerLock::acquire(lock_folder, expected, service)?;
+        let parent = HeldParent::hold(root, parent_name, expected.volume, parent_id, service)
+            .ok_or(Refusal::Unavailable)?;
+        Ok(Self {
+            parent,
+            _owner: owner,
+        })
+    }
+
+    /// Tries once to hold the data folder `name` with file ID `id` in the held
+    /// parent, as `HeldParent::hold_data` does and with the same demands on where
+    /// `name` and `id` come from. The result cannot outlive this guard. Neither a
+    /// refusal nor dropping the result releases the lock or the parent. More than
+    /// one hold can exist at once, so the result is not exclusive.
+    pub fn hold_data(&self, name: &str, id: u64) -> Option<HeldDirectory<'_>> {
+        self.parent.hold_data(name, id)
     }
 }
 
@@ -272,17 +347,22 @@ mod tests {
             open_expected(&exposed, self.parent.as_handle(), volume, id)
         }
 
-        /// Always refused, as an ordinary folder does not suit the lock. The IDs
-        /// expected are the right ones, so only its owner and rules are at fault.
-        fn acquire(&self, (volume, file_id): (u32, u64)) -> Result<OwnerLock<'_>, Refusal> {
+        /// The right IDs of the folder and of the lock file given, so that only
+        /// their owner and rules are at fault.
+        fn expected(&self, (volume, file_id): (u32, u64)) -> ExpectedLock {
             let parent = native::identity(self.parent.as_handle()).unwrap();
             assert_eq!(parent.volume, volume);
             assert!(![0, u64::MAX, file_id].contains(&parent.id));
-            let expected = ExpectedLock {
+            ExpectedLock {
                 volume,
                 parent_id: parent.id,
                 file_id,
-            };
+            }
+        }
+
+        /// Always refused, as an ordinary folder does not suit the lock.
+        fn acquire(&self, identity: (u32, u64)) -> Result<OwnerLock<'_>, Refusal> {
+            let expected = self.expected(identity);
             OwnerLock::acquire(self.parent.as_handle(), expected, &SERVICE)
         }
 
@@ -344,6 +424,35 @@ mod tests {
         assert_eq!(fixture.acquire(identity).err(), Some(Refusal::Unavailable));
         // Nothing was kept open or changed.
         assert!(fixture.open(identity).is_ok());
+    }
+
+    /// Stops at the ordinary lock folder, before the lock or the data folder's
+    /// parent is tried: only an administrator could set up ones that suit.
+    #[test]
+    fn refuses_a_data_parent_with_an_ordinary_lock_folder() {
+        let fixture = Fixture::new("locked");
+        let identity = fixture.create();
+        let root = Fixture::new("locked-root");
+        fs::create_dir(root.path(OTHER)).unwrap();
+        let parent = native::open(Some(root.parent.as_handle()), OTHER, Open::Folder).unwrap();
+        let id = native::identity(parent.as_handle()).unwrap().id;
+        drop(parent);
+        for name in [OTHER, "absent"] {
+            let held = LockedParent::acquire(
+                fixture.parent.as_handle(),
+                fixture.expected(identity),
+                root.parent.as_handle(),
+                name,
+                id,
+                &SERVICE,
+            )
+            .map(|locked| locked.hold_data("data", id).is_some());
+            assert_eq!(held, Err(Refusal::Unavailable));
+        }
+        // Nothing was kept open or created.
+        assert!(fixture.open(identity).is_ok());
+        assert_eq!(fs::read_dir(&root.folder.0).unwrap().count(), 1);
+        fs::rename(root.path(OTHER), root.path(NAME)).unwrap();
     }
 
     /// The file is as expected apart from its owner and rules, which can be read
