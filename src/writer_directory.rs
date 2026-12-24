@@ -78,9 +78,11 @@ const HEADER: [u32; 11] = [
 /// to move a folder.
 ///
 /// This is not a lock. Any number of these can hold one folder at once, and
-/// others may still open it, list it and change what is in it. An open that asks
-/// to delete the folder, or does not share writing, conflicts with the hold, and
-/// one that already exists prevents it.
+/// others may still open it, list it and change what is in it. An open conflicts
+/// with the hold if it asks to delete the folder, or if it asks to list it, pass
+/// through it or add to it without sharing writing. One that already exists
+/// prevents the hold. Asking only for attributes, permissions or synchronizing
+/// is not subject to sharing, so such an open neither conflicts nor pins.
 ///
 /// The folder, its name, owner and rules were as expected at some moment while
 /// it was being taken, not all at the same one. Nothing keeps its attributes or
@@ -106,11 +108,16 @@ impl<'p> HeldDirectory<'p> {
     ///
     /// `parent` must be a synchronous handle to a protected folder on a local
     /// NTFS disk, opened unfollowed, with cloud placeholders exposed. The caller
-    /// must have pinned it and the folders above it, for which a handle that only
-    /// reads attributes is not enough, and must keep it open while this is held.
-    /// `name`, `volume`, `id` and `service` must come from a trusted source
-    /// independent of the folder. None of this is checked, except that `name` is
-    /// a single valid one.
+    /// must trust it and the folders above it, and keep them all pinned from
+    /// before this call until the hold is dropped. Keeping `parent` open is not
+    /// enough for that if it only reads attributes or permissions. `name`,
+    /// `volume`, `id` and `service` must come from a trusted source independent
+    /// of the folder.
+    ///
+    /// That `name` is a single valid one is checked, as are the folder's
+    /// attributes, volume, ID, owner and rules. Everything about `parent` and the
+    /// folders above it, and where the expected values came from, is not, and
+    /// remains up to the caller.
     pub fn hold(
         parent: BorrowedHandle<'p>,
         name: &str,
@@ -172,9 +179,9 @@ fn hold_found(
 /// The caller must supply a synchronous handle with `READ_CONTROL` and
 /// `FILE_READ_ATTRIBUTES` to a folder on a local NTFS disk. It must have opened
 /// the folder unfollowed, with cloud placeholders exposed, under parents it
-/// trusts, and pinned it, as `HeldDirectory` does. `volume`, `id` and `service`
-/// must come from a trusted source independent of the folder. Of all that, only
-/// the folder's attributes, volume, ID, owner and rules are checked.
+/// trusts, and pinned it. `volume`, `id` and `service` must come from a trusted
+/// source independent of the folder. Only the folder's attributes, volume, ID,
+/// owner and rules are checked.
 ///
 /// The attributes and ID are read together, before the owner and rules, so the
 /// two reads may describe different moments, and either call can block.
