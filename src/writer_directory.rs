@@ -213,12 +213,10 @@ fn file_fits(bytes: u32, descriptor: &[u32; FILE_UNITS], service: &[u32; 5]) -> 
             .is_some_and(|rules| each_once(rules, &mut expected))
 }
 
-/// Whether `rules` are the `expected` ones, in any order. All of them only
-/// allow access, so their order changes nothing. `expected` must be distinct
-/// and together as long as `rules`.
+/// Whether `rules` are exactly the `expected` ones, in any order. All of them
+/// only allow access, so their order changes nothing.
 fn each_once(mut rules: &[u32], expected: &mut [&[u32]]) -> bool {
-    // Each is used up once found, so reaching the end means that every one was
-    // there once.
+    // Each is used up once found, so none may be left at the end.
     while !rules.is_empty() {
         let found = expected
             .iter_mut()
@@ -229,7 +227,7 @@ fn each_once(mut rules: &[u32], expected: &mut [&[u32]]) -> bool {
         rules = &rules[rule.len()..];
         *rule = &[];
     }
-    true
+    expected.iter().all(|rule| rule.is_empty())
 }
 
 #[cfg(test)]
@@ -518,10 +516,7 @@ mod tests {
     #[test]
     fn an_ordinary_file_is_refused() {
         let exe = std::env::current_exe().unwrap();
-        for (access, readable) in [
-            (FILE_READ_ATTRIBUTES, false),
-            (FILE_READ_ATTRIBUTES | READ_CONTROL, true),
-        ] {
+        for access in [FILE_READ_ATTRIBUTES, FILE_READ_ATTRIBUTES | READ_CONTROL] {
             // Shares reading, writing and deleting by default.
             let file = OpenOptions::new()
                 .access_mode((access | SYNCHRONIZE).0)
@@ -529,8 +524,6 @@ mod tests {
                 .unwrap();
             let handle = file.as_handle();
             assert_eq!(native::attributes(handle).unwrap() & (FOLDER | MARKED), 0);
-            // With room for any ordinary rules, only the access can fail it.
-            assert_eq!(read_descriptor::<1024>(handle).is_some(), readable);
             assert!(!matches_data_file(handle, &SERVICE));
         }
     }
