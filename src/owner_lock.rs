@@ -150,6 +150,15 @@ impl<'p> OwnerLock<'p> {
     }
 }
 
+/// Does nothing itself: the file's handle is closed right after, as it would be
+/// without this. Its presence makes the borrow of `parent` last until this is
+/// dropped, even at the end of a scope, as `acquire` requires of the caller.
+/// Without it, the borrow could end at the last use. Leaking this, as with
+/// `mem::forget`, still ends the borrow and leaves the handle open.
+impl Drop for OwnerLock<'_> {
+    fn drop(&mut self) {}
+}
+
 /// The held lock and, with it, the held parent of the data folder. Both are
 /// released only together, by dropping this or by the end of the process.
 ///

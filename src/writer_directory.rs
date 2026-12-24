@@ -144,6 +144,16 @@ impl<'r> HeldParent<'r> {
     }
 }
 
+/// Does nothing itself: the folder's handle is closed right after, as it would
+/// be without this. Its presence makes the borrow of `root` last until this is
+/// dropped, even at the end of a scope. Without it, the borrow could end at the
+/// last use, so `root` could be closed first, and with it any sharing that its
+/// handle refuses. Leaking this, as with `mem::forget`, still ends the borrow
+/// and leaves the handle open.
+impl Drop for HeldParent<'_> {
+    fn drop(&mut self) {}
+}
+
 /// An existing data folder, held so that it stays under its name.
 ///
 /// While this is held, an ordinary rename of the folder is refused, as measured
