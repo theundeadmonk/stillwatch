@@ -119,27 +119,38 @@ pub fn matches_data_file(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool
             .is_some_and(|(descriptor, bytes)| file_fits(bytes, &descriptor, service))
 }
 
-/// Whether `handle` is a plain folder owned by Administrators whose protected
-/// rules are exactly those proposed for the folder that holds nothing but the
-/// owner lock of the service with SID `S-1-5-80-` and then `service`. They
-/// grant that service only reading the folder's attributes and permissions, and
+/// Whether `handle` is the plain folder with file ID `id` on the volume with
+/// serial number `volume`, owned by Administrators, whose protected rules are
+/// exactly those proposed for the folder that holds nothing but the owner lock
+/// of the service with SID `S-1-5-80-` and then `service`. They grant that
+/// service only reading the folder's attributes and permissions, and
 /// synchronizing. A data folder has other rules, which `matches` checks.
 ///
 /// The caller must supply a synchronous handle with `READ_CONTROL` and
 /// `FILE_READ_ATTRIBUTES` to a folder on a local NTFS disk. It must have opened
 /// the folder unfollowed, with cloud placeholders exposed, under parents it
-/// trusts, and established which folder it is. `service` must come from a
-/// trusted source independent of the folder. Of all that, only that it is an
-/// unmarked folder is checked.
+/// trusts. `volume`, `id` and `service` must come from a trusted source
+/// independent of the folder.
 ///
-/// The attributes are read before the owner and rules, so the two may describe
-/// different moments, and either call can block.
-pub fn matches_lock_parent(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
-    let Ok(attributes) = native::attributes(handle) else {
+/// The folder's attributes, volume, ID, owner and rules are checked. Its disk
+/// and file system, how it was opened, its parents, and where `volume`, `id` and
+/// `service` came from are not, and remain up to the caller. A match does not
+/// show where the folder is or, as IDs can be reused, who made it.
+///
+/// The attributes and ID are read together, before the owner and rules, so the
+/// two reads may describe different moments, and either call can block.
+pub fn matches_lock_parent(
+    handle: BorrowedHandle<'_>,
+    volume: u32,
+    id: u64,
+    service: &[u32; 5],
+) -> bool {
+    let Ok(found) = native::identity(handle) else {
         return false;
     };
-    read_descriptor(handle)
-        .is_some_and(|(descriptor, bytes)| parent_fits(attributes, bytes, &descriptor, service))
+    read_descriptor(handle).is_some_and(|(descriptor, bytes)| {
+        parent_fits(found, bytes, &descriptor, volume, id, service)
+    })
 }
 
 /// Whether `handle` is owned by Administrators and has exactly the protected
@@ -269,15 +280,23 @@ enum Lock {
     File,
 }
 
-/// Whether the attributes and the descriptor, reported as `bytes` long, are
-/// those of the owner lock's folder set up for `service`.
+/// Whether what was `found` and the descriptor, reported as `bytes` long, are
+/// those of the owner lock's folder set up for `service`, with the usable ID `id`
+/// on `volume`.
 fn parent_fits(
-    attributes: u32,
+    found: native::Identity,
     bytes: u32,
     descriptor: &[u32; LOCK_UNITS],
+    volume: u32,
+    id: u64,
     service: &[u32; 5],
 ) -> bool {
-    plain_folder(attributes) && lock_fits(Lock::Folder, bytes, descriptor, service)
+    plain_folder(found.attributes)
+        && found.volume == volume
+        && found.id == id
+        && id != 0
+        && id != u64::MAX
+        && lock_fits(Lock::Folder, bytes, descriptor, service)
 }
 
 /// Whether the descriptor, reported as `bytes` long, is that of `lock` set up
@@ -353,6 +372,9 @@ mod tests {
 
     const SERVICE: [u32; 5] = [11, 22, 33, 44, 55];
     const FOLDER: u32 = FILE_ATTRIBUTE_DIRECTORY.0;
+    /// A made-up volume and folder on it, with both halves of the ID in use.
+    const VOLUME: u32 = 7;
+    const ID: u64 = 0x0005_0000_0000_1234;
 
     /// A SID as Windows stores it.
     fn sid(authority: u8, parts: &[u32]) -> Vec<u8> {
@@ -476,9 +498,14 @@ mod tests {
         let (data, data_bytes) = descriptor(&rules());
         let (parent, parent_bytes) = lock_descriptor(&lock_rules(Lock::Folder));
         let accepted = |attributes| {
+            let found = native::Identity {
+                attributes,
+                volume: VOLUME,
+                id: ID,
+            };
             [
                 fits(attributes, data_bytes, &data, &SERVICE),
-                parent_fits(attributes, parent_bytes, &parent, &SERVICE),
+                parent_fits(found, parent_bytes, &parent, VOLUME, ID, &SERVICE),
             ]
         };
         assert_eq!(accepted(FOLDER), [true; 2]);
@@ -490,8 +517,35 @@ mod tests {
         }
     }
 
+    /// Everything else about the folder is as expected, as it would be for
+    /// another folder set up for the same service.
+    #[test]
+    fn only_the_expected_lock_folder_is_accepted() {
+        let (units, bytes) = lock_descriptor(&lock_rules(Lock::Folder));
+        let accepted = |(found_volume, found_id), (volume, id)| {
+            let found = native::Identity {
+                attributes: FOLDER,
+                volume: found_volume,
+                id: found_id,
+            };
+            parent_fits(found, bytes, &units, volume, id, &SERVICE)
+        };
+        let expected = (VOLUME, ID);
+        assert!(accepted(expected, expected));
+        // The volume and each half of the ID count.
+        for other in [(VOLUME + 1, ID), (VOLUME, ID ^ 1), (VOLUME, ID ^ 1 << 32)] {
+            assert!(!accepted(other, expected), "{other:x?}");
+            assert!(accepted(other, other), "{other:x?}");
+        }
+        // Unusable IDs never match, even each other.
+        for id in [0, u64::MAX] {
+            assert!(!accepted((VOLUME, id), (VOLUME, id)), "{id:#x}");
+        }
+    }
+
     /// Reads a real folder, which has no rules for this made-up service, also
-    /// through a handle that may not read its permissions.
+    /// through a handle that may not read its permissions. The ID expected is
+    /// the right one, so only the permissions are at fault.
     #[test]
     fn an_ordinary_folder_is_refused() {
         let exe = std::env::current_exe().unwrap();
@@ -501,10 +555,17 @@ mod tests {
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
                 .open(exe.parent().unwrap())
                 .unwrap();
-            let attributes = native::attributes(folder.as_handle()).unwrap();
-            assert_eq!(attributes & (FOLDER | MARKED), FOLDER);
-            assert!(!matches(folder.as_handle(), &SERVICE));
-            assert!(!matches_lock_parent(folder.as_handle(), &SERVICE));
+            let handle = folder.as_handle();
+            let found = native::identity(handle).unwrap();
+            assert_eq!(found.attributes & (FOLDER | MARKED), FOLDER);
+            assert!(![0, u64::MAX].contains(&found.id));
+            assert!(!matches(handle, &SERVICE));
+            assert!(!matches_lock_parent(
+                handle,
+                found.volume,
+                found.id,
+                &SERVICE
+            ));
         }
     }
 
