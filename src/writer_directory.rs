@@ -1,5 +1,6 @@
-//! Checking that a folder, or a data file made inside it, has the one owner and
-//! set of access rules proposed for the data of a future inventory writer.
+//! Checking that a folder, a data file made inside it, or the owner lock kept
+//! apart from both, has the one owner and set of access rules proposed for it
+//! and a future inventory writer.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
 //! nothing creates such a folder or file yet.
@@ -31,6 +32,9 @@ const UNITS: usize = BYTES / size_of::<u32>();
 /// Bytes and units in the only descriptor accepted for a data file.
 const FILE_BYTES: usize = 164;
 const FILE_UNITS: usize = FILE_BYTES / size_of::<u32>();
+/// Bytes and units in the only descriptor accepted for the owner lock.
+const LOCK_BYTES: usize = 128;
+const LOCK_UNITS: usize = LOCK_BYTES / size_of::<u32>();
 
 /// The first two units of a SID hold its revision, 1, then how many parts
 /// follow, then its authority in six big-endian bytes. These are the first
@@ -111,6 +115,19 @@ pub fn matches_data_file(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool
         && plain_file(&info)
         && read_descriptor(handle)
             .is_some_and(|(descriptor, bytes)| file_fits(bytes, &descriptor, service))
+}
+
+/// Whether `handle` is owned by Administrators and has exactly the protected
+/// rules proposed for the owner lock of the service with SID `S-1-5-80-` and then
+/// `service`, which may only read it.
+///
+/// Only the owner and rules are checked. The caller must supply the handle that
+/// holds the lock, synchronous and with `READ_CONTROL`, and must have
+/// established through it that it is the expected plain file. `service` must
+/// come from a trusted source independent of the file. The call can block.
+pub fn matches_owner_lock(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
+    read_descriptor(handle)
+        .is_some_and(|(descriptor, bytes)| lock_fits(bytes, &descriptor, service))
 }
 
 /// Reads the owner and rules of `handle`, and the size reported for them in
@@ -213,6 +230,41 @@ fn file_fits(bytes: u32, descriptor: &[u32; FILE_UNITS], service: &[u32; 5]) -> 
             .is_some_and(|rules| each_once(rules, &mut expected))
 }
 
+/// Whether the descriptor, reported as `bytes` long, is that of the owner lock
+/// set up for `service`.
+fn lock_fits(bytes: u32, descriptor: &[u32; LOCK_UNITS], service: &[u32; 5]) -> bool {
+    let &[a, b, c, d, e] = service;
+    let header = [
+        // Revision 1 and control 0x9004: self-relative, with a protected DACL.
+        0x9004_0001,
+        // Offsets of the owner, group, SACL and DACL. Never followed.
+        20,
+        0,
+        0,
+        36,
+        // The owner, BUILTIN\Administrators.
+        TWO_PARTS,
+        NT,
+        32,
+        544,
+        // The DACL: revision 2, 92 bytes and 3 rules.
+        0x005C_0002,
+        3,
+    ];
+    // Laid out as a folder's, all without flags.
+    let mut expected: [&[u32]; 3] = [
+        // SYSTEM and Administrators: full access.
+        &[0x0014_0000, 0x001F_01FF, ONE_PART, NT, 18],
+        &[0x0018_0000, 0x001F_01FF, TWO_PARTS, NT, 32, 544],
+        // The service: read data, attributes and permissions, and synchronize.
+        &[0x0028_0000, 0x0012_0081, SIX_PARTS, NT, 80, a, b, c, d, e],
+    ];
+    bytes as usize == LOCK_BYTES
+        && descriptor
+            .strip_prefix(&header)
+            .is_some_and(|rules| each_once(rules, &mut expected))
+}
+
 /// Whether `rules` are exactly the `expected` ones, in any order. All of them
 /// only allow access, so their order changes nothing.
 fn each_once(mut rules: &[u32], expected: &mut [&[u32]]) -> bool {
@@ -240,7 +292,7 @@ mod tests {
     use windows::Win32::Storage::FileSystem::{
         DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-        READ_CONTROL, SYNCHRONIZE,
+        FILE_READ_DATA, READ_CONTROL, SYNCHRONIZE,
     };
 
     const SERVICE: [u32; 5] = [11, 22, 33, 44, 55];
@@ -525,6 +577,86 @@ mod tests {
             let handle = file.as_handle();
             assert_eq!(native::attributes(handle).unwrap() & (FOLDER | MARKED), 0);
             assert!(!matches_data_file(handle, &SERVICE));
+        }
+    }
+
+    /// The rules proposed for the lock of `SERVICE`: SYSTEM, Administrators, the
+    /// service.
+    fn lock_rules() -> [Vec<u8>; 3] {
+        let read = FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+        [
+            allow(0, FILE_ALL_ACCESS.0, &sid(5, &[18])),
+            allow(0, FILE_ALL_ACCESS.0, &sid(5, &[32, 544])),
+            allow(0, read.0, &service_sid(SERVICE)),
+        ]
+    }
+
+    /// The lock's descriptor, as `encode` returns it.
+    fn lock_descriptor(rules: &[Vec<u8>]) -> ([u32; LOCK_UNITS], u32) {
+        encode(0x9004, &sid(5, &[32, 544]), rules)
+    }
+
+    /// Tries every choice of up to three rules in every order, under the header
+    /// of a complete descriptor, so that only the rules can be refused.
+    #[test]
+    fn each_lock_rule_is_needed_exactly_once_in_any_order() {
+        let mut choices = lock_rules().to_vec();
+        let (complete, bytes) = lock_descriptor(&choices);
+        assert_eq!(bytes, 128);
+        // The fourth choice leaves a rule out.
+        choices.push(Vec::new());
+        let mut accepted = 0;
+        for number in 0..4_usize.pow(3) {
+            let mut order = [1, 4, 16].map(|place| number / place % 4);
+            let rules = order.map(|index| choices[index].clone());
+            let (mut units, _) = lock_descriptor(&rules);
+            units[..11].copy_from_slice(&complete[..11]);
+            let fits = lock_fits(bytes, &units, &SERVICE);
+            order.sort_unstable();
+            assert_eq!(fits, order == [0, 1, 2], "{number}");
+            accepted += usize::from(fits);
+        }
+        assert_eq!(accepted, 6);
+    }
+
+    /// Covers every field of the owner, header and rules.
+    #[test]
+    fn every_bit_of_a_lock_descriptor_counts() {
+        let (units, bytes) = lock_descriptor(&lock_rules());
+        for bit in 0..LOCK_BYTES * 8 {
+            let mut changed = units;
+            changed[bit / 32] ^= 1 << (bit % 32);
+            assert!(!lock_fits(bytes, &changed, &SERVICE), "bit {bit}");
+        }
+        assert!(lock_fits(bytes, &units, &SERVICE));
+    }
+
+    #[test]
+    fn a_lock_must_be_granted_to_the_expected_service() {
+        let (units, bytes) = lock_descriptor(&lock_rules());
+        for part in 0..5 {
+            let mut other = SERVICE;
+            other[part] += 1;
+            assert!(!lock_fits(bytes, &units, &other), "part {part}");
+        }
+    }
+
+    /// Generic read also allows reading extended attributes, which the lock does
+    /// not need.
+    #[test]
+    fn a_lock_granting_generic_read_is_refused() {
+        let mut rules = lock_rules();
+        rules[2] = allow(0, FILE_GENERIC_READ.0, &service_sid(SERVICE));
+        let (units, bytes) = lock_descriptor(&rules);
+        assert_eq!(bytes, 128);
+        assert!(!lock_fits(bytes, &units, &SERVICE));
+    }
+
+    #[test]
+    fn the_size_of_a_lock_descriptor_must_be_exact() {
+        let (units, _) = lock_descriptor(&lock_rules());
+        for bytes in [0, 124, 127, 129, 132, 164, u32::MAX] {
+            assert!(!lock_fits(bytes, &units, &SERVICE), "{bytes} bytes");
         }
     }
 }
