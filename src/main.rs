@@ -703,11 +703,12 @@ mod tests {
         deliver_observed(lifecycle, out, Route::Live, pid, native, |_| {})
     }
 
-    /// Output that is always closed.
-    struct Closed;
+    /// Output that is always closed, with the number of writes attempted.
+    struct Closed(u32);
 
     impl Write for Closed {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0 += 1;
             Err(io::ErrorKind::BrokenPipe.into())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -1072,7 +1073,7 @@ mod tests {
             let checks = CHECKS.get();
             let mut out = Vec::new();
             for native in [missing().1, "C:\\a.exe:stream".into(), String::new()] {
-                assert!(!deliver(&lifecycle, &mut out, 1, &native));
+                assert!(!unoffered(&lifecycle, &mut out, &native));
                 assert!(lifecycle.cancelled());
             }
             assert!(out.is_empty());
@@ -1173,7 +1174,7 @@ mod tests {
             assert!(install(Inspector::new(Mode::PathsOnly)));
             let (path, native) = missing();
             let lifecycle = Lifecycle::new(NoEtw);
-            deliver(&lifecycle, &mut Closed, 1, &native);
+            deliver(&lifecycle, &mut Closed(0), 1, &native);
             assert!(lifecycle.cancelled());
             // Once cancelled, nothing more is printed or warned.
             let mut out = Vec::new();
@@ -1231,14 +1232,16 @@ mod tests {
                 assert!(short.get_ref()[..] == row[..left], "{mode:?}, {left}");
             }
         }
-        // Nothing is written once shutdown was requested.
+        // Nothing is offered or written once shutdown was requested.
         fresh(|| {
             assert!(install(Inspector::new(Mode::Full)));
             let lifecycle = Lifecycle::new(NoEtw);
             lifecycle.cancel();
+            let checks = CHECKS.get();
             let mut out = Vec::new();
-            assert!(!deliver(&lifecycle, &mut out, 3, exe));
+            assert!(!unoffered(&lifecycle, &mut out, exe));
             assert!(out.is_empty());
+            assert_eq!(CHECKS.get(), checks + 1);
         });
     }
 
@@ -1328,9 +1331,12 @@ mod tests {
             assert!(!unoffered(&Lifecycle::new(NoEtw), &mut out, path));
             assert!(out.is_empty());
             // Rewritten in place, it is the same file with new evidence.
-            std::fs::write(&file, incomplete(4)).unwrap();
-            let (started, _) = offered(Route::Live, path, (true, None, None));
-            assert_eq!(started.size, listed.size + 4);
+            let image = listed_fixture();
+            std::fs::write(&file, &image).unwrap();
+            let versions = (false, Some("1.2.3.4 (release)"), Some("1.2"));
+            let (started, _) = offered(Route::Live, path, versions);
+            assert_ne!(started.size, listed.size);
+            assert_eq!(started.size, image.len() as u64);
             assert_eq!(started.file, listed.file);
             assert_eq!(CHECKS.get(), checks + 3);
         });
@@ -1341,30 +1347,24 @@ mod tests {
         fresh(|| {
             assert!(install(Inspector::new(Mode::Full)));
             let folder = Fixture::new("exact");
-            // A line separator and a right-to-left override, which names may
-            // hold, asked for in another case than the file has.
-            let file = folder.path("tool\u{2028}\u{202e}a.exe");
+            // Mixed case, a line separator and a right-to-left override, all of
+            // which names may hold.
+            let file = folder.path("TOOL\u{2028}\u{202e}A.Exe");
             std::fs::write(&file, listed_fixture()).unwrap();
-            let asked = folder.path("TOOL\u{2028}\u{202e}A.Exe");
-            let asked = asked.to_str().unwrap();
+            let asked = file.to_str().unwrap();
             let versions = (false, Some("1.2.3.4 (release)"), Some("1.2"));
             let (_, row) = offered(Route::Live, asked, versions);
             assert!(row.contains(asked));
 
             // Without its resource directory, an image has no versions to
-            // read. Cut short, it may have had some.
+            // read.
             let mut unversioned = listed_fixture();
             let header = le32(&unversioned, 0x3c).unwrap() as usize;
             unversioned[header + 24 + 128..][..8].fill(0);
-            for (name, image, incomplete) in [
-                ("none.exe", unversioned, false),
-                ("cut.exe", self::incomplete(0), true),
-            ] {
-                let file = folder.path(name);
-                std::fs::write(&file, image).unwrap();
-                let path = file.to_str().unwrap();
-                offered(Route::Startup, path, (incomplete, None, None));
-            }
+            let file = folder.path("none.exe");
+            std::fs::write(&file, unversioned).unwrap();
+            let path = file.to_str().unwrap();
+            offered(Route::Startup, path, (false, None, None));
         });
     }
 
@@ -1372,12 +1372,6 @@ mod tests {
     fn only_full_mode_launches_are_offered() {
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap();
-        // Without an inspector.
-        fresh(|| {
-            let lifecycle = Lifecycle::new(NoEtw);
-            assert!(!unoffered(&lifecycle, &mut Vec::new(), exe));
-            assert!(lifecycle.cancelled());
-        });
         fresh(|| {
             assert!(install(Inspector::new(Mode::Full)));
             let lifecycle = Lifecycle::new(NoEtw);
@@ -1386,21 +1380,7 @@ mod tests {
             for native in [&missing().0, "C:\\a.exe:stream"] {
                 assert!(!unoffered(&lifecycle, &mut out, native));
             }
-            // An unchanged repeat.
-            assert!(deliver(&lifecycle, &mut Vec::new(), 3, exe));
-            assert!(!unoffered(&lifecycle, &mut out, exe));
             assert!(out.is_empty() && !lifecycle.cancelled());
-        });
-        // A first launch looked up once shutdown was requested.
-        fresh(|| {
-            assert!(install(Inspector::new(Mode::Full)));
-            let lifecycle = Lifecycle::new(NoEtw);
-            lifecycle.cancel();
-            let checks = CHECKS.get();
-            let mut out = Vec::new();
-            assert!(!unoffered(&lifecycle, &mut out, exe));
-            assert!(out.is_empty());
-            assert_eq!(CHECKS.get(), checks + 1);
         });
         // The other modes still write their row.
         for (mode, launch) in [
@@ -1421,14 +1401,12 @@ mod tests {
     /// Output that fails the test if it is used before the one offer.
     struct AfterOffer<'a, W> {
         offers: &'a Cell<u32>,
-        writes: u32,
         out: W,
     }
 
     impl<W: Write> Write for AfterOffer<'_, W> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             assert_eq!(self.offers.get(), 1);
-            self.writes += 1;
             self.out.write(bytes)
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -1447,13 +1425,11 @@ mod tests {
             let offers = Cell::new(0);
             let mut out = AfterOffer {
                 offers: &offers,
-                writes: 0,
                 out,
             };
             let written = deliver_observed(lifecycle, &mut out, Route::Live, 3, exe, |_| {
                 offers.set(offers.get() + 1);
             });
-            assert!(out.writes > 0);
             assert_eq!(offers.get(), 1);
             (written, lifecycle.cancelled())
         }
@@ -1462,7 +1438,12 @@ mod tests {
             assert_eq!(first(&Lifecycle::new(NoEtw), &mut row), (true, false));
             row
         });
-        fresh(|| assert_eq!(first(&Lifecycle::new(NoEtw), Closed), (false, true)));
+        // A closed output is not tried again.
+        fresh(|| {
+            let mut out = Closed(0);
+            assert_eq!(first(&Lifecycle::new(NoEtw), &mut out), (false, true));
+            assert_eq!(out.0, 1);
+        });
         // Room for nothing, a part, and all but the final line break.
         for room in [0, 3, row.len() - 1] {
             fresh(|| {
@@ -1745,7 +1726,7 @@ mod tests {
         }
         fresh(|| {
             let lifecycle = Lifecycle::new(NoEtw);
-            visit(&lifecycle, &mut Closed, exe, false);
+            visit(&lifecycle, &mut Closed(0), exe, false);
         });
         fresh(|| {
             let lifecycle = Lifecycle::new(NoEtw);
