@@ -5,6 +5,9 @@ mod cell;
 mod delivery;
 mod failures;
 mod inspect;
+/// Hands inspected files to another thread within a bound, also test-only.
+#[cfg(test)]
+mod inspection_worker;
 mod lifecycle;
 mod native;
 /// Limits how long one supplied list may answer matches, also test-only.
@@ -663,6 +666,10 @@ mod tests {
             },
         },
         inspect::CHECKS,
+        inspection_worker::{
+            Offer, Worker,
+            tests::{bare, gated, next, reap, shown},
+        },
         lifecycle::tests::{CONSUMER, Fake, SESSION, calls, running},
         pe::{le32, listed_fixture},
     };
@@ -1458,6 +1465,59 @@ mod tests {
             let mut out = Cancelling(&lifecycle, Vec::new());
             assert_eq!(first(&lifecycle, &mut out), (true, true));
             assert!(out.1 == row);
+        });
+    }
+
+    #[test]
+    fn a_worker_keeps_what_it_took_and_a_refused_offer_changes_no_report() {
+        bounded(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let folder = Fixture::new("worker");
+            let path = |name| folder.path(name).to_str().unwrap().to_owned();
+            // Reports a new file, checked once. Returns whether its row was
+            // written, what was offered and what became of the offer.
+            let report = |worker: &mut Worker, name, mut out: &mut dyn Write| {
+                let path = path(name);
+                std::fs::write(&path, listed_fixture()).unwrap();
+                let checks = CHECKS.get();
+                let mut offer = None;
+                let lifecycle = Lifecycle::new(NoEtw);
+                let written =
+                    deliver_observed(&lifecycle, &mut out, Route::Startup, 3, &path, |seen| {
+                        offer = Some((shown(&seen), worker.offer(&seen)));
+                    });
+                assert_eq!(CHECKS.get(), checks + 1);
+                let (seen, offer) = offer.unwrap();
+                (written, seen, offer)
+            };
+            let (mut worker, gate, sunk) = gated(|| Ok(()));
+            let (written, first, offer) = report(&mut worker, "a.exe", &mut Vec::new());
+            assert!(written && offer == Offer::Queued);
+            assert_eq!(next(&sunk), first);
+            // Queued behind the first, this one outlives its failed report.
+            let (written, second, offer) = report(&mut worker, "b.exe", &mut Closed(0));
+            assert!(!written && offer == Offer::Queued);
+            let filler = bare("C:\\a.exe");
+            for _ in 0..255 {
+                assert_eq!(worker.offer(&filler), Offer::Queued);
+            }
+            assert!(!worker.lost());
+            let mut row = Vec::new();
+            let (written, _, offer) = report(&mut worker, "c.exe", &mut row);
+            assert!(written && offer == Offer::Full);
+            assert!(row.ends_with(b"\tnew\n"));
+
+            // Now there is room, but the unchanged file is not offered again,
+            // so only the gap tells that it is missing.
+            gate.send(()).unwrap();
+            assert_eq!(next(&sunk), second);
+            let mut out = Vec::new();
+            assert!(!unoffered(&Lifecycle::new(NoEtw), &mut out, &path("c.exe")));
+            assert!(out.is_empty());
+            assert!(worker.lost());
+            drop(gate);
+            assert!(!reap(worker.close()));
+            assert!(sunk.iter().eq(vec![shown(&filler); 255]));
         });
     }
 
