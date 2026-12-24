@@ -1,15 +1,16 @@
 //! Checking that this process's token has the one profile proposed for a
-//! future inventory writer: LocalService, write-restricted to one service.
+//! future inventory writer: LocalService, write-restricted to one service that
+//! is also the default owner of what it creates.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
 //! no service exists yet.
 //!
 //! A match describes the sampled token and nothing else. It is no permission
 //! and does not show that the service manager started this process, that no
-//! other process has the same token, that its files are protected, or how
-//! Windows enforces the restriction. The accepted layout is the one measured
-//! on Windows, so others may be refused. No reason is given for a refusal, and
-//! nothing read is kept.
+//! other process has the same token, that its files are protected or who owns
+//! them, or how Windows enforces the restriction. The accepted layout is the
+//! one measured on Windows, so others may be refused. No reason is given for a
+//! refusal, and nothing read is kept.
 
 use super::package_scope::{
     User, current_process_token, current_thread_token, no_thread_token, read_user, whole_sid,
@@ -21,17 +22,19 @@ use windows::{
         Security::{
             GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_CHANGE_NOTIFY_NAME,
             SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED, SID_AND_ATTRIBUTES, TOKEN_GROUPS,
-            TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TokenGroups, TokenPrivileges,
-            TokenRestrictedSids,
+            TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_PRIVILEGES, TokenGroups, TokenOwner,
+            TokenPrivileges, TokenRestrictedSids,
         },
     },
     core::{PCWSTR, Result},
 };
 
-/// Most bytes accepted for one list. The measured ones need under 1 KiB.
+/// Most bytes accepted for one answer. The measured ones need under 1 KiB.
 const LIMIT: usize = 8 * 1024;
-/// Bytes in the 32-bit units that every list is read as.
+/// Bytes in the 32-bit units that every answer is read as.
 const UNIT: usize = size_of::<u32>();
+/// Units before the owner's SID, which are its address.
+const OWNER: usize = size_of::<TOKEN_OWNER>() / UNIT;
 /// Units before the first group, all that an empty list has.
 const GROUPS: usize = offset_of!(TOKEN_GROUPS, Groups) / UNIT;
 /// Units in one group: its SID's address in two, its attributes and padding.
@@ -40,12 +43,14 @@ const GROUP: usize = size_of::<SID_AND_ATTRIBUTES>() / UNIT;
 const PRIVILEGE: usize = size_of::<LUID_AND_ATTRIBUTES>() / UNIT;
 
 const _: () = assert!(
-    GROUPS == 2
+    OWNER == 2
+        && GROUPS == 2
         && GROUP == 4
         && offset_of!(SID_AND_ATTRIBUTES, Attributes) == 2 * UNIT
         && offset_of!(TOKEN_PRIVILEGES, Privileges) == UNIT
         && PRIVILEGE == 3
         && offset_of!(LUID_AND_ATTRIBUTES, Attributes) == 2 * UNIT
+        && align_of::<Answer>() >= align_of::<TOKEN_OWNER>()
         && align_of::<Answer>() >= align_of::<TOKEN_GROUPS>()
         && size_of::<Answer>() == LIMIT
 );
@@ -56,8 +61,13 @@ const ENABLED: u32 = 0x4;
 const DENY_ONLY: u32 = 0x10;
 
 /// Whether this process's token is LocalService, write-restricted to the
-/// service with SID `S-1-5-80-` and then `service`, and has no privilege but
-/// `SeChangeNotifyPrivilege`.
+/// service with SID `S-1-5-80-` and then `service`, has that same SID as its
+/// default owner, and has no privilege but `SeChangeNotifyPrivilege`.
+///
+/// Windows starts such a service with LocalService as the default owner, so it
+/// is refused until its own trusted startup has changed that. This only reads
+/// the token and never makes the change. A default owner says nothing about
+/// existing files or ones created with an explicit owner.
 ///
 /// `service` must come from a source that this process, its account and its
 /// data cannot influence. The thread is checked for impersonation on entry and
@@ -79,6 +89,9 @@ fn sample(service: &[u32; 5]) -> Option<bool> {
     let token = current_process_token().ok()?;
     let mut user = User::new();
     let [mut normal, mut restricting, mut held] = [const { Answer::new() }; 3];
+    // Only a yes or no is kept, so the first list can reuse the storage.
+    // SAFETY: the token is open with TOKEN_QUERY.
+    let owned = owned_by(unsafe { read(*token, TokenOwner, &mut normal) }?, service)?;
     // SAFETY: the token is open with TOKEN_QUERY throughout.
     let (bytes, normal, restricting, held) = unsafe {
         (
@@ -90,6 +103,7 @@ fn sample(service: &[u32; 5]) -> Option<bool> {
     };
     Some(fits(
         user.sid(bytes)?,
+        owned,
         &groups(normal)?,
         &groups(restricting)?,
         privileges(held)?,
@@ -98,9 +112,11 @@ fn sample(service: &[u32; 5]) -> Option<bool> {
     ))
 }
 
-/// Whether everything read from one token fits the profile of `service`.
+/// Whether everything read from one token fits the profile of `service`, with
+/// `owned` telling whether `service` is its default owner.
 fn fits(
     user: &[u32],
+    owned: bool,
     normal: &[Group],
     restricting: &[Group],
     held: &[[u32; PRIVILEGE]],
@@ -109,6 +125,7 @@ fn fits(
 ) -> bool {
     // LocalService.
     nt(user) == Some(&[19])
+        && owned
         && runs_service(normal, service)
         && restricts_to(restricting, service)
         && only_traversal(held, traversal)
@@ -139,10 +156,15 @@ fn restricts_to(groups: &[Group], service: &[u32; 5]) -> bool {
     // No SID is two of these, so four groups leave no room for another.
     groups.len() == 4
         && groups.iter().all(Group::active)
-        && has(&|sid| matches!(nt(sid), Some([80, name @ ..]) if name == service))
+        && has(&|sid| is_service(sid, service))
         && has(&|sid| sid == EVERYONE)
         && has(&|sid| nt(sid) == Some(&[33]))
         && has(&|sid| matches!(nt(sid), Some([5, _, _])))
+}
+
+/// Whether a whole `sid` is exactly that of `service`.
+fn is_service(sid: &[u32], service: &[u32; 5]) -> bool {
+    matches!(nt(sid), Some([80, name @ ..]) if name == service)
 }
 
 /// `S-1-1-0`, in the form `whole_sid` returns.
@@ -178,7 +200,7 @@ fn traversal() -> Option<LUID> {
     Some(luid)
 }
 
-/// Storage for one list, aligned for the structures Windows writes there.
+/// Storage for one answer, aligned for the structures Windows writes there.
 #[repr(C, align(8))]
 struct Answer([u32; LIMIT / UNIT]);
 
@@ -197,7 +219,7 @@ impl Answer {
     }
 }
 
-/// Reads one list of `token` with one call. A list over `LIMIT` is refused.
+/// Reads one answer about `token` with one call. One over `LIMIT` is refused.
 ///
 /// # Safety
 ///
@@ -208,7 +230,7 @@ unsafe fn read(
     answer: &mut Answer,
 ) -> Option<&[u32]> {
     let mut bytes = 0;
-    // SAFETY: `answer` has LIMIT usable bytes, aligned for every list.
+    // SAFETY: `answer` has LIMIT usable bytes, aligned for every class read.
     unsafe {
         GetTokenInformation(
             token,
@@ -235,20 +257,36 @@ impl Group<'_> {
     }
 }
 
+/// The SID at the address `low` and `high` make up, which came from `answer`, a
+/// result still where Windows wrote it. `None` unless the SID lies whole and
+/// valid within `answer`, no earlier than unit `start`. The address is only
+/// compared as a number, never followed.
+fn sid_at(answer: &[u32], low: u32, high: u32, start: usize) -> Option<&[u32]> {
+    let address = (u64::from(high) << 32 | u64::from(low)) as usize;
+    let offset = address.checked_sub(answer.as_ptr().addr())?;
+    if !offset.is_multiple_of(UNIT) || offset / UNIT < start {
+        return None;
+    }
+    whole_sid(answer.get(offset / UNIT..)?)
+}
+
+/// Whether `answer`, a whole `TOKEN_OWNER` result still where Windows wrote
+/// it, names exactly `service`. `None` if it holds no whole and valid SID.
+fn owned_by(answer: &[u32], service: &[u32; 5]) -> Option<bool> {
+    let &[low, high, ..] = answer else {
+        return None;
+    };
+    Some(is_service(sid_at(answer, low, high, OWNER)?, service))
+}
+
 /// Every group in `list`, a whole `TOKEN_GROUPS` result still where Windows
 /// wrote it. `None` unless each SID lies whole and valid after the entries.
-/// Their addresses are only compared as numbers, never followed.
 fn groups(list: &[u32]) -> Option<Vec<Group<'_>>> {
     let (header, rest) = list.split_at_checked(GROUPS)?;
     let entries = rest.as_chunks::<GROUP>().0.get(..header[0] as usize)?;
     let sids = GROUPS + entries.as_flattened().len();
     let group = |&[low, high, attributes, _]: &[u32; GROUP]| {
-        let address = (u64::from(high) << 32 | u64::from(low)) as usize;
-        let offset = address.checked_sub(list.as_ptr().addr())?;
-        if !offset.is_multiple_of(UNIT) || offset / UNIT < sids {
-            return None;
-        }
-        let sid = whole_sid(list.get(offset / UNIT..)?)?;
+        let sid = sid_at(list, low, high, sids)?;
         Some(Group { sid, attributes })
     };
     entries.iter().map(group).collect()
@@ -313,17 +351,25 @@ mod tests {
         answer.0[0] = list.len() as u32;
         for (index, (sid, attributes)) in list.iter().enumerate() {
             answer.0[end..end + sid.len()].copy_from_slice(sid);
-            point(answer, index, base + end * UNIT);
+            point(answer, GROUPS + index * GROUP, base + end * UNIT);
             answer.0[GROUPS + index * GROUP + 2] = *attributes;
             end += sid.len();
         }
         end
     }
 
-    fn point(answer: &mut Answer, index: usize, address: usize) {
-        let entry = GROUPS + index * GROUP;
-        answer.0[entry] = address as u32;
-        answer.0[entry + 1] = (address as u64 >> 32) as u32;
+    /// Writes `address` to the pointer that starts at `unit`.
+    fn point(answer: &mut Answer, unit: usize, address: usize) {
+        answer.0[unit] = address as u32;
+        answer.0[unit + 1] = (address as u64 >> 32) as u32;
+    }
+
+    /// Writes `sid` as Windows lays out an owner and returns the size in units.
+    fn fill_owner(answer: &mut Answer, sid: &[u32]) -> usize {
+        let end = OWNER + sid.len();
+        answer.0[OWNER..end].copy_from_slice(sid);
+        point(answer, 0, answer.0.as_ptr().addr() + OWNER * UNIT);
+        end
     }
 
     /// What `judge` makes of `list` once laid out and read back.
@@ -413,13 +459,14 @@ mod tests {
 
     #[test]
     fn every_part_of_the_profile_is_required() {
-        let fits = |user: &[u32], normal: &List, restricting: &List, held: u32, name| {
+        let fits = |user: &[u32], owner: &[u32], normal: &List, restricting: &List, held, name| {
             let (mut a, mut b) = (Answer::new(), Answer::new());
             let units = (fill(&mut a, normal), fill(&mut b, restricting));
             let normal = groups(&a.0[..units.0]).expect("a whole list");
             let restricting = groups(&b.0[..units.1]).expect("a whole list");
             fits(
                 user,
+                is_service(owner, name),
                 &normal,
                 &restricting,
                 &[[held, 0, 3]],
@@ -427,17 +474,79 @@ mod tests {
                 name,
             )
         };
-        let user = sid(&[19]);
+        let (user, own) = (sid(&[19]), service(SERVICE));
         let mut authority = user.clone();
         authority[0] = u32::from_ne_bytes([1, 1, 0, 1]);
-        assert!(fits(&user, &normal(), &restricting(), 23, &SERVICE));
-        for user in [sid(&[18]), sid(&[19, 19]), service(SERVICE), authority] {
-            assert!(!fits(&user, &normal(), &restricting(), 23, &SERVICE));
+        let (normal, restricting) = (normal(), restricting());
+        assert!(fits(&user, &own, &normal, &restricting, 23, &SERVICE));
+        for user in [sid(&[18]), sid(&[19, 19]), own.clone(), authority] {
+            assert!(!fits(&user, &own, &normal, &restricting, 23, &SERVICE));
         }
-        assert!(!fits(&user, &restricting(), &restricting(), 23, &SERVICE));
-        assert!(!fits(&user, &normal(), &Vec::new(), 23, &SERVICE));
-        assert!(!fits(&user, &normal(), &restricting(), 24, &SERVICE));
-        assert!(!fits(&user, &normal(), &restricting(), 23, &OTHER));
+        // The owner Windows gives the service, then another service.
+        for owner in [&user, &service(OTHER)] {
+            assert!(!fits(&user, owner, &normal, &restricting, 23, &SERVICE));
+        }
+        assert!(!fits(&user, &own, &restricting, &restricting, 23, &SERVICE));
+        assert!(!fits(&user, &own, &normal, &Vec::new(), 23, &SERVICE));
+        assert!(!fits(&user, &own, &normal, &restricting, 24, &SERVICE));
+        // An owner that fits does not make up for the groups.
+        let other = service(OTHER);
+        assert!(!fits(&user, &other, &normal, &restricting, 23, &OTHER));
+    }
+
+    #[test]
+    fn an_owner_must_be_exactly_the_expected_service() {
+        let mut authority = service(SERVICE);
+        authority[1] = u32::from_ne_bytes([0, 0, 0, 6]);
+        for (sid, expected) in [
+            (service(SERVICE), true),
+            (service(OTHER), false),
+            (sid(&[19]), false),
+            (sid(&[80, 11, 22, 33, 44]), false),
+            (sid(&[80, 11, 22, 33, 44, 55, 66]), false),
+            (sid(&[81, 11, 22, 33, 44, 55]), false),
+            (authority, false),
+        ] {
+            let mut answer = Answer::new();
+            let units = fill_owner(&mut answer, &sid);
+            assert_eq!(owned_by(&answer.0[..units], &SERVICE), Some(expected));
+            // Whatever follows the SID is no part of it.
+            answer.0[units] = 66;
+            assert_eq!(owned_by(&answer.0[..=units], &SERVICE), Some(expected));
+        }
+    }
+
+    /// Unreadable is told apart from another owner.
+    #[test]
+    fn an_owner_must_lie_whole_within_the_reported_size() {
+        let mut answer = Answer::new();
+        let units = fill_owner(&mut answer, &service(SERVICE));
+        assert_eq!(owned_by(&answer.0[..units], &SERVICE), Some(true));
+        for short in 0..units {
+            let owned = owned_by(&answer.0[..short], &SERVICE);
+            assert_eq!(owned, None, "{short} units");
+        }
+
+        // A valid SID is still refused where the header or entries should be.
+        let at = |start| sid_at(&answer.0, answer.0[0], answer.0[1], start);
+        assert!(at(OWNER).is_some_and(|sid| sid == service(SERVICE)));
+        assert!(at(OWNER + 1).is_none());
+
+        let base = answer.0.as_ptr().addr();
+        for bad in [
+            0,
+            base - UNIT,
+            base,
+            base + UNIT,
+            base + OWNER * UNIT + 1,
+            base + (units - 1) * UNIT,
+            base + units * UNIT,
+            base + LIMIT,
+            usize::MAX,
+        ] {
+            point(&mut answer, 0, bad);
+            assert_eq!(owned_by(&answer.0[..units], &SERVICE), None);
+        }
     }
 
     #[test]
@@ -508,7 +617,7 @@ mod tests {
             usize::MAX,
         ] {
             fill(&mut answer, &restricting());
-            point(&mut answer, 0, bad);
+            point(&mut answer, GROUPS, bad);
             assert!(groups(&answer.0[..units]).is_none());
         }
         for (revision, count) in [(0, 6), (2, 6), (1, 0), (1, 16), (1, u8::MAX)] {
