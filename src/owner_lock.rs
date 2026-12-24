@@ -57,8 +57,9 @@ const NAME: &str = "owner.lock";
 /// Why the lock was not taken. Nothing is held then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The folder passed its check, but some handle to the file, not necessarily
-    /// another owner's, conflicts with this one.
+    /// The folder passed its check, but opening the file in it was a sharing
+    /// violation: some handle, not necessarily another owner's, conflicts with
+    /// this one. Which file it is and its permissions are not confirmed by then.
     Busy,
     /// Anything else: the folder or file is missing, not the expected one,
     /// without the expected owner and rules, or not confirmed. If the folder is
@@ -84,7 +85,8 @@ impl<'p> OwnerLock<'p> {
     /// `parent` must be a synchronous handle with `FILE_READ_ATTRIBUTES`,
     /// `READ_CONTROL` and `SYNCHRONIZE`, opened unfollowed and with cloud
     /// placeholders exposed. The caller must have established independently that
-    /// it is the expected folder. It stays borrowed until the lock is dropped.
+    /// it is the expected folder, and must keep `parent` open until it releases
+    /// the lock.
     pub fn acquire(
         parent: BorrowedHandle<'p>,
         volume: u32,
