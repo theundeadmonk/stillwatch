@@ -319,7 +319,7 @@ pub(super) fn require_unelevated() {
 /// If `query` succeeds, the handle it stores must be null,
 /// `INVALID_HANDLE_VALUE` or an open handle that `CloseHandle` may close and
 /// that nothing else owns or will close. Its ownership passes to the result.
-unsafe fn open(query: impl FnOnce(&mut HANDLE) -> Result<()>) -> Result<Owned<HANDLE>> {
+pub(super) unsafe fn open(query: impl FnOnce(&mut HANDLE) -> Result<()>) -> Result<Owned<HANDLE>> {
     let mut token = HANDLE::default();
     query(&mut token)?;
     if token.is_invalid() {
@@ -362,7 +362,7 @@ fn same_user<T>(
 /// # Safety
 ///
 /// `token` must be a valid token handle opened with `TOKEN_QUERY`.
-unsafe fn read_user(token: HANDLE, user: &mut User) -> Option<u32> {
+pub(super) unsafe fn read_user(token: HANDLE, user: &mut User) -> Option<u32> {
     let mut bytes = 0;
     // SAFETY: `user` is aligned for TOKEN_USER and has CAPACITY usable bytes.
     unsafe {
@@ -381,13 +381,13 @@ unsafe fn read_user(token: HANDLE, user: &mut User) -> Option<u32> {
 /// Storage for one `TokenUser` result: a header whose pointer should lead to
 /// the SID that follows it. Any padding after `sid` is never offered or read.
 #[repr(C)]
-struct User {
+pub(super) struct User {
     header: TOKEN_USER,
     sid: [u32; SID_UNITS],
 }
 
 impl User {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             header: TOKEN_USER::default(),
             sid: [0; SID_UNITS],
@@ -398,7 +398,7 @@ impl User {
     /// header and within that size and Windows finds it valid. The header's
     /// pointer is only compared as a number, never followed.
     /// `User.Attributes` is ignored, as it is no part of the identity.
-    fn sid(&self, bytes: u32) -> Option<&[u32]> {
+    pub(super) fn sid(&self, bytes: u32) -> Option<&[u32]> {
         let tail = (bytes as usize).checked_sub(HEADER)?;
         if tail > size_of_val(&self.sid) {
             return None;
@@ -409,25 +409,29 @@ impl User {
             return None;
         }
         // A partial last unit cannot hold part of an aligned SID.
-        let sid = self.sid[..tail / size_of::<u32>()].get(offset / size_of::<u32>()..)?;
-        let [first, _, ..] = sid else {
-            return None;
-        };
-        let [revision, count, ..] = first.to_ne_bytes();
-        let count = usize::from(count);
-        if revision != 1 || !(1..=SUBAUTHORITIES).contains(&count) {
-            return None;
-        }
-        let sid = sid.get(..2 + count)?;
-        // SAFETY: the slice is live, aligned and holds every subauthority the
-        // SID counts, and the call only reads it.
-        let valid = unsafe { IsValidSid(PSID(sid.as_ptr().cast_mut().cast())) };
-        valid.as_bool().then_some(sid)
+        whole_sid(self.sid[..tail / size_of::<u32>()].get(offset / size_of::<u32>()..)?)
     }
 }
 
+/// The whole SID that `units` starts with, if Windows finds it valid.
+pub(super) fn whole_sid(units: &[u32]) -> Option<&[u32]> {
+    let [first, _, ..] = units else {
+        return None;
+    };
+    let [revision, count, ..] = first.to_ne_bytes();
+    let count = usize::from(count);
+    if revision != 1 || !(1..=SUBAUTHORITIES).contains(&count) {
+        return None;
+    }
+    let sid = units.get(..2 + count)?;
+    // SAFETY: the slice is live, aligned and holds every subauthority the
+    // SID counts, and the call only reads it.
+    let valid = unsafe { IsValidSid(PSID(sid.as_ptr().cast_mut().cast())) };
+    valid.as_bool().then_some(sid)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         package_identity::Source,
@@ -623,7 +627,7 @@ mod tests {
     }
 
     /// A SID with revision 1, the NT authority and these subauthorities.
-    fn sid(subauthorities: &[u32]) -> Vec<u32> {
+    pub(crate) fn sid(subauthorities: &[u32]) -> Vec<u32> {
         let count = subauthorities.len() as u8;
         let mut sid = vec![
             u32::from_ne_bytes([1, count, 0, 0]),
