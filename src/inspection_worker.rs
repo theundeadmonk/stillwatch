@@ -1,16 +1,17 @@
 //! Handing copies of inspected files to one other thread, within a bound.
 //!
-//! This module is test-only. The binary declares it behind `#[cfg(test)]` and
-//! the monitor still observes nothing. What takes the files here is a supplied
-//! sink that stores nothing.
+//! This module is test-only. The binary declares it behind `#[cfg(test)]`. The
+//! monitor still inspects and prints as usual, and its observer does nothing.
+//! What takes the files here is a supplied sink that stores nothing.
 //!
 //! The reporting thread copies each `Inspected` it is lent and never waits for
-//! the sink. An offer that is refused is gone: the inspector already remembers
-//! the file and will not offer it again unchanged. So one refusal marks the
-//! whole session as having a gap, apart from the queue and for good, and no
-//! later success clears it. An offer that is queued is only pending. Neither it
-//! nor the absence of a gap says that anything was stored, or that every
-//! process start was seen or inspected.
+//! the sink. A refused offer might never come again: the inspector suppresses a
+//! file it tracks while that is unchanged. Files left uncached by a full
+//! inventory may be offered repeatedly, but nothing guarantees a retry. So one
+//! refusal marks the whole session as having a gap, apart from the queue and for
+//! good, and no later success clears it. An offer that is queued is only
+//! pending. Neither it nor the absence of a gap says that anything was stored,
+//! or that every process start was seen or inspected.
 //!
 //! To end in order, stop the reports, `close` the worker, then call `finish`
 //! until it gives an answer. None of these waits for the sink, and nothing here
@@ -208,7 +209,7 @@ pub mod tests {
     }
 
     /// Every field of `seen`, escaped, so that only equal ones look the same.
-    pub fn shown(seen: &Inspected<'_>) -> String {
+    pub fn snapshot(seen: &Inspected<'_>) -> String {
         format!("{seen:?}")
     }
 
@@ -220,7 +221,7 @@ pub mod tests {
         let (gate, held) = channel();
         let (show, sunk) = channel();
         let worker = Worker::start(move |seen| {
-            show.send(shown(&seen)).unwrap();
+            show.send(snapshot(&seen)).unwrap();
             wait(&held);
             end()
         });
@@ -232,13 +233,10 @@ pub mod tests {
         sunk.recv_timeout(PATIENCE).unwrap()
     }
 
-    /// Repeats `step` until it gives something.
-    fn until<T>(mut step: impl FnMut() -> Option<T>) -> T {
+    /// Waits until `done` holds.
+    fn until(done: impl Fn() -> bool) {
         let start = Instant::now();
-        loop {
-            if let Some(done) = step() {
-                return done;
-            }
+        while !done() {
             assert!(start.elapsed() < PATIENCE, "nothing came");
             yield_now();
         }
@@ -246,14 +244,8 @@ pub mod tests {
 
     /// Joins a worker that nothing holds, and returns whether it ended clean.
     pub fn reap(draining: Draining) -> bool {
-        let mut left = Some(draining);
-        until(|| match left.take()?.finish() {
-            Ok(clean) => Some(clean),
-            Err(pending) => {
-                left = Some(pending);
-                None
-            }
-        })
+        until(|| draining.thread.is_finished());
+        draining.finish().ok().unwrap()
     }
 
     #[test]
@@ -309,7 +301,7 @@ pub mod tests {
             let pending = worker.close().finish().expect_err("held");
             drop(gate);
             assert!(reap(pending));
-            assert!(sunk.iter().eq(items.iter().map(shown)));
+            assert!(sunk.iter().eq(items.iter().map(snapshot)));
 
             // Without any offer there is nothing to lose.
             let (worker, _gate, sunk) = gated(|| Ok(()));
@@ -369,7 +361,7 @@ pub mod tests {
             // Nothing was offered after them, and the sink took all it got.
             assert!(worker.lost());
             assert!(!reap(worker.close()));
-            assert!(sunk.iter().eq([shown(&good)]));
+            assert!(sunk.iter().eq([snapshot(&good)]));
         });
     }
 
@@ -377,23 +369,8 @@ pub mod tests {
     fn a_stuck_sink_costs_only_the_offers_beyond_the_bound() {
         bounded(|| {
             let (mut worker, gate, sunk) = gated(|| Ok(()));
-            let mut queued = Vec::new();
-            // Every other record lacks what the one before it had.
-            let mut offer = |worker: &mut Worker, number: usize| {
-                let path = format!(r"C:\{number}.exe");
-                let version = number.is_multiple_of(2).then_some(path.as_str());
-                let item = Inspected {
-                    arch: version.and(Some("x64")),
-                    file_version: version,
-                    product_version: version,
-                    ..bare(&path)
-                };
-                let offer = worker.offer(&item);
-                if offer == Offer::Queued {
-                    queued.push(shown(&item));
-                }
-                offer
-            };
+            let path = |number: usize| format!(r"C:\{number}.exe");
+            let offer = |worker: &mut Worker, number| worker.offer(&bare(&path(number)));
             assert_eq!(offer(&mut worker, 0), Offer::Queued);
             // The sink has the first, so the queue is empty.
             let first = next(&sunk);
@@ -419,7 +396,8 @@ pub mod tests {
             }
             drop(gate);
             assert!(!reap(draining));
-            assert_eq!(queued.len(), 258);
+            let queued = (0..=256).chain([258]);
+            let queued = queued.map(|number| snapshot(&bare(&path(number))));
             assert!([first, second].into_iter().chain(sunk).eq(queued));
         });
     }
@@ -427,9 +405,8 @@ pub mod tests {
     #[test]
     fn a_failed_or_panicked_sink_gets_nothing_more_and_is_never_clean() {
         bounded(|| {
-            let fails: fn() -> Result<(), ()> = || Err(());
-            let panics: fn() -> Result<(), ()> = || resume_unwind(Box::new(()));
-            for end in [fails, panics] {
+            let ends: [fn() -> Result<(), ()>; 2] = [|| Err(()), || resume_unwind(Box::new(()))];
+            for end in ends {
                 for noticed in [false, true] {
                     let (mut worker, gate, sunk) = gated(end);
                     let item = bare("C:\\a.exe");
@@ -441,7 +418,7 @@ pub mod tests {
                     let draining = if noticed {
                         drop(gate);
                         // Seen without another offer, which then fails too.
-                        until(|| worker.lost().then_some(()));
+                        until(|| worker.lost());
                         assert_eq!(worker.offer(&item), Offer::Disconnected);
                         worker.close()
                     } else {

@@ -668,7 +668,7 @@ mod tests {
         inspect::CHECKS,
         inspection_worker::{
             Offer, Worker,
-            tests::{bare, gated, next, reap, shown},
+            tests::{bare, gated, next, reap, snapshot},
         },
         lifecycle::tests::{CONSUMER, Fake, SESSION, calls, running},
         pe::{le32, listed_fixture},
@@ -1484,7 +1484,7 @@ mod tests {
                 let lifecycle = Lifecycle::new(NoEtw);
                 let written =
                     deliver_observed(&lifecycle, &mut out, Route::Startup, 3, &path, |seen| {
-                        offer = Some((shown(&seen), worker.offer(&seen)));
+                        offer = Some((snapshot(&seen), worker.offer(&seen)));
                     });
                 assert_eq!(CHECKS.get(), checks + 1);
                 let (seen, offer) = offer.unwrap();
@@ -1493,7 +1493,8 @@ mod tests {
             let (mut worker, gate, sunk) = gated(|| Ok(()));
             let (written, first, offer) = report(&mut worker, "a.exe", &mut Vec::new());
             assert!(written && offer == Offer::Queued);
-            assert_eq!(next(&sunk), first);
+            // Compared without printing the fixture's path or file ID.
+            assert!(next(&sunk) == first);
             // Queued behind the first, this one outlives its failed report.
             let (written, second, offer) = report(&mut worker, "b.exe", &mut Closed(0));
             assert!(!written && offer == Offer::Queued);
@@ -1510,14 +1511,14 @@ mod tests {
             // Now there is room, but the unchanged file is not offered again,
             // so only the gap tells that it is missing.
             gate.send(()).unwrap();
-            assert_eq!(next(&sunk), second);
+            assert!(next(&sunk) == second);
             let mut out = Vec::new();
             assert!(!unoffered(&Lifecycle::new(NoEtw), &mut out, &path("c.exe")));
             assert!(out.is_empty());
             assert!(worker.lost());
             drop(gate);
             assert!(!reap(worker.close()));
-            assert!(sunk.iter().eq(vec![shown(&filler); 255]));
+            assert!(sunk.iter().eq(vec![snapshot(&filler); 255]));
         });
     }
 
