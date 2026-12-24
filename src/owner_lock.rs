@@ -64,7 +64,7 @@ use windows::Win32::{
     },
 };
 
-/// The only name ever opened.
+/// The only lock file name opened.
 const NAME: &str = "owner.lock";
 
 /// Which folder and file the lock is, both on one local NTFS volume.
