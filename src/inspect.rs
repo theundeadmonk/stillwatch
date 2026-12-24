@@ -432,6 +432,8 @@ impl Folder {
             | Open::FolderAndPermissions
             | Open::SyncFolder
             | Open::Listing => Op::AttributeOpen,
+            #[cfg(test)]
+            Open::OwnerLock => Op::DataOpen,
         };
         native::open(Some(self.handle.as_handle()), name, kind)
             .map(File::from)
