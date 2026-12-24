@@ -1,15 +1,15 @@
-//! Checking that a folder has the one owner and set of access rules proposed
-//! for the data of a future inventory writer.
+//! Checking that a folder, or a data file made inside it, has the one owner and
+//! set of access rules proposed for the data of a future inventory writer.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
-//! nothing creates such a folder yet.
+//! nothing creates such a folder or file yet.
 //!
-//! A match describes the rules read at that moment and nothing else. It is no
+//! A match describes what was read at that moment and nothing else. It is no
 //! permission to use, change, replace or delete anything, and does not show
 //! who had access before, what anyone can effectively do now, or that files
-//! inside are protected or safe. A refusal gives no reason and must never lead
-//! to replacing data: only the encoding measured on Windows is accepted, so an
-//! equivalent one may be refused. Nothing read is kept.
+//! inside a folder are protected or safe. A refusal gives no reason and must
+//! never lead to replacing data: only the encodings measured on Windows are
+//! accepted, so an equivalent one may be refused. Nothing read is kept.
 
 use crate::{candidates::MARKED, native};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
@@ -19,13 +19,18 @@ use windows::Win32::{
         DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, OWNER_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR,
     },
-    Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY,
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, GetFileInformationByHandle,
+    },
 };
 
-/// Bytes in the only descriptor accepted.
+/// Bytes in the only descriptor accepted for a folder.
 const BYTES: usize = 188;
 /// The same in little-endian 32-bit units, which all its parts are aligned to.
 const UNITS: usize = BYTES / size_of::<u32>();
+/// Bytes and units in the only descriptor accepted for a data file.
+const FILE_BYTES: usize = 164;
+const FILE_UNITS: usize = FILE_BYTES / size_of::<u32>();
 
 /// The first two units of a SID hold its revision, 1, then how many parts
 /// follow, then its authority in six big-endian bytes. These are the first
@@ -36,7 +41,7 @@ const SIX_PARTS: u32 = 0x0601;
 const CREATOR: u32 = 3 << 24;
 const NT: u32 = 5 << 24;
 
-/// Everything before the rules.
+/// Everything before a folder's rules.
 const HEADER: [u32; 11] = [
     // Revision 1 and control 0x9004: self-relative, with a protected DACL.
     0x9004_0001,
@@ -69,12 +74,54 @@ pub fn matches(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
     let Ok(attributes) = native::attributes(handle) else {
         return false;
     };
-    let mut descriptor = [0; UNITS];
+    read_descriptor(handle)
+        .is_some_and(|(descriptor, bytes)| fits(attributes, bytes, &descriptor, service))
+}
+
+/// Whether `handle` is a plain file with a single link, owned by the service
+/// with SID `S-1-5-80-` and then `service`, whose rules are exactly those
+/// measured on files which that service made in a folder `matches` accepts. It
+/// may be a database or one of the files SQLite keeps beside it.
+///
+/// The caller must supply a synchronous handle with `READ_CONTROL` and
+/// `FILE_READ_ATTRIBUTES` to the unnamed stream of a file on a local NTFS disk.
+/// It must have opened the expected name unfollowed, with cloud placeholders
+/// exposed, under parents it trusts and has pinned, and established through
+/// this handle which file it is. `service` must come from a trusted source
+/// independent of the file. Of all that, only that it is an unmarked file is
+/// checked.
+///
+/// SQLite may be using the file. The caller must share reading, writing and
+/// deleting, should not ask for access to the data, and should close the handle
+/// soon, as a deleted file can remain until its last handle closes. The handle
+/// keeps hold of the file but not of its name: the file can still be changed,
+/// renamed or deleted at any time, so having no link left can be an ordinary
+/// race.
+///
+/// The links are counted before the owner and rules are read, so the two may
+/// describe different moments, and either call can block. A match does not show
+/// that the file will keep a single link, what it contains, or that SQLite can
+/// safely open it. A refusal does not mean that it is damaged.
+pub fn matches_data_file(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `info` is a live local of the type the call fills, and the handle
+    // is borrowed open.
+    let read = unsafe { GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut info) };
+    read.is_ok()
+        && plain_file(&info)
+        && read_descriptor(handle)
+            .is_some_and(|(descriptor, bytes)| file_fits(bytes, &descriptor, service))
+}
+
+/// Reads the owner and rules of `handle`, and the size reported for them in
+/// bytes. `None` if that fails, as it does if they need more than `N` units.
+fn read_descriptor<const N: usize>(handle: BorrowedHandle<'_>) -> Option<([u32; N], u32)> {
+    let mut descriptor = [0; N];
     let size = size_of_val(&descriptor) as u32;
     let mut bytes = 0;
     // SAFETY: `descriptor` is a live local of `size` bytes, aligned for a
     // self-relative descriptor, and the handle is borrowed open.
-    let read = unsafe {
+    unsafe {
         GetKernelObjectSecurity(
             HANDLE(handle.as_raw_handle()),
             (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0,
@@ -82,9 +129,9 @@ pub fn matches(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
             size,
             &mut bytes,
         )
-    };
-    // A longer descriptor does not fit and fails the call.
-    read.is_ok() && fits(attributes, bytes, &descriptor, service)
+    }
+    .ok()?;
+    Some((descriptor, bytes))
 }
 
 /// Whether the attributes and the descriptor, reported as `bytes` long, are
@@ -98,9 +145,8 @@ fn fits(attributes: u32, bytes: u32, descriptor: &[u32; UNITS], service: &[u32; 
             .is_some_and(|rules| only_expected(rules, service))
 }
 
-/// Whether `rules` are the five expected ones, in any order. All of them only
-/// allow access, so their order changes nothing.
-fn only_expected(mut rules: &[u32], service: &[u32; 5]) -> bool {
+/// Whether `rules` are the five expected for a folder.
+fn only_expected(rules: &[u32], service: &[u32; 5]) -> bool {
     let &[a, b, c, d, e] = service;
     // Each starts with its size in bytes, inheritance flags and type, 0 to
     // allow, from the high half down. Its rights and SID follow.
@@ -117,8 +163,62 @@ fn only_expected(mut rules: &[u32], service: &[u32; 5]) -> bool {
         // an owner's implicit right to change permissions.
         &[0x0014_0900, 0x0010_0000, ONE_PART, CREATOR, 4],
     ];
-    // Together they are as long as `rules`, and each is used up once found, so
-    // reaching the end means that every one was there once.
+    each_once(rules, &mut expected)
+}
+
+/// Whether `info` is that of an unmarked file with a single link.
+fn plain_file(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
+    info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | MARKED) == 0 && info.nNumberOfLinks == 1
+}
+
+/// Whether the descriptor, reported as `bytes` long, is that of a data file
+/// made by `service`.
+fn file_fits(bytes: u32, descriptor: &[u32; FILE_UNITS], service: &[u32; 5]) -> bool {
+    let &[a, b, c, d, e] = service;
+    let header = [
+        // Revision 1 and control 0x8004: self-relative, with a DACL.
+        0x8004_0001,
+        // Offsets of the owner, group, SACL and DACL. Never followed.
+        20,
+        0,
+        0,
+        52,
+        // The owner, the service.
+        SIX_PARTS,
+        NT,
+        80,
+        a,
+        b,
+        c,
+        d,
+        e,
+        // The DACL: revision 2, 112 bytes and 4 rules.
+        0x0070_0002,
+        4,
+    ];
+    // Laid out as a folder's, all without flags.
+    let mut expected: [&[u32]; 4] = [
+        // SYSTEM and Administrators: full access.
+        &[0x0014_0000, 0x001F_01FF, ONE_PART, NT, 18],
+        &[0x0018_0000, 0x001F_01FF, TWO_PARTS, NT, 32, 544],
+        // The service: read, write and delete.
+        &[0x0028_0000, 0x0013_019F, SIX_PARTS, NT, 80, a, b, c, d, e],
+        // OWNER RIGHTS: synchronize, which takes away the service's implicit
+        // right as owner to change permissions.
+        &[0x0014_0000, 0x0010_0000, ONE_PART, CREATOR, 4],
+    ];
+    bytes as usize == FILE_BYTES
+        && descriptor
+            .strip_prefix(&header)
+            .is_some_and(|rules| each_once(rules, &mut expected))
+}
+
+/// Whether `rules` are the `expected` ones, in any order. All of them only
+/// allow access, so their order changes nothing. `expected` must be distinct
+/// and together as long as `rules`.
+fn each_once(mut rules: &[u32], expected: &mut [&[u32]]) -> bool {
+    // Each is used up once found, so reaching the end means that every one was
+    // there once.
     while !rules.is_empty() {
         let found = expected
             .iter_mut()
@@ -179,12 +279,17 @@ mod tests {
         ]
     }
 
-    /// The descriptor holding `rules`, with zeros after it if it is short, and
-    /// its size in bytes.
+    /// The folder's descriptor holding `rules`, as `encode` returns it.
     fn descriptor(rules: &[Vec<u8>]) -> ([u32; UNITS], u32) {
-        let owner = sid(5, &[32, 544]);
+        encode(0x9004, &sid(5, &[32, 544]), rules)
+    }
+
+    /// A descriptor in `N` units, with zeros after it if it is short, and its
+    /// size in bytes.
+    fn encode<const N: usize>(control: u16, owner: &[u8], rules: &[Vec<u8>]) -> ([u32; N], u32) {
         let rules_size = rules.concat().len() as u16;
-        let mut bytes = vec![1, 0, 0x04, 0x90];
+        let mut bytes = vec![1, 0];
+        bytes.extend(control.to_le_bytes());
         for offset in [20, 0, 0, 20 + owner.len() as u32] {
             bytes.extend(offset.to_le_bytes());
         }
@@ -193,7 +298,7 @@ mod tests {
         bytes.extend((8 + rules_size).to_le_bytes());
         bytes.extend((rules.len() as u32).to_le_bytes());
         bytes.extend(rules.concat());
-        let mut units = [0; UNITS];
+        let mut units = [0; N];
         for (unit, bytes) in units.iter_mut().zip(bytes.as_chunks().0) {
             *unit = u32::from_le_bytes(*bytes);
         }
@@ -286,6 +391,147 @@ mod tests {
             let attributes = native::attributes(folder.as_handle()).unwrap();
             assert_eq!(attributes & (FOLDER | MARKED), FOLDER);
             assert!(!matches(folder.as_handle(), &SERVICE));
+        }
+    }
+
+    /// The SID of the service with these last parts.
+    fn service_sid([a, b, c, d, e]: [u32; 5]) -> Vec<u8> {
+        sid(5, &[80, a, b, c, d, e])
+    }
+
+    /// The rules measured on a file made by `service`: SYSTEM, Administrators,
+    /// the service, OWNER RIGHTS.
+    fn file_rules(service: [u32; 5]) -> [Vec<u8>; 4] {
+        let file = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
+        [
+            allow(0, FILE_ALL_ACCESS.0, &sid(5, &[18])),
+            allow(0, FILE_ALL_ACCESS.0, &sid(5, &[32, 544])),
+            allow(0, file.0, &service_sid(service)),
+            allow(0, SYNCHRONIZE.0, &sid(3, &[4])),
+        ]
+    }
+
+    /// A file's descriptor, as `encode` returns it.
+    fn file_descriptor(owner: [u32; 5], rules: &[Vec<u8>]) -> ([u32; FILE_UNITS], u32) {
+        encode(0x8004, &service_sid(owner), rules)
+    }
+
+    #[test]
+    fn accepts_a_file_as_measured() {
+        // Made in a folder made natively, by .NET, and natively reordered.
+        for order in [[0, 1, 2, 3], [3, 0, 1, 2], [1, 0, 2, 3]] {
+            let rules = order.map(|index| file_rules(SERVICE)[index].clone());
+            let (units, bytes) = file_descriptor(SERVICE, &rules);
+            assert_eq!(bytes, 164);
+            assert!(file_fits(bytes, &units, &SERVICE), "{order:?}");
+        }
+    }
+
+    /// Tries every choice of up to four rules in every order, under the header
+    /// of a complete descriptor, so that only the rules can be refused.
+    #[test]
+    fn each_file_rule_is_needed_exactly_once_in_any_order() {
+        let mut choices = file_rules(SERVICE).to_vec();
+        let (complete, bytes) = file_descriptor(SERVICE, &choices);
+        // The fifth choice leaves a rule out.
+        choices.push(Vec::new());
+        let mut accepted = 0;
+        for number in 0..5_usize.pow(4) {
+            let mut order = [1, 5, 25, 125].map(|place| number / place % 5);
+            let rules = order.map(|index| choices[index].clone());
+            let (mut units, _) = file_descriptor(SERVICE, &rules);
+            units[..15].copy_from_slice(&complete[..15]);
+            let fits = file_fits(bytes, &units, &SERVICE);
+            order.sort_unstable();
+            assert_eq!(fits, order == [0, 1, 2, 3], "{number}");
+            accepted += usize::from(fits);
+        }
+        assert_eq!(accepted, 24);
+    }
+
+    /// Covers every field of the owner, header and rules.
+    #[test]
+    fn every_bit_of_a_file_descriptor_counts() {
+        let (units, bytes) = file_descriptor(SERVICE, &file_rules(SERVICE));
+        for bit in 0..FILE_BYTES * 8 {
+            let mut changed = units;
+            changed[bit / 32] ^= 1 << (bit % 32);
+            assert!(!file_fits(bytes, &changed, &SERVICE), "bit {bit}");
+        }
+        assert!(file_fits(bytes, &units, &SERVICE));
+    }
+
+    #[test]
+    fn a_file_must_belong_and_be_granted_to_the_same_expected_service() {
+        for part in 0..5 {
+            let mut other = SERVICE;
+            other[part] += 1;
+            for owner in [SERVICE, other] {
+                for granted in [SERVICE, other] {
+                    let (units, bytes) = file_descriptor(owner, &file_rules(granted));
+                    for expected in [SERVICE, other] {
+                        assert_eq!(
+                            file_fits(bytes, &units, &expected),
+                            owner == expected && granted == expected,
+                            "part {part}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_file_descriptor_must_be_exact() {
+        let (units, _) = file_descriptor(SERVICE, &file_rules(SERVICE));
+        for bytes in [0, 160, 163, 165, 168, 188, u32::MAX] {
+            assert!(!file_fits(bytes, &units, &SERVICE), "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn only_an_unmarked_file_with_one_link_is_accepted() {
+        let plain = |attributes, links| {
+            plain_file(&BY_HANDLE_FILE_INFORMATION {
+                dwFileAttributes: attributes,
+                nNumberOfLinks: links,
+                ..Default::default()
+            })
+        };
+        let archive = FILE_ATTRIBUTE_ARCHIVE.0;
+        assert!(plain(archive, 1));
+        assert!(plain(archive | FILE_ATTRIBUTE_HIDDEN.0, 1));
+        // The last link can be gone while the file is still open.
+        for links in [0, 2, u32::MAX] {
+            assert!(!plain(archive, links), "{links} links");
+        }
+        for refused in (0..32)
+            .map(|bit| 1 << bit)
+            .filter(|bit| (FOLDER | MARKED) & bit != 0)
+        {
+            assert!(!plain(archive | refused, 1), "{refused:#x}");
+        }
+    }
+
+    /// Reads a real file, which has no rules for this made-up service, also
+    /// through a handle that may not read its permissions.
+    #[test]
+    fn an_ordinary_file_is_refused() {
+        let exe = std::env::current_exe().unwrap();
+        for (access, readable) in [
+            (FILE_READ_ATTRIBUTES, false),
+            (FILE_READ_ATTRIBUTES | READ_CONTROL, true),
+        ] {
+            // Shares reading, writing and deleting by default.
+            let file = OpenOptions::new()
+                .access_mode((access | SYNCHRONIZE).0)
+                .open(&exe)
+                .unwrap();
+            let handle = file.as_handle();
+            assert_eq!(native::attributes(handle).unwrap() & (FOLDER | MARKED), 0);
+            // With room for any ordinary rules, only the access can fail it.
+            assert_eq!(read_descriptor::<1024>(handle).is_some(), readable);
+            assert!(!matches_data_file(handle, &SERVICE));
         }
     }
 }
