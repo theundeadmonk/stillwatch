@@ -7,8 +7,8 @@
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`. Only
 //! `create_location` creates such folders and the lock file, all new and empty.
 //! Only `install_location` calls it and records the result in the registry, where
-//! `with_recorded_location` finds it after a restart of the process. Nothing calls
-//! any of them outside tests.
+//! `with_recorded_location` finds it after a restart of the process, until
+//! `mark_for_reset` retires that record. Nothing calls any of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
 //! permission to use, change, replace or delete anything, and does not show
@@ -40,7 +40,7 @@ use windows::Win32::{
 mod record;
 mod setup;
 
-pub use record::{install_location, with_recorded_location};
+pub use record::{Reset, install_location, mark_for_reset, with_recorded_location};
 
 /// The names of the lock's folder and the data folder's parent in a location.
 const COORDINATION: &str = "coordination";
