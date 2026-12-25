@@ -232,7 +232,7 @@ fn open_expected(
     volume: u32,
     id: u64,
 ) -> Result<OwnedHandle, Refusal> {
-    let file = native::open(Some(parent), NAME, Open::OwnerLock).map_err(|status| {
+    let file = native::open(Some(parent), NAME, Open::UnsharedData).map_err(|status| {
         if status == STATUS_SHARING_VIOLATION {
             Refusal::Busy
         } else {

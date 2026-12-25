@@ -1,0 +1,497 @@
+//! Checking that a held data folder shows just one expected file, that no open
+//! handle conflicts with holding it, and that it has no other data streams.
+//!
+//! Test-only like its parent. Nothing is changed, and neither the file's data nor
+//! any path is read. What is listed is only compared, never opened or returned:
+//! the one name opened is the caller's.
+//!
+//! This is not a snapshot. Windows may or may not show a change made while a
+//! folder is being listed, and both the folder and the file's other streams can
+//! change while the file is held and right after. The second listing only notices
+//! an entry that was added after the first and is still there.
+
+use super::plain_folder;
+use crate::{
+    candidates::{self, MARKED},
+    native::{self, BATCH, Batch, Directory, Exposure, Open},
+    pe::le32,
+};
+use std::{
+    mem::{offset_of, replace},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle},
+};
+use windows::Win32::{
+    Foundation::{HANDLE, NTSTATUS},
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_STREAM_INFO, FileStreamInfo, GetFileInformationByHandleEx,
+    },
+};
+
+/// Tries once to confirm that `folder` lists nothing but the plain file `leaf`,
+/// before and after opening that file, and that it is the one with file ID `id`,
+/// is accepted by `matched` and has only its unnamed data stream. `false` gives
+/// no reason. Everything opened is closed again before this returns.
+///
+/// `folder` must be a held data folder that was already checked, on a local NTFS
+/// disk. `leaf` must be a valid single name and `id` a usable ID, both from a
+/// trusted source other than the folder. `matched` must check the owner, rules and
+/// links of the file it is given, as `matches_data_file` does. None of that is
+/// checked. The calls to Windows can block.
+///
+/// Meant only for a file that SQLite has closed, as opening it asks to share its
+/// data with no one. For a trusted, elevated caller, which may also write the
+/// file, an open that reads, writes or deletes it conflicts, whether it comes
+/// first or while this holds the file. Windows may let a caller that can only read
+/// the file share it with other readers all the same. Neither covers handles used
+/// only for attributes, other streams, new links, or a mapping that outlived its
+/// handle. So `true` does not show that nobody is using the file.
+#[must_use]
+pub fn only_file(
+    folder: BorrowedHandle<'_>,
+    leaf: &str,
+    id: u64,
+    matched: impl FnOnce(BorrowedHandle<'_>) -> bool,
+) -> bool {
+    // Covers every open, and ends before this returns.
+    let Some(exposed) = Exposure::new() else {
+        return false;
+    };
+    let mut batch = Box::new(Batch([0; BATCH]));
+    only_file_in_order(
+        || {
+            // Opened again each time, so that each listing starts afresh.
+            Directory::reopen(folder)
+                .is_ok_and(|opened| lists_only(leaf, &mut batch, |batch| opened.list(batch)))
+        },
+        || open_expected(&exposed, folder, leaf, id, matched),
+        |file| only_unnamed_stream(file.as_handle()),
+    )
+}
+
+/// Runs the steps of `only_file` in order, stopping at the first that fails. What
+/// `open` returns is kept until the second listing is done, then dropped.
+fn only_file_in_order<F>(
+    mut list: impl FnMut() -> bool,
+    open: impl FnOnce() -> Option<F>,
+    streams: impl FnOnce(&F) -> bool,
+) -> bool {
+    list() && open().is_some_and(|file| streams(&file) && list())
+}
+
+/// Whether the batches that `next` fills list the plain file `leaf`, compared
+/// exactly, and nothing else up to a clean end of the folder. Stops at the first
+/// entry or reply that does not suit.
+///
+/// Windows also lists the folder itself and its parent, as `.` and `..`. Each may
+/// appear once, and only as a folder. As with the file, neither may be marked:
+/// both were unmarked when they were held. One of the marks can also mean extended
+/// attributes in a listing, so something with those is refused too.
+fn lists_only(
+    leaf: &str,
+    batch: &mut Batch,
+    mut next: impl FnMut(&mut Batch) -> (NTSTATUS, usize),
+) -> bool {
+    let leaf: Vec<u8> = leaf.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // Whether `.`, `..` and the file were listed.
+    let mut listed = [false; 3];
+    // Ends by the fourth call: each earlier one lists at least one of the three.
+    loop {
+        let (status, information) = next(batch);
+        let Ok(reply) = candidates::reply(status, information) else {
+            return false;
+        };
+        let Some(length) = reply else {
+            return information == 0 && listed[2];
+        };
+        let mut rest = Some(&batch.0[..length]);
+        while let Some(bytes) = rest {
+            let Ok((record, following)) = candidates::record(bytes) else {
+                return false;
+            };
+            rest = following;
+            let entry = match record.name {
+                b".\0" if plain_folder(record.attributes) => 0,
+                b".\0.\0" if plain_folder(record.attributes) => 1,
+                name if name == leaf
+                    && record.attributes & (FILE_ATTRIBUTE_DIRECTORY.0 | MARKED) == 0 =>
+                {
+                    2
+                }
+                _ => return false,
+            };
+            if replace(&mut listed[entry], true) {
+                return false;
+            }
+        }
+    }
+}
+
+/// Opens `leaf` in `folder`, asking to share its data with no one, if it is the
+/// file with ID `id` on the folder's volume and `matched` accepts it.
+fn open_expected(
+    _exposed: &Exposure,
+    folder: BorrowedHandle<'_>,
+    leaf: &str,
+    id: u64,
+    matched: impl FnOnce(BorrowedHandle<'_>) -> bool,
+) -> Option<OwnedHandle> {
+    let volume = native::identity(folder).ok()?.volume;
+    let file = native::open(Some(folder), leaf, Open::UnsharedData).ok()?;
+    let found = native::identity(file.as_handle()).ok()?;
+    ((found.volume, found.id) == (volume, id) && matched(file.as_handle())).then_some(file)
+}
+
+/// Room for what Windows reports about a file's streams, aligned for it. The
+/// unnamed stream alone needs 38 bytes. More streams, or a long name, either fail
+/// for lack of room or are seen and refused.
+#[repr(C, align(8))]
+struct Streams([u8; 256]);
+
+/// The name of a file's unnamed data stream, `::$DATA` in UTF-16LE.
+const UNNAMED: &[u8; 14] = b":\0:\0$\0D\0A\0T\0A\0";
+
+/// Whether Windows reports the unnamed data stream as the only one of `file`,
+/// which must be on a local NTFS disk and opened for synchronous I/O.
+fn only_unnamed_stream(file: BorrowedHandle<'_>) -> bool {
+    // The call does not say how many bytes it filled. Starting from zeros, all of
+    // them can be read, and any it left alone cannot pass for a stream's name.
+    let mut streams = Streams([0; 256]);
+    // SAFETY: `streams` is a live local of the size passed, writable throughout and
+    // aligned to 8 bytes as the records need. The call only writes plain integers
+    // there, at most that many bytes, and keeps no pointer once it returns, as the
+    // file was opened for synchronous I/O. The handle is borrowed open.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileStreamInfo,
+            (&raw mut streams).cast(),
+            size_of::<Streams>() as u32,
+        )
+    };
+    read.is_ok() && names_only_unnamed(&streams)
+}
+
+/// Whether the first record is for the unnamed data stream and no other follows.
+/// Its sizes and what comes after its name are not looked at.
+fn names_only_unnamed(Streams(bytes): &Streams) -> bool {
+    le32(bytes, offset_of!(FILE_STREAM_INFO, NextEntryOffset)) == Some(0)
+        && le32(bytes, offset_of!(FILE_STREAM_INFO, StreamNameLength)) == Some(UNNAMED.len() as u32)
+        && bytes[offset_of!(FILE_STREAM_INFO, StreamName)..].starts_with(UNNAMED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        candidates::tests::{names, raw, replies},
+        writer_directory::{
+            Held, matches_data_file,
+            tests::{Fixture, NAME, OTHER, SERVICE},
+        },
+    };
+    use std::{
+        cell::RefCell,
+        fs::{self, File, OpenOptions},
+        io,
+        os::windows::fs::OpenOptionsExt,
+        path::PathBuf,
+    };
+    use windows::Win32::{
+        Foundation::{
+            ERROR_SHARING_VIOLATION, STATUS_ACCESS_DENIED, STATUS_NO_MORE_FILES, STATUS_SUCCESS,
+        },
+        Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN},
+    };
+
+    const PLAIN: u32 = FILE_ATTRIBUTE_ARCHIVE.0;
+    const FOLDER: u32 = FILE_ATTRIBUTE_DIRECTORY.0;
+    const DOT: (u32, &str) = (FOLDER, ".");
+    const DOTS: (u32, &str) = (FOLDER, "..");
+    const FILE: (u32, &str) = (PLAIN, NAME);
+
+    /// Runs the real check of a listing on `batches` and then `end`. Also returns
+    /// the number of calls.
+    fn listed(batches: Vec<Vec<u8>>, end: (NTSTATUS, usize)) -> (bool, usize) {
+        let mut calls = 0;
+        let mut next = replies(batches);
+        let only = lists_only(NAME, &mut Batch([0; BATCH]), |batch| {
+            calls += 1;
+            match next(batch) {
+                (STATUS_NO_MORE_FILES, _) => end,
+                reply => reply,
+            }
+        });
+        (only, calls)
+    }
+
+    const END: (NTSTATUS, usize) = (STATUS_NO_MORE_FILES, 0);
+
+    /// All `entries` in one batch, then a clean end.
+    fn lists(entries: &[(u32, &str)]) -> bool {
+        listed(vec![names(entries)], END).0
+    }
+
+    #[test]
+    fn one_file_is_accepted_however_its_listing_is_split() {
+        let split =
+            |parts: &[&[(u32, &str)]]| listed(parts.iter().map(|part| names(part)).collect(), END);
+        assert_eq!(split(&[&[DOT, DOTS, FILE]]), (true, 2));
+        assert_eq!(split(&[&[DOT, DOTS], &[FILE]]), (true, 3));
+        assert_eq!(split(&[&[DOT], &[DOTS], &[FILE]]), (true, 4));
+        // A fourth batch can only repeat an entry or add one.
+        for extra in [DOT, DOTS, FILE, (PLAIN, OTHER)] {
+            let parts = [&[DOT][..], &[DOTS], &[FILE], &[extra]];
+            assert_eq!(split(&parts), (false, 4), "{extra:?}");
+        }
+        // Their order does not matter, nor whether the folders are listed.
+        assert!(lists(&[FILE, DOTS, DOT]));
+        assert!(lists(&[FILE]));
+        assert!(lists(&[(PLAIN | FILE_ATTRIBUTE_HIDDEN.0, NAME)]));
+    }
+
+    #[test]
+    fn any_other_listing_is_refused() {
+        // Nothing, or not the file.
+        assert_eq!(listed(Vec::new(), END), (false, 1));
+        assert!(!lists(&[DOT, DOTS]));
+        // Another name instead of the file or beside it. All but the first two are
+        // close to an expected one.
+        let long = "n".repeat(300);
+        for other in [
+            OTHER, &long, "Data", "data-wal", "data ", "dat", "...", ". ", "\u{FF0E}",
+        ] {
+            for attributes in [PLAIN, FOLDER] {
+                let other = (attributes, other);
+                assert!(!lists(&[DOT, DOTS, other]), "{other:?}");
+                assert!(!lists(&[DOT, DOTS, FILE, other]), "{other:?}");
+            }
+        }
+        for repeated in [DOT, DOTS, FILE] {
+            assert!(!lists(&[DOT, DOTS, FILE, repeated]), "{repeated:?}");
+        }
+        // Not valid UTF-16.
+        assert!(!listed(vec![names(&[FILE]), raw(PLAIN, &[0xD800], 0)], END).0);
+        // It stops at the first, without another call.
+        let batches = vec![names(&[(PLAIN, OTHER)]), names(&[FILE])];
+        assert_eq!(listed(batches, END), (false, 1));
+    }
+
+    #[test]
+    fn an_entry_of_the_wrong_kind_or_with_a_mark_is_refused() {
+        assert!(!lists(&[DOT, DOTS, (FOLDER, NAME)]));
+        assert!(!lists(&[(PLAIN, "."), DOTS, FILE]));
+        assert!(!lists(&[DOT, (PLAIN, ".."), FILE]));
+        for mark in (0..32).map(|bit| 1 << bit).filter(|bit| MARKED & bit != 0) {
+            assert!(!lists(&[DOT, DOTS, (PLAIN | mark, NAME)]), "{mark:#x}");
+            assert!(!lists(&[(FOLDER | mark, "."), DOTS, FILE]), "{mark:#x}");
+            assert!(!lists(&[DOT, (FOLDER | mark, ".."), FILE]), "{mark:#x}");
+        }
+    }
+
+    /// The file was already listed as expected each time.
+    #[test]
+    fn a_malformed_listing_or_one_without_a_clean_end_is_refused() {
+        let whole = names(&[DOT, DOTS, FILE]);
+        assert!(!listed(vec![whole[..whole.len() - 1].to_vec()], END).0);
+        assert!(!listed(vec![whole.clone(), vec![0; 8]], END).0);
+        for end in [
+            (STATUS_NO_MORE_FILES, 1),
+            (STATUS_ACCESS_DENIED, 0),
+            (STATUS_SUCCESS, 0),
+            (STATUS_SUCCESS, BATCH + 1),
+        ] {
+            assert_eq!(listed(vec![whole.clone()], end), (false, 2), "{end:?}");
+        }
+    }
+
+    /// What Windows reports for the unnamed stream alone, with every byte that does
+    /// not count set.
+    fn unnamed() -> Streams {
+        let mut bytes = [0xFF; 256];
+        bytes[..8].copy_from_slice(&[0, 0, 0, 0, 14, 0, 0, 0]);
+        let name: Vec<u8> = "::$DATA"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bytes[24..38].copy_from_slice(&name);
+        Streams(bytes)
+    }
+
+    #[test]
+    fn only_a_single_record_for_the_unnamed_stream_is_accepted() {
+        assert!(names_only_unnamed(&unnamed()));
+        // Covers a next record, another length and another name.
+        for bit in (0..8 * 8).chain(24 * 8..38 * 8) {
+            let mut changed = unnamed();
+            changed.0[bit / 8] ^= 1 << (bit % 8);
+            assert!(!names_only_unnamed(&changed), "bit {bit}");
+        }
+        // Nothing was written, or not the name.
+        assert!(!names_only_unnamed(&Streams([0; 256])));
+        let mut nameless = unnamed();
+        nameless.0[24..].fill(0);
+        assert!(!names_only_unnamed(&nameless));
+    }
+
+    /// Notes when it is dropped.
+    struct Noted<'a>(&'a RefCell<Vec<&'static str>>);
+
+    impl Drop for Noted<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("release");
+        }
+    }
+
+    /// Runs the real sequence with steps that only note that they ran, of which the
+    /// one numbered `fails` fails.
+    fn steps(fails: usize) -> (bool, Vec<&'static str>) {
+        let ran = RefCell::new(Vec::new());
+        let step = |label| {
+            ran.borrow_mut().push(label);
+            ran.borrow().len() != fails + 1
+        };
+        let only = only_file_in_order(
+            || step("list"),
+            || step("open").then(|| Noted(&ran)),
+            |_| step("streams"),
+        );
+        (only, ran.into_inner())
+    }
+
+    #[test]
+    fn the_file_is_held_from_its_checks_until_the_second_listing_is_done() {
+        let all = ["list", "open", "streams", "list", "release"];
+        assert_eq!(steps(0), (false, all[..1].to_vec()));
+        assert_eq!(steps(1), (false, all[..2].to_vec()));
+        assert_eq!(
+            steps(2),
+            (false, vec!["list", "open", "streams", "release"])
+        );
+        // Only the second listing fails.
+        assert_eq!(steps(3), (false, all.to_vec()));
+        assert_eq!(steps(4), (true, all.to_vec()));
+    }
+
+    /// A held folder with one closed file in it, both ordinary and named `NAME`.
+    struct Data {
+        // Closed before the fixture removes it.
+        folder: OwnedHandle,
+        id: u64,
+        fixture: Fixture,
+    }
+
+    impl Data {
+        fn new(label: &str) -> Self {
+            let fixture = Fixture::new(label);
+            let identity = fixture.create();
+            let folder = fixture.hold(Held::Data, identity).unwrap();
+            let file = File::create_new(fixture.path(NAME).join(NAME)).unwrap();
+            let id = native::identity(file.as_handle()).unwrap().id;
+            Self {
+                folder,
+                id,
+                fixture,
+            }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.fixture.path(NAME).join(name)
+        }
+
+        /// Everything `only_file` does, except that `meanwhile` runs instead of the
+        /// check of the owner and rules, which only an administrator could set up as
+        /// expected. Also returns whether it got that far.
+        fn only(&self, leaf: &str, id: u64, meanwhile: impl FnOnce()) -> (bool, bool) {
+            let mut opened = false;
+            let only = only_file(self.folder.as_handle(), leaf, id, |_| {
+                opened = true;
+                meanwhile();
+                true
+            });
+            // Nothing is left open, whatever the result.
+            let alone = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(self.path(NAME));
+            assert!(alone.is_ok());
+            (only, opened)
+        }
+
+        fn check(&self) -> (bool, bool) {
+            self.only(NAME, self.id, || {})
+        }
+    }
+
+    /// This user may also write the fixture's file, as an elevated caller may write
+    /// a real one, which makes sharing nothing exclude every open of its data.
+    #[test]
+    fn a_closed_file_alone_is_accepted_and_held_meanwhile() {
+        let data = Data::new("only");
+        let conflicts = || {
+            let error = |result: io::Result<()>| result.unwrap_err().raw_os_error();
+            let path = data.path(NAME);
+            for (read, write) in [(true, false), (false, true)] {
+                let other = OpenOptions::new().read(read).write(write).open(&path);
+                let violation = Some(ERROR_SHARING_VIOLATION.0 as i32);
+                assert_eq!(error(other.map(drop)), violation);
+                assert_eq!(error(fs::rename(&path, data.path(OTHER))), violation);
+            }
+        };
+        assert_eq!(data.only(NAME, data.id, conflicts), (true, true));
+        // One that is already open is a conflict too, however much it shares.
+        let other = File::open(data.path(NAME)).unwrap();
+        assert!(!only_file(data.folder.as_handle(), NAME, data.id, |_| true));
+        drop(other);
+        assert_eq!(data.check(), (true, true));
+    }
+
+    #[test]
+    fn a_file_of_another_id_or_name_or_that_does_not_match_is_refused() {
+        let data = Data::new("other");
+        for id in [data.id ^ 1, data.id ^ 1 << 32] {
+            assert_eq!(data.only(NAME, id, || {}), (false, false), "{id:#x}");
+        }
+        // Windows would open the file by the first of these.
+        for leaf in ["Data", OTHER] {
+            assert_eq!(data.only(leaf, data.id, || {}), (false, false), "{leaf}");
+        }
+        let folder = data.folder.as_handle();
+        assert!(!only_file(folder, NAME, data.id, |_| false));
+        // An ordinary file does not have the owner and rules of a data file.
+        assert!(!only_file(folder, NAME, data.id, |file| {
+            matches_data_file(file, &SERVICE)
+        }));
+        assert_eq!(data.check(), (true, true));
+    }
+
+    #[test]
+    fn an_extra_file_or_folder_is_refused_even_if_added_after_the_first_listing() {
+        let data = Data::new("extra");
+        let path = data.path(OTHER);
+        // The file is opened, so only the second listing can refuse what was added.
+        let added = data.only(NAME, data.id, || fs::write(&path, b"").unwrap());
+        assert_eq!(added, (false, true));
+        assert_eq!(data.check(), (false, false));
+        fs::remove_file(&path).unwrap();
+        let added = data.only(NAME, data.id, || fs::create_dir(&path).unwrap());
+        assert_eq!(added, (false, true));
+        assert_eq!(data.check(), (false, false));
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(data.check(), (true, true));
+    }
+
+    /// The listing does not show streams, so the file is still opened.
+    #[test]
+    fn an_extra_stream_is_refused() {
+        let data = Data::new("stream");
+        // One that fits in what is read beside the unnamed one, and one that does not.
+        for name in ["extra", &"n".repeat(200)] {
+            assert_eq!(data.check(), (true, true));
+            let stream = data.path(&format!("{NAME}:{name}"));
+            fs::write(&stream, b"kept").unwrap();
+            assert_eq!(data.check(), (false, true), "{name}");
+            assert_eq!(fs::read(&stream).unwrap(), b"kept");
+            fs::remove_file(&stream).unwrap();
+        }
+    }
+}

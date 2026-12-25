@@ -102,9 +102,10 @@ pub enum Open {
     Listing,
     /// As `DataAndPermissions`, but asks to share the data with no one. If this
     /// user may only read the file, Windows can still let others open it who
-    /// share reading. Only for the test-only owner lock.
+    /// share reading. Other streams, attributes and links are not covered. Only
+    /// for the test-only owner lock and for checking a closed data file.
     #[cfg(test)]
-    OwnerLock,
+    UnsharedData,
     /// A folder that is already open, opened again by an empty name to hold it
     /// in place: also allowed to add files and read the folder's permissions,
     /// but not sharing deletion. Any other name, or no parent, is refused, as on
@@ -175,7 +176,7 @@ pub fn open(
             unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
         ),
         #[cfg(test)]
-        Open::OwnerLock => (data | READ_CONTROL, FILE_SHARE_MODE(0), file),
+        Open::UnsharedData => (data | READ_CONTROL, FILE_SHARE_MODE(0), file),
         #[cfg(test)]
         Open::HoldFolder | Open::HoldParent if parent.is_none() || !name.is_empty() => {
             return Err(STATUS_INVALID_PARAMETER);
