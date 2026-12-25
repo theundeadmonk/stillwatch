@@ -9,10 +9,12 @@
 //! Only `install_location` calls it and records the result in the registry, where
 //! `with_recorded_location` finds it after a restart of the process, until
 //! `mark_for_reset` retires that record. Only `create_inventory_file` creates the
-//! inventory file, new and empty, and returns its ID. Only `bind_file` adds that
-//! file to an active record. It and `check_retired_file`, which looks for that file
-//! once the record is retired, are all that list a data folder. Nothing calls any
-//! of them outside tests, and nothing passes the ID from one to the other.
+//! inventory file, new and empty, and returns its ID. Only
+//! `create_and_send_inventory_file` calls it and sends that ID to the installer's
+//! `FileIdReceiver`. The installer must then pass it to `bind_file`, which alone adds
+//! that file to an active record. That and `check_retired_file`, which looks for that
+//! file once the record is retired, are all that list a data folder. Nothing calls any
+//! of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
 //! permission to use, change, replace or delete anything, and does not show
@@ -42,9 +44,11 @@ use windows::Win32::{
 };
 
 mod contents;
+mod handoff;
 mod record;
 mod setup;
 
+pub use handoff::{FileIdReceiver, create_and_send_inventory_file};
 pub use record::{
     Reset, bind_file, check_retired_file, create_inventory_file, install_location, mark_for_reset,
     with_recorded_location,
@@ -681,7 +685,6 @@ fn parent_fits(
 /// Whether the descriptor, reported as `bytes` long, is that of `role` set up
 /// for `service`.
 fn role_fits(role: Role, bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> bool {
-    let &[a, b, c, d, e] = service;
     // The service may read attributes and permissions, and synchronize. The lock
     // file also lets its data be read, with the bit that would allow listing on a
     // folder. The data folder's parent also lets the service pass through it.
@@ -694,6 +697,20 @@ fn role_fits(role: Role, bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[
         Role::LockFile => (0, 0x0012_0081),
         Role::DataParent => (0x0300, 0x0012_00A0),
     };
+    bytes as usize == ROLE_BYTES && three_rules(flags, rights, descriptor, service)
+}
+
+/// Whether the descriptor is owned by Administrators and has exactly three protected
+/// rules, in any order: full access for SYSTEM and Administrators, both with the
+/// inheritance `flags`, and `rights` for `service`. The caller must check the size
+/// that Windows reported for it.
+fn three_rules(
+    flags: u32,
+    rights: u32,
+    descriptor: &[u32; ROLE_UNITS],
+    service: &[u32; 5],
+) -> bool {
+    let &[a, b, c, d, e] = service;
     let header = [
         // Revision 1 and control 0x9004: self-relative, with a protected DACL.
         0x9004_0001,
@@ -719,10 +736,9 @@ fn role_fits(role: Role, bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[
         // The service, never inherited.
         &[0x0028_0000, rights, SIX_PARTS, NT, 80, a, b, c, d, e],
     ];
-    bytes as usize == ROLE_BYTES
-        && descriptor
-            .strip_prefix(&header)
-            .is_some_and(|rules| each_once(rules, &mut expected))
+    descriptor
+        .strip_prefix(&header)
+        .is_some_and(|rules| each_once(rules, &mut expected))
 }
 
 /// Whether `rules` are exactly the `expected` ones, in any order. All of them

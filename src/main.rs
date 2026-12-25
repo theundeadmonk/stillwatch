@@ -39,8 +39,9 @@ mod tree;
 /// owner lock or the lock's own folder, and holds such a data folder and its
 /// parent, alone or with that lock in one location. Can also create such a
 /// location, empty, and record it in the registry for later process starts, create
-/// its one empty file, add that file, closed, to the record, retire the record, or
-/// check that a retired one still holds just that file. Also test-only.
+/// its one empty file, send that file's ID from the service to the installer, add the
+/// file, closed, to the record, retire the record, or check that a retired one still
+/// holds just that file. Also test-only.
 #[cfg(test)]
 mod writer_directory;
 /// Checks this process's token against one service profile, also test-only.
