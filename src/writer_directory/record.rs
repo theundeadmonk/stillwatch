@@ -8,10 +8,12 @@
 //! has succeeded. The registry and the disk are not changed together, and nothing
 //! here retries, resumes, repairs or removes what an attempt left behind.
 //!
-//! A new record names no file. `bind_file` can add, once, the name and ID of the
-//! one inventory file, so that a later process need not be told that ID or learn it
-//! from whatever file is there by then. It stays in the same value, so the file and
-//! its location are always read, compared and retired together.
+//! A new record names no file. `create_inventory_file` can create the one inventory
+//! file, empty, and returns its ID without recording it, as the service may only
+//! read the key. `bind_file` can add, once, the name and ID of that file, so that a
+//! later process need not be told that ID or learn it from whatever file is there by
+//! then. It stays in the same value, so the file and its location are always read,
+//! compared and retired together.
 //!
 //! A retired record differs only in its first bytes, so it still says which
 //! objects it was about. It is written only while the location's lock is held.
@@ -33,7 +35,9 @@ use super::{
 };
 use crate::{
     inspect,
+    native::{self, Exposure, Identity},
     owner_lock::{ExpectedLock, Refusal},
+    writer_token,
 };
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 use windows::{
@@ -228,6 +232,121 @@ fn use_in_order<K, R>(
     )
 }
 
+/// Tries once to create the empty inventory file `leaf` in the data folder of the
+/// storage location `name` in `root`, whose active record names no file yet, and
+/// returns its file ID, read from the very handle that created it. The file must be
+/// new, on the location's volume, and pass `matches_data_file`. The location's lock
+/// and data folder are held until it is closed again, and released before this
+/// returns. The key is only read, and neither SQLite nor a listing is used.
+///
+/// The caller must be the trusted one-time setup code of the service itself, not the
+/// normal monitor. Its process must already have the profile that
+/// `writer_token::matches` requires, which is checked before anything is read. It
+/// must know that this location was only just installed, protected and empty, and
+/// that nobody else writes to it or uses its data, and must not impersonate or change
+/// its identity meanwhile. Neither a record without a file nor a missing file shows
+/// that. `parent`, `root`, `name` and `service` must be as `with_recorded_location`
+/// requires. `leaf` must be the one name that this installation fixes for its
+/// database, from a trusted source, never one that a user chose. Of all that, only
+/// the profile, the record and that `leaf` is a single valid name are checked.
+///
+/// The ID means something only together with this volume, folder, `leaf` and
+/// installation, and must not be logged. It is meant for the trusted installer, but
+/// nothing here hands it over: how it gets there in a trusted way remains open. The
+/// installer must then keep the service stopped and give the ID to `bind_file` while
+/// the file is still empty and closed, before SQLite ever uses it.
+///
+/// `Busy` comes only from opening the lock file, with nothing created. `Unavailable`
+/// is anything else, and can leave an empty file behind. The same is true if the
+/// process ends before this returns. This is meant to be called only once, which is
+/// not enforced: a second call is refused only while something has that name. After a
+/// failure, or if the ID was lost, it must not be tried again. The ID must never be
+/// looked up from the file that is there, nor that file removed or replaced. The
+/// service must stay disabled until someone has looked into it.
+///
+/// Success is no permission to open the file, with SQLite or otherwise, to enable
+/// the service, or to repair or remove anything. It does not show that the folder
+/// holds nothing else, such as files that SQLite would recover from, that the file
+/// has no other stream or stays the same, that its ID will not be reused, or what is
+/// left after a power loss. The calls to Windows can block.
+#[must_use = "the ID cannot be found out again, and a failure may leave a file"]
+pub fn create_inventory_file(
+    parent: &Owned<HKEY>,
+    root: BorrowedHandle<'_>,
+    name: &str,
+    service: &[u32; 5],
+    leaf: &str,
+) -> Result<u64, Refusal> {
+    create_in_order(
+        name,
+        service,
+        leaf,
+        || writer_token::matches(service),
+        |access| read(parent, access, service),
+        |expected, data_id, used| hold(root, name, service, expected, data_id, used),
+        |data| {
+            let file = setup::create_file(data.folder.as_handle(), leaf).ok()?;
+            let found = native::identity(file.as_handle()).ok()?;
+            Some((file, found))
+        },
+        |file| matches_data_file(file.as_handle(), service),
+    )
+}
+
+/// Runs the steps of `create_inventory_file` in order, stopping at the first that
+/// fails. Nothing is read for an invalid `leaf` or without the right profile, and
+/// nothing is held for a record that already has a file. `create` returns the new
+/// file and what its handle says it is. The file is dropped while all is still held.
+#[expect(clippy::too_many_arguments, reason = "each step is given separately")]
+fn create_in_order<K, F>(
+    name: &str,
+    service: &[u32; 5],
+    leaf: &str,
+    qualified: impl FnOnce() -> bool,
+    read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
+    hold: impl FnOnce(ExpectedLocation, u64, Use<'_, u64>) -> Result<Option<u64>, Refusal>,
+    create: impl FnOnce(&HeldDirectory<'_>) -> Option<(F, Identity)>,
+    check: impl FnOnce(&F) -> bool,
+) -> Result<u64, Refusal> {
+    if !inspect::valid_name(leaf) || !qualified() {
+        return Err(Refusal::Unavailable);
+    }
+    recheck_in_order(
+        State::Active,
+        REG_SAM_FLAGS(0),
+        name,
+        service,
+        read,
+        hold,
+        |found| {
+            let Recorded {
+                expected,
+                data_id,
+                file: None,
+            } = found
+            else {
+                return None;
+            };
+            Some(move |key, data: &HeldDirectory<'_>| {
+                drop(key);
+                // Covers creating and checking the file, and ends after it is closed.
+                let _exposed = Exposure::new()?;
+                let (file, Identity { volume, id, .. }) = create(data)?;
+                if volume != expected.lock.volume || !check(&file) {
+                    return None;
+                }
+                // Only an ID that could be recorded with this location is usable.
+                let bound = Recorded {
+                    expected,
+                    data_id,
+                    file: Some(BoundFile { leaf, id }),
+                };
+                encode(State::Active, name, service, bound).map(|_| id)
+            })
+        },
+    )
+}
+
 /// Tries once to add the inventory file to the active record of the storage
 /// location `name` in `root`, and to have Windows write that to the disk. The file
 /// is `leaf` in the data folder, with file ID `id` on the location's volume, and
@@ -241,10 +360,11 @@ fn use_in_order<K, R>(
 /// `service` must be as `with_recorded_location` requires. `leaf` must be the one
 /// name that this installation fixes for its database.
 ///
-/// `id` must have been read when that file was newly created in this folder, and
-/// have reached the caller in a way it trusts. It must never be looked up from the
-/// folder or the file that is there now, as any replacement would then be accepted.
-/// None of that is checked, and nothing here can supply such an ID.
+/// `id` must be what `create_inventory_file` returned when the service newly created
+/// that file in this folder, and have reached the caller in a way it trusts. It must
+/// never be looked up from the folder or the file that is there now, as any
+/// replacement would then be accepted. None of that is checked, and nothing here
+/// hands the ID over from the service.
 ///
 /// Only a record without a file is accepted. Another is refused unchanged, even if
 /// it already names this very file, so a file is never replaced or bound again.
@@ -811,7 +931,8 @@ fn key_fits(bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> b
 mod tests {
     use super::*;
     use crate::writer_directory::{
-        Reset, bind_file, check_retired_file, install_location, mark_for_reset,
+        Reset, bind_file, check_retired_file, create_inventory_file, install_location,
+        mark_for_reset,
         tests::{Fixture, NAME, OTHER, allow, converted, service_sid, sid},
         with_recorded_location,
     };
@@ -1241,6 +1362,44 @@ mod tests {
             (used, self.ran.into_inner())
         }
 
+        /// As `create_inventory_file` does, for a file that is said to be on `volume`
+        /// with ID `id`. If that succeeds, it must return just that ID.
+        fn created(
+            self,
+            leaf: &str,
+            volume: u32,
+            id: u64,
+        ) -> (Result<(), Refusal>, Vec<&'static str>) {
+            /// Notes when it is closed.
+            struct New<'a>(&'a Steps);
+            impl Drop for New<'_> {
+                fn drop(&mut self) {
+                    self.0.step("close");
+                }
+            }
+            let created = create_in_order(
+                NAME,
+                &SERVICE,
+                leaf,
+                || self.step("profile").is_some(),
+                |access| self.read(access),
+                |expected, data_id, use_it| self.hold(expected, data_id, use_it),
+                |_| {
+                    self.step("create")?;
+                    let attributes = 0;
+                    let found = Identity {
+                        attributes,
+                        volume,
+                        id,
+                    };
+                    Some((New(&self), found))
+                },
+                |_| self.step("check").is_some(),
+            );
+            let created = created.map(|returned| assert_eq!(returned, id));
+            (created, self.ran.into_inner())
+        }
+
         /// As `bind_file` does.
         fn bound(self, leaf: &str, id: u64) -> (Result<(), Refusal>, Vec<&'static str>) {
             let bound = bind_in_order(
@@ -1338,6 +1497,9 @@ mod tests {
             assert_eq!(steps().used(), read);
             assert_eq!(steps().marked(Reset::Begin), read_to_write);
             assert_eq!(steps().bound(OTHER, FILE_ID), read_to_write);
+            let ran = ["profile", "read", "hold", "read", "release"].to_vec();
+            let refused = (Err(Refusal::Unavailable), ran);
+            assert_eq!(steps().created(OTHER, VOLUME, FILE_ID), refused);
         }
         let retired_bound = retired_bound_value();
         for second in [
@@ -1382,6 +1544,100 @@ mod tests {
         assert_eq!(steps(active_value()).bound(OTHER, FILE_ID), done(&bound));
         let checked = done(&["read", "hold", "read", "check", "release"]);
         assert_eq!(steps(retired_bound_value()).checked(OTHER), checked);
+    }
+
+    /// Everything `create_inventory_file` does, in order.
+    const CREATING: [&str; 8] = [
+        "profile", "read", "hold", "read", "create", "check", "close", "release",
+    ];
+
+    #[test]
+    fn a_new_file_is_checked_and_closed_while_all_is_held() {
+        let steps = Steps::unchanged(active_value());
+        let created = steps.created(OTHER, VOLUME, FILE_ID);
+        assert_eq!(created, (Ok(()), CREATING.to_vec()));
+    }
+
+    /// Nothing follows what fails but closing the file and releasing the location. A
+    /// file that was created stays.
+    #[test]
+    fn creating_the_file_stops_at_the_first_step_that_fails() {
+        let steps = || Steps::unchanged(active_value());
+        let refused = |ran: &[&'static str]| (Err(Refusal::Unavailable), ran.to_vec());
+        // Not even the profile is checked for a name that no file can have.
+        for leaf in [
+            "",
+            "..",
+            "data\\other",
+            "data/other",
+            "data:other",
+            "other.",
+        ] {
+            let created = steps().created(leaf, VOLUME, FILE_ID);
+            assert_eq!(created, refused(&[]), "{leaf}");
+        }
+        for (fails, ran) in [
+            // Nothing is read without the right profile.
+            ("profile", &CREATING[..1]),
+            ("read", &CREATING[..2]),
+            (
+                "create",
+                &["profile", "read", "hold", "read", "create", "release"],
+            ),
+            ("check", &CREATING),
+        ] {
+            let mut steps = steps();
+            steps.fails = fails;
+            let created = steps.created(OTHER, VOLUME, FILE_ID);
+            assert_eq!(created, refused(ran), "{fails}");
+        }
+        // That the lock is in use is passed on.
+        for refusal in [Refusal::Busy, Refusal::Unavailable] {
+            let mut steps = steps();
+            steps.refusal = Some(refusal);
+            let created = steps.created(OTHER, VOLUME, FILE_ID);
+            assert_eq!(created, (Err(refusal), CREATING[..2].to_vec()));
+        }
+    }
+
+    #[test]
+    fn a_new_file_on_another_volume_or_with_an_unusable_id_is_refused() {
+        let created = |volume, id| {
+            let steps = Steps::unchanged(active_value());
+            let (created, ran) = steps.created(OTHER, volume, id);
+            assert_eq!(ran.last(), Some(&"release"));
+            assert!(ran.contains(&"create") && ran.contains(&"close"));
+            created
+        };
+        assert_eq!(created(VOLUME, FILE_ID), Ok(()));
+        for volume in [0, VOLUME ^ 1, u32::MAX] {
+            let refused = Err(Refusal::Unavailable);
+            assert_eq!(created(volume, FILE_ID), refused, "{volume:#x}");
+        }
+        // Also not that of something else in the location.
+        for id in IDS.into_iter().chain([0, u64::MAX]) {
+            let refused = Err(Refusal::Unavailable);
+            assert_eq!(created(VOLUME, id), refused, "{id:#x}");
+        }
+    }
+
+    /// Nothing is held, let alone created.
+    #[test]
+    fn no_file_is_created_for_a_record_that_names_one_is_retired_or_malformed() {
+        let malformed = (REG_BINARY, record(NAME)[..NAME_AT].to_vec());
+        for value in [
+            bound_value(),
+            retired_value(),
+            retired_bound_value(),
+            malformed,
+        ] {
+            // Also not another one.
+            for leaf in [OTHER, "new"] {
+                let created = Steps::unchanged(value.clone()).created(leaf, VOLUME, FILE_ID);
+                let refused = (Err(Refusal::Unavailable), CREATING[..2].to_vec());
+                assert_eq!(created, refused, "{leaf}");
+            }
+        }
     }
 
     /// Whatever fails is not tried again, and nothing follows it. After a failed
@@ -1559,9 +1815,10 @@ mod tests {
         unsafe { Owned::new(key) }
     }
 
-    /// Calls all five for real, with a key that exists on every Windows. It is
+    /// Calls all six for real, with a key that exists on every Windows. It is
     /// volatile, so Windows would refuse to create a lasting key in it even if
-    /// setup went on to try. The others end at the missing key.
+    /// setup went on to try. Creating the file already ends at this process's profile,
+    /// which is not that of a service, and the others at the missing key.
     #[test]
     fn an_invalid_name_or_a_missing_key_is_refused_without_changing_anything() {
         let parent = hardware();
@@ -1579,6 +1836,8 @@ mod tests {
             let marked = mark_for_reset(&parent, root, NAME, &SERVICE, reset);
             assert_eq!(marked, Err(Refusal::Unavailable), "{reset:?}");
         }
+        let created = create_inventory_file(&parent, root, NAME, &SERVICE, OTHER);
+        assert_eq!(created, Err(Refusal::Unavailable));
         let bound = bind_file(&parent, root, NAME, &SERVICE, OTHER, FILE_ID);
         assert_eq!(bound, Err(Refusal::Unavailable));
         let checked = check_retired_file(&parent, root, NAME, &SERVICE, OTHER);

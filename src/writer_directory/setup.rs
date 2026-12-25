@@ -1,9 +1,12 @@
-//! Creating the empty storage location that `with_locked_location` accepts.
+//! Creating the empty storage location that `with_locked_location` accepts, and
+//! the empty inventory file in its data folder.
 //!
-//! Test-only like its parent, and nothing calls it outside tests. Each object is
-//! created with its final owner and protected rules, never opened if its name is
-//! taken and never given them afterwards. Creating five objects is not atomic,
-//! and nothing here resumes, repairs or removes what an attempt left behind.
+//! Test-only like its parent, and nothing calls it outside tests. Nothing is
+//! opened if its name is taken. The location's five objects are each created with
+//! their final owner and protected rules, never given them afterwards. The file,
+//! which the service creates itself, instead gets the service's default owner and
+//! the rules it inherits. Creating several objects is not atomic, and nothing here
+//! resumes, repairs or removes what an attempt left behind.
 
 use super::{
     COORDINATION, DATA, ExpectedLocation, INVENTORY, Role, matches, matches_owner_lock,
@@ -16,13 +19,17 @@ use crate::{
     owner_lock::{self, ExpectedLock},
     permissions,
 };
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::{
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    ptr,
+};
 use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_NO_RECALL,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS,
+            NtCreateFile,
         },
     },
     Win32::{
@@ -38,7 +45,7 @@ use windows::{
             PSECURITY_DESCRIPTOR,
         },
         Storage::FileSystem::{
-            FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES,
+            FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES,
             FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_MODE, FILE_SHARE_READ,
             FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
         },
@@ -216,26 +223,6 @@ fn create(
     name: &str,
     service: &[u32; 5],
 ) -> Result<OwnedHandle, NTSTATUS> {
-    // Windows would also accept a path to something further inside.
-    if !inspect::valid_name(name) {
-        return Err(STATUS_OBJECT_NAME_INVALID);
-    }
-    let mut units: Vec<u16> = name.encode_utf16().collect();
-    let bytes = u16::try_from(units.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-    let unicode = UNICODE_STRING {
-        Length: bytes,
-        MaximumLength: bytes,
-        Buffer: PWSTR(units.as_mut_ptr()),
-    };
-    let descriptor = descriptor(&new.rules(service)).ok_or(STATUS_INVALID_SECURITY_DESCR)?;
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: HANDLE(parent.as_raw_handle()),
-        ObjectName: &unicode,
-        Attributes: OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: descriptor.0.cast(),
-        ..Default::default()
-    };
     // Each asks for a right that makes sharing apply to it, so that a folder
     // stays under its name while open.
     let right = match new {
@@ -252,9 +239,72 @@ fn create(
             (FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE)
         }
     };
+    let rules = new.rules(service);
+    create_new(parent, name, Some(&rules), right, share, options)
+}
+
+/// Creates the empty file `name` in `folder`, a synchronous handle to a plain
+/// folder, and returns it. Windows gives it this process's default owner and the
+/// rules it inherits from `folder`. Returns the failing status otherwise, as
+/// `create` does for a lock file. Nothing existing is ever opened. What was created
+/// is not checked, and stays even if it cannot be used.
+///
+/// The handle shares the file's data with no one and can neither write nor delete
+/// it. The caller must keep cloud placeholders exposed from before this call until
+/// it has checked the file.
+pub fn create_file(folder: BorrowedHandle<'_>, name: &str) -> Result<OwnedHandle, NTSTATUS> {
+    create_new(
+        folder,
+        name,
+        None,
+        // Makes sharing apply. No data is read.
+        FILE_READ_DATA,
+        FILE_SHARE_MODE(0),
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_OPEN_NO_RECALL,
+    )
+}
+
+/// Creates `name` in `parent` for `create` and `create_file`, with the owner and
+/// rules in the SDDL text `rules`, or without any with those that Windows chooses.
+/// The handle is synchronous and may read attributes and permissions besides
+/// `right`.
+fn create_new(
+    parent: BorrowedHandle<'_>,
+    name: &str,
+    rules: Option<&str>,
+    right: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+    options: NTCREATEFILE_CREATE_OPTIONS,
+) -> Result<OwnedHandle, NTSTATUS> {
+    // Windows would also accept a path to something further inside.
+    if !inspect::valid_name(name) {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    }
+    let mut units: Vec<u16> = name.encode_utf16().collect();
+    let bytes = u16::try_from(units.len() * 2).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
+    let unicode = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: PWSTR(units.as_mut_ptr()),
+    };
+    let descriptor = match rules {
+        // Never falls back to what Windows chooses.
+        Some(rules) => Some(descriptor(rules).ok_or(STATUS_INVALID_SECURITY_DESCR)?),
+        None => None,
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(parent.as_raw_handle()),
+        ObjectName: &unicode,
+        Attributes: OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: descriptor
+            .as_ref()
+            .map_or(ptr::null(), |descriptor| descriptor.0.cast()),
+        ..Default::default()
+    };
     let mut handle = HANDLE::default();
     let mut io_status = IO_STATUS_BLOCK::default();
-    // SAFETY: the name, the descriptor and the attributes outlive the call, which
+    // SAFETY: the name, any descriptor and the attributes outlive the call, which
     // is synchronous, lengths are in bytes, the outputs are live locals, and the
     // parent handle is borrowed open.
     let status = unsafe {
@@ -287,8 +337,9 @@ fn create(
     Ok(object)
 }
 
-/// Only names that are taken or invalid are tried here: with enough rights, as in
-/// CI, any other would really be created.
+/// Only names that are taken or invalid are tried for a location: with enough
+/// rights, as in CI, any other would really be created. An inventory file is really
+/// created, but only in a test's own folder.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,8 +350,10 @@ mod tests {
             tests::{Fixture, NAME, OTHER, SERVICE, converted},
         },
     };
-    use std::fs;
-    use windows::Win32::Foundation::{STATUS_FILE_IS_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION};
+    use std::fs::{self, File};
+    use windows::Win32::Foundation::{
+        ERROR_SHARING_VIOLATION, STATUS_FILE_IS_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
+    };
 
     const ALL: [New; 4] = [New::Parent, New::LockFolder, New::LockFile, New::Data];
 
@@ -344,11 +397,13 @@ mod tests {
         )
     }
 
-    /// Tries to create each object as `name`, then a whole location. Returns why
-    /// the objects were refused.
+    /// Tries to create each object as `name`, then an inventory file, which must be
+    /// refused as a lock file is, and a whole location. Returns why the objects were
+    /// refused.
     fn refusals(fixture: &Fixture, name: &str) -> [Option<NTSTATUS>; 4] {
         let parent = fixture.parent.as_handle();
         let refused = ALL.map(|new| create(new, parent, name, &SERVICE).err());
+        assert_eq!(create_file(parent, name).err(), refused[2], "{name}");
         assert!(create_location(parent, name, &SERVICE).is_none(), "{name}");
         refused
     }
@@ -371,6 +426,9 @@ mod tests {
                 _ => Some(STATUS_OBJECT_NAME_COLLISION),
             });
             assert_eq!(refusals(&fixture, NAME), taken, "folder: {folder}");
+            // Nor under a name that differs only in case.
+            let upper = NAME.to_uppercase();
+            assert_eq!(refusals(&fixture, &upper), taken, "folder: {folder}");
             assert_eq!(state(&fixture), before, "folder: {folder}");
             assert_eq!(fs::read(&kept).unwrap(), b"kept");
             if folder {
@@ -380,6 +438,29 @@ mod tests {
             // Nothing was kept open.
             assert!(fixture.renames(), "folder: {folder}");
         }
+    }
+
+    /// The ID read from the handle that created the file is that of the file which
+    /// then has the name. Unlike a location's objects, it is owned and set up as any
+    /// other new file there.
+    #[test]
+    fn a_new_inventory_file_is_empty_unshared_and_known_by_its_first_handle() {
+        let fixture = Fixture::new("inventory-file");
+        let file = create_file(fixture.parent.as_handle(), NAME).unwrap();
+        let created = native::identity(file.as_handle()).unwrap();
+        let refused = File::open(fixture.path(NAME)).unwrap_err().raw_os_error();
+        assert_eq!(refused, Some(ERROR_SHARING_VIOLATION.0 as i32));
+        assert!(!fixture.renames());
+        drop(file);
+        assert!(fixture.renames());
+        let (found, rules) = state(&fixture);
+        assert_eq!(found, created);
+        assert_eq!(fs::read(fixture.path(NAME)).unwrap(), b"");
+        fs::rename(fixture.path(NAME), fixture.path(OTHER)).unwrap();
+        fs::write(fixture.path(NAME), b"").unwrap();
+        let (ordinary, ordinary_rules) = state(&fixture);
+        assert_ne!(ordinary.id, created.id);
+        assert_eq!(rules, ordinary_rules);
     }
 
     /// Windows would find the first of these taken, so the status shows that the
