@@ -5,15 +5,18 @@
 //! the lock in one storage location.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`. Only
-//! `create_location` creates such folders and the lock file, all new and empty,
-//! and nothing calls it outside tests.
+//! `create_location` creates such folders and the lock file, all new and empty.
+//! Only `install_location` calls it and records the result in the registry, where
+//! `with_recorded_location` finds it after a restart of the process. Nothing calls
+//! any of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
 //! permission to use, change, replace or delete anything, and does not show
 //! who had access before, what anyone can effectively do now, or that files
 //! inside a folder are protected or safe. A refusal gives no reason and must
 //! never lead to replacing data: only the encodings measured on Windows are
-//! accepted, so an equivalent one may be refused. Nothing read is kept.
+//! accepted, so an equivalent one may be refused. Apart from that one record,
+//! nothing read is kept.
 
 use crate::{
     candidates::MARKED,
@@ -34,13 +37,16 @@ use windows::Win32::{
     },
 };
 
+mod record;
 mod setup;
 
-pub use setup::create_location;
+pub use record::{install_location, with_recorded_location};
 
 /// The names of the lock's folder and the data folder's parent in a location.
 const COORDINATION: &str = "coordination";
 const INVENTORY: &str = "inventory";
+/// The data folder's name in its parent.
+const DATA: &str = "data";
 
 /// Bytes in the only descriptor accepted for a data folder.
 const BYTES: usize = 188;
@@ -734,7 +740,7 @@ mod tests {
     };
     use windows::Win32::{
         Foundation::STATUS_INVALID_PARAMETER,
-        Security::{CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE},
+        Security::{CONTAINER_INHERIT_ACE, GetSecurityDescriptorLength, OBJECT_INHERIT_ACE},
         Storage::FileSystem::{
             DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_ARCHIVE,
             FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -751,19 +757,46 @@ mod tests {
     const ID: u64 = 0x0005_0000_0000_1234;
 
     /// A SID as Windows stores it.
-    fn sid(authority: u8, parts: &[u32]) -> Vec<u8> {
+    pub fn sid(authority: u8, parts: &[u32]) -> Vec<u8> {
         let mut sid = vec![1, parts.len() as u8, 0, 0, 0, 0, 0, authority];
         sid.extend(parts.iter().flat_map(|part| part.to_le_bytes()));
         sid
     }
 
     /// An allow rule as Windows stores it.
-    fn allow(flags: u8, rights: u32, sid: &[u8]) -> Vec<u8> {
+    pub fn allow(flags: u8, rights: u32, sid: &[u8]) -> Vec<u8> {
         let size = (8 + sid.len() as u16).to_le_bytes();
         let mut rule = vec![0, flags, size[0], size[1]];
         rule.extend(rights.to_le_bytes());
         rule.extend(sid);
         rule
+    }
+
+    /// The control, owner and DACL of the descriptor that Windows makes from the
+    /// SDDL text `rules`, which must have no group or SACL. The owner must be
+    /// Administrators.
+    pub fn converted(rules: &str) -> (u32, Vec<u32>, Vec<u32>) {
+        let descriptor = setup::descriptor(rules).unwrap();
+        // SAFETY: the conversion returned a valid self-relative descriptor, so it
+        // is one block of the length reported, and it outlives the copy.
+        let bytes = unsafe {
+            let bytes = GetSecurityDescriptorLength(PSECURITY_DESCRIPTOR(descriptor.0));
+            std::slice::from_raw_parts(descriptor.0.cast::<u8>(), bytes as usize).to_vec()
+        };
+        let (units, rest) = bytes.as_chunks();
+        assert!(rest.is_empty());
+        let units: Vec<u32> = units.iter().map(|&unit| u32::from_le_bytes(unit)).collect();
+        // Its first five units are the revision and control, then the offsets of
+        // the owner, group, SACL and DACL.
+        let [control, owner, group, sacl, dacl] = *units.first_chunk().unwrap();
+        assert_eq!([group, sacl], [0; 2]);
+        // Administrators has two parts, and a DACL starts with its size.
+        let owner = &units[owner as usize / 4..][..4];
+        let dacl = &units[dacl as usize / 4..];
+        let dacl = &dacl[..(dacl[0] >> 16) as usize / 4];
+        // Nothing else was in it.
+        assert_eq!(5 + owner.len() + dacl.len(), units.len());
+        (control, owner.to_vec(), dacl.to_vec())
     }
 
     /// The rules in the order measured for a folder made natively: SYSTEM,
@@ -1230,7 +1263,7 @@ mod tests {
     }
 
     /// The SID of the service with these last parts.
-    fn service_sid([a, b, c, d, e]: [u32; 5]) -> Vec<u8> {
+    pub fn service_sid([a, b, c, d, e]: [u32; 5]) -> Vec<u8> {
         sid(5, &[80, a, b, c, d, e])
     }
 
