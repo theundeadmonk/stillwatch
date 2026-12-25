@@ -38,9 +38,9 @@ mod tree;
 /// Checks the owner and rules of a data folder, its parent, a data file, the
 /// owner lock or the lock's own folder, and holds such a data folder and its
 /// parent, alone or with that lock in one location. Can also create such a
-/// location, empty, and record it in the registry for later process starts,
-/// retire that record, or check that a retired one holds just one closed file.
-/// Also test-only.
+/// location, empty, and record it in the registry for later process starts, add
+/// its one closed file to that record, retire the record, or check that a retired
+/// one still holds just that file. Also test-only.
 #[cfg(test)]
 mod writer_directory;
 /// Checks this process's token against one service profile, also test-only.

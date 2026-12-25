@@ -8,8 +8,10 @@
 //! `create_location` creates such folders and the lock file, all new and empty.
 //! Only `install_location` calls it and records the result in the registry, where
 //! `with_recorded_location` finds it after a restart of the process, until
-//! `mark_for_reset` retires that record. Only `check_retired_file` lists a data
-//! folder, once its record is retired. Nothing calls any of them outside tests.
+//! `mark_for_reset` retires that record. Only `bind_file` adds the inventory file
+//! to an active record. It and `check_retired_file`, which looks for that file once
+//! the record is retired, are all that list a data folder. Nothing calls any of
+//! them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
 //! permission to use, change, replace or delete anything, and does not show
@@ -43,7 +45,7 @@ mod record;
 mod setup;
 
 pub use record::{
-    Reset, check_retired_file, install_location, mark_for_reset, with_recorded_location,
+    Reset, bind_file, check_retired_file, install_location, mark_for_reset, with_recorded_location,
 };
 
 /// The names of the lock's folder and the data folder's parent in a location.
@@ -456,8 +458,8 @@ pub fn matches(handle: BorrowedHandle<'_>, volume: u32, id: u64, service: &[u32;
 /// race.
 ///
 /// Only once SQLite has closed the file for good may a handle that shares nothing
-/// be checked instead, as `check_retired_file` does. SQLite could not open the file
-/// meanwhile.
+/// be checked instead, as `bind_file` and `check_retired_file` do. SQLite could not
+/// open the file meanwhile.
 ///
 /// The links are counted before the owner and rules are read, so the two may
 /// describe different moments, and either call can block. A match does not show
