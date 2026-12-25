@@ -1,9 +1,10 @@
 //! Checking that a held data folder shows just one expected file, that no open
-//! handle conflicts with holding it, and that it has no other data streams.
+//! handle conflicts with holding it, and that it has no other data streams, and
+//! removing that one file through the handle it was checked by.
 //!
-//! Test-only like its parent. Nothing is changed, and neither the file's data nor
-//! any path is read. What is listed is only compared, never opened or returned:
-//! the one name opened is the caller's.
+//! Test-only like its parent. Only `remove_only_file` changes anything, and neither
+//! the file's data nor any path is read. What is listed is only compared, never
+//! opened, removed or returned: the one name opened is the caller's.
 //!
 //! This is not a snapshot. Windows may or may not show a change made while a
 //! folder is being listed, and both the folder and the file's other streams can
@@ -23,7 +24,8 @@ use std::{
 use windows::Win32::{
     Foundation::{HANDLE, NTSTATUS},
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_STREAM_INFO, FileStreamInfo, GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_INFO, FILE_STREAM_INFO, FileDispositionInfo,
+        FileStreamInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
     },
 };
 
@@ -57,51 +59,127 @@ pub fn only_file(
         return false;
     };
     let mut batch = Box::new(Batch([0; BATCH]));
-    only_file_in_order(
-        || {
-            // Opened again each time, so that each listing starts afresh.
-            Directory::reopen(folder)
-                .is_ok_and(|opened| lists_only(leaf, &mut batch, |batch| opened.list(batch)))
-        },
-        || open_expected(&exposed, folder, leaf, id, matched),
+    let kind = Open::UnsharedData;
+    hold_only_file(&exposed, folder, leaf, id, kind, matched, &mut batch).is_some()
+}
+
+/// Tries once to remove the plain file `leaf` from `folder`, after confirming all
+/// that `only_file` does and with the same demands, and then to confirm that the
+/// folder lists nothing. The very handle that was checked is kept to ask Windows for
+/// the removal, so whatever has the name by then is never removed instead.
+///
+/// The caller must also be allowed to delete the file. A read-only one is refused
+/// and stays read-only. Everything opened is closed again before this returns.
+///
+/// `false` gives no reason, and does not show that the file is still there or that it
+/// will stay: Windows may have accepted the removal and carry it out only once some
+/// other handle or mapping is gone. `true` shows only that the folder listed nothing
+/// right after. The calls to Windows can block.
+#[must_use = "on failure the file may or may not be removed, now or later"]
+pub fn remove_only_file(
+    folder: BorrowedHandle<'_>,
+    leaf: &str,
+    id: u64,
+    matched: impl FnOnce(BorrowedHandle<'_>) -> bool,
+) -> bool {
+    // Covers every open, and ends before this returns.
+    let Some(exposed) = Exposure::new() else {
+        return false;
+    };
+    let mut batch = Box::new(Batch([0; BATCH]));
+    let kind = Open::RemovableData;
+    hold_only_file(&exposed, folder, leaf, id, kind, matched, &mut batch).is_some_and(|file| {
+        remove_in_order(
+            file,
+            |file| request_removal(file.as_handle()),
+            || lists_afresh(&exposed, folder, None, &mut batch),
+        )
+    })
+}
+
+/// Opens `leaf` in `folder` as `kind`, which must not share its data, and returns it
+/// if all that `only_file` describes was confirmed.
+fn hold_only_file(
+    exposed: &Exposure,
+    folder: BorrowedHandle<'_>,
+    leaf: &str,
+    id: u64,
+    kind: Open,
+    matched: impl FnOnce(BorrowedHandle<'_>) -> bool,
+    batch: &mut Batch,
+) -> Option<OwnedHandle> {
+    hold_in_order(
+        || lists_afresh(exposed, folder, Some(leaf), batch),
+        || open_expected(exposed, folder, leaf, id, kind, matched),
         |file| only_unnamed_stream(file.as_handle()),
     )
 }
 
-/// Runs the steps of `only_file` in order, stopping at the first that fails. What
-/// `open` returns is kept until the second listing is done, then dropped.
-fn only_file_in_order<F>(
+/// Runs the steps of `hold_only_file` in order, stopping at the first that fails.
+/// What `open` returns is kept throughout the second listing, and returned if that
+/// succeeds too.
+fn hold_in_order<F>(
     mut list: impl FnMut() -> bool,
     open: impl FnOnce() -> Option<F>,
     streams: impl FnOnce(&F) -> bool,
+) -> Option<F> {
+    if !list() {
+        return None;
+    }
+    open().filter(|file| streams(file) && list())
+}
+
+/// Runs what `remove_only_file` does with the checked `file` in order, stopping if
+/// `remove` fails. The file is dropped before `empty` runs, as Windows removes it
+/// only then.
+fn remove_in_order<F>(
+    file: F,
+    remove: impl FnOnce(&F) -> bool,
+    empty: impl FnOnce() -> bool,
 ) -> bool {
-    list() && open().is_some_and(|file| streams(&file) && list())
+    let requested = remove(&file);
+    drop(file);
+    requested && empty()
+}
+
+/// Whether a new listing of `folder` shows only `leaf`, as `lists_only` checks.
+fn lists_afresh(
+    _exposed: &Exposure,
+    folder: BorrowedHandle<'_>,
+    leaf: Option<&str>,
+    batch: &mut Batch,
+) -> bool {
+    // Opened again each time, so that each listing starts afresh.
+    Directory::reopen(folder)
+        .is_ok_and(|opened| lists_only(leaf, batch, |batch| opened.list(batch)))
 }
 
 /// Whether the batches that `next` fills list the plain file `leaf`, compared
-/// exactly, and nothing else up to a clean end of the folder. Stops at the first
-/// entry or reply that does not suit.
+/// exactly, and nothing else up to a clean end of the folder. Without a `leaf`, they
+/// must list no file at all. Stops at the first entry or reply that does not suit.
 ///
 /// Windows also lists the folder itself and its parent, as `.` and `..`. Each may
 /// appear once, and only as a folder. As with the file, neither may be marked:
 /// both were unmarked when they were held. One of the marks can also mean extended
 /// attributes in a listing, so something with those is refused too.
 fn lists_only(
-    leaf: &str,
+    leaf: Option<&str>,
     batch: &mut Batch,
     mut next: impl FnMut(&mut Batch) -> (NTSTATUS, usize),
 ) -> bool {
-    let leaf: Vec<u8> = leaf.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let leaf: Option<Vec<u8>> =
+        leaf.map(|leaf| leaf.encode_utf16().flat_map(u16::to_le_bytes).collect());
     // Whether `.`, `..` and the file were listed.
     let mut listed = [false; 3];
-    // Ends by the fourth call: each earlier one lists at least one of the three.
+    // Ends by the fourth call, or the third without a `leaf`: each earlier one lists
+    // at least one of those expected.
     loop {
         let (status, information) = next(batch);
         let Ok(reply) = candidates::reply(status, information) else {
             return false;
         };
         let Some(length) = reply else {
-            return information == 0 && listed[2];
+            return information == 0 && listed[2] == leaf.is_some();
         };
         let mut rest = Some(&batch.0[..length]);
         while let Some(bytes) = rest {
@@ -112,7 +190,7 @@ fn lists_only(
             let entry = match record.name {
                 b".\0" if plain_folder(record.attributes) => 0,
                 b".\0.\0" if plain_folder(record.attributes) => 1,
-                name if name == leaf
+                name if Some(name) == leaf.as_deref()
                     && record.attributes & (FILE_ATTRIBUTE_DIRECTORY.0 | MARKED) == 0 =>
                 {
                     2
@@ -126,17 +204,18 @@ fn lists_only(
     }
 }
 
-/// Opens `leaf` in `folder`, asking to share its data with no one, if it is the
-/// file with ID `id` on the folder's volume and `matched` accepts it.
+/// Opens `leaf` in `folder` as `kind`, if it is the file with ID `id` on the folder's
+/// volume and `matched` accepts it.
 fn open_expected(
     _exposed: &Exposure,
     folder: BorrowedHandle<'_>,
     leaf: &str,
     id: u64,
+    kind: Open,
     matched: impl FnOnce(BorrowedHandle<'_>) -> bool,
 ) -> Option<OwnedHandle> {
     let volume = native::identity(folder).ok()?.volume;
-    let file = native::open(Some(folder), leaf, Open::UnsharedData).ok()?;
+    let file = native::open(Some(folder), leaf, kind).ok()?;
     let found = native::identity(file.as_handle()).ok()?;
     ((found.volume, found.id) == (volume, id) && matched(file.as_handle())).then_some(file)
 }
@@ -179,6 +258,25 @@ fn names_only_unnamed(Streams(bytes): &Streams) -> bool {
         && bytes[offset_of!(FILE_STREAM_INFO, StreamName)..].starts_with(UNNAMED)
 }
 
+/// Asks Windows once to remove `file`, opened as `Open::RemovableData`, when its last
+/// handle is closed. Windows refuses a read-only file, or one that is mapped as a
+/// program. This asks for neither to be ignored, nor to free the name any earlier.
+fn request_removal(file: BorrowedHandle<'_>) -> bool {
+    let removal = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: `removal` is a live local of the type that this class takes and of the
+    // size passed. The call only reads it, and keeps no pointer once it returns, as
+    // the file was opened for synchronous I/O. The handle is borrowed open.
+    let requested = unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const removal).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    requested.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,7 +298,9 @@ mod tests {
         Foundation::{
             ERROR_SHARING_VIOLATION, STATUS_ACCESS_DENIED, STATUS_NO_MORE_FILES, STATUS_SUCCESS,
         },
-        Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN},
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_READ_ATTRIBUTES,
+        },
     };
 
     const PLAIN: u32 = FILE_ATTRIBUTE_ARCHIVE.0;
@@ -209,12 +309,21 @@ mod tests {
     const DOTS: (u32, &str) = (FOLDER, "..");
     const FILE: (u32, &str) = (PLAIN, NAME);
 
-    /// Runs the real check of a listing on `batches` and then `end`. Also returns
-    /// the number of calls.
+    /// Runs the real check of a listing for `NAME` on `batches` and then `end`. Also
+    /// returns the number of calls.
     fn listed(batches: Vec<Vec<u8>>, end: (NTSTATUS, usize)) -> (bool, usize) {
+        listed_for(Some(NAME), batches, end)
+    }
+
+    /// The same for `leaf`, or for an empty folder.
+    fn listed_for(
+        leaf: Option<&str>,
+        batches: Vec<Vec<u8>>,
+        end: (NTSTATUS, usize),
+    ) -> (bool, usize) {
         let mut calls = 0;
         let mut next = replies(batches);
-        let only = lists_only(NAME, &mut Batch([0; BATCH]), |batch| {
+        let only = lists_only(leaf, &mut Batch([0; BATCH]), |batch| {
             calls += 1;
             match next(batch) {
                 (STATUS_NO_MORE_FILES, _) => end,
@@ -288,18 +397,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_empty_folder_lists_at_most_itself_and_its_parent() {
+        let empty = |parts: &[&[(u32, &str)]]| {
+            listed_for(None, parts.iter().map(|part| names(part)).collect(), END)
+        };
+        assert_eq!(empty(&[]), (true, 1));
+        assert_eq!(empty(&[&[DOT, DOTS]]), (true, 2));
+        assert_eq!(empty(&[&[DOTS], &[DOT]]), (true, 3));
+        // Neither the file that was removed nor anything else, not even without a name.
+        for other in [
+            DOT,
+            DOTS,
+            FILE,
+            (PLAIN, OTHER),
+            (FOLDER, OTHER),
+            (PLAIN, ""),
+        ] {
+            assert_eq!(empty(&[&[DOT, DOTS, other]]), (false, 1), "{other:?}");
+            assert_eq!(empty(&[&[DOT], &[DOTS], &[other]]), (false, 3), "{other:?}");
+        }
+        for wrong in [(PLAIN, "."), (FOLDER | MARKED, "..")] {
+            assert_eq!(empty(&[&[wrong]]), (false, 1), "{wrong:?}");
+        }
+        let whole = names(&[DOT, DOTS]);
+        let short = whole[..whole.len() - 1].to_vec();
+        assert_eq!(listed_for(None, vec![short], END), (false, 1));
+        for end in UNCLEAN {
+            let ended = listed_for(None, vec![whole.clone()], end);
+            assert_eq!(ended, (false, 2), "{end:?}");
+        }
+    }
+
+    /// Replies that do not end a listing cleanly.
+    const UNCLEAN: [(NTSTATUS, usize); 4] = [
+        (STATUS_NO_MORE_FILES, 1),
+        (STATUS_ACCESS_DENIED, 0),
+        (STATUS_SUCCESS, 0),
+        (STATUS_SUCCESS, BATCH + 1),
+    ];
+
     /// The file was already listed as expected each time.
     #[test]
     fn a_malformed_listing_or_one_without_a_clean_end_is_refused() {
         let whole = names(&[DOT, DOTS, FILE]);
         assert!(!listed(vec![whole[..whole.len() - 1].to_vec()], END).0);
         assert!(!listed(vec![whole.clone(), vec![0; 8]], END).0);
-        for end in [
-            (STATUS_NO_MORE_FILES, 1),
-            (STATUS_ACCESS_DENIED, 0),
-            (STATUS_SUCCESS, 0),
-            (STATUS_SUCCESS, BATCH + 1),
-        ] {
+        for end in UNCLEAN {
             assert_eq!(listed(vec![whole.clone()], end), (false, 2), "{end:?}");
         }
     }
@@ -342,34 +486,51 @@ mod tests {
         }
     }
 
-    /// Runs the real sequence with steps that only note that they ran, of which the
-    /// one numbered `fails` fails.
-    fn steps(fails: usize) -> (bool, Vec<&'static str>) {
+    /// Runs the real sequence of a check, or also that of a removal, with steps that
+    /// only note that they ran, of which the one numbered `fails` fails.
+    fn steps(removes: bool, fails: usize) -> (bool, Vec<&'static str>) {
         let ran = RefCell::new(Vec::new());
         let step = |label| {
             ran.borrow_mut().push(label);
             ran.borrow().len() != fails + 1
         };
-        let only = only_file_in_order(
+        let held = hold_in_order(
             || step("list"),
             || step("open").then(|| Noted(&ran)),
             |_| step("streams"),
         );
-        (only, ran.into_inner())
+        let done = held.is_some_and(|file| {
+            !removes || remove_in_order(file, |_| step("remove"), || step("empty"))
+        });
+        (done, ran.into_inner())
     }
 
     #[test]
     fn the_file_is_held_from_its_checks_until_the_second_listing_is_done() {
         let all = ["list", "open", "streams", "list", "release"];
-        assert_eq!(steps(0), (false, all[..1].to_vec()));
-        assert_eq!(steps(1), (false, all[..2].to_vec()));
-        assert_eq!(
-            steps(2),
-            (false, vec!["list", "open", "streams", "release"])
-        );
-        // Only the second listing fails.
-        assert_eq!(steps(3), (false, all.to_vec()));
-        assert_eq!(steps(4), (true, all.to_vec()));
+        // Nothing is removed if any of this fails.
+        for removes in [false, true] {
+            assert_eq!(steps(removes, 0), (false, all[..1].to_vec()));
+            assert_eq!(steps(removes, 1), (false, all[..2].to_vec()));
+            assert_eq!(
+                steps(removes, 2),
+                (false, vec!["list", "open", "streams", "release"])
+            );
+            // Only the second listing fails.
+            assert_eq!(steps(removes, 3), (false, all.to_vec()));
+        }
+        assert_eq!(steps(false, 4), (true, all.to_vec()));
+    }
+
+    #[test]
+    fn a_checked_file_is_removed_then_released_before_the_folder_must_be_empty() {
+        let all = [
+            "list", "open", "streams", "list", "remove", "release", "empty",
+        ];
+        assert_eq!(steps(true, 4), (false, all[..6].to_vec()));
+        // Only the last listing fails. The release is the step before it.
+        assert_eq!(steps(true, 6), (false, all.to_vec()));
+        assert_eq!(steps(true, 7), (true, all.to_vec()));
     }
 
     /// A held folder with one closed file in it, both ordinary and named `NAME`.
@@ -419,6 +580,14 @@ mod tests {
 
         fn check(&self) -> (bool, bool) {
             self.only(NAME, self.id, || {})
+        }
+
+        /// Everything `remove_only_file` does, except for `meanwhile` as above.
+        fn remove(&self, id: u64, meanwhile: impl FnOnce()) -> bool {
+            remove_only_file(self.folder.as_handle(), NAME, id, |_| {
+                meanwhile();
+                true
+            })
         }
     }
 
@@ -493,5 +662,55 @@ mod tests {
             assert_eq!(fs::read(&stream).unwrap(), b"kept");
             fs::remove_file(&stream).unwrap();
         }
+    }
+
+    #[test]
+    fn only_the_expected_file_is_removed() {
+        let data = Data::new("remove");
+        let (path, other) = (data.path(NAME), data.path(OTHER));
+        fs::write(&path, b"kept").unwrap();
+        // Another ID, or a file that was added after the first listing.
+        assert!(!data.remove(data.id ^ 1, || {}));
+        assert!(!data.remove(data.id, || fs::write(&other, b"added").unwrap()));
+        assert_eq!(fs::read(&path).unwrap(), b"kept");
+        assert_eq!(fs::read(&other).unwrap(), b"added");
+        fs::remove_file(&other).unwrap();
+        // Still the same file, and nothing was left to happen later.
+        assert_eq!(data.check(), (true, true));
+        assert!(data.remove(data.id, || {}));
+        assert_eq!(fs::read_dir(data.fixture.path(NAME)).unwrap().count(), 0);
+        // A new file of that name is not the one that was expected.
+        fs::write(&path, b"new").unwrap();
+        assert!(!data.remove(data.id, || {}));
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    /// It passes every check here, so only Windows refuses it.
+    #[test]
+    fn a_read_only_file_is_not_removed_and_stays_read_only() {
+        let data = Data::new("read-only");
+        let path = data.path(NAME);
+        let writable = fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only.clone()).unwrap();
+        assert_eq!(data.check(), (true, true));
+        assert!(!data.remove(data.id, || {}));
+        assert_eq!(fs::metadata(&path).unwrap().permissions(), read_only);
+        fs::set_permissions(&path, writable).unwrap();
+        assert_eq!(data.check(), (true, true));
+    }
+
+    /// Such a handle does not conflict, but Windows keeps the file until it is closed.
+    #[test]
+    fn a_file_that_is_still_listed_after_its_removal_is_not_reported_as_removed() {
+        let data = Data::new("pending");
+        let attributes = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .open(data.path(NAME))
+            .unwrap();
+        assert!(!data.remove(data.id, || {}));
+        drop(attributes);
+        assert_eq!(fs::read_dir(data.fixture.path(NAME)).unwrap().count(), 0);
     }
 }
