@@ -162,13 +162,31 @@ pub fn with_recorded_location<R>(
     service: &[u32; 5],
     use_it: impl FnOnce(&HeldDirectory<'_>) -> R,
 ) -> Result<R, Refusal> {
+    use_in_order(
+        name,
+        service,
+        |access| read(parent, access, service),
+        |expected, data_id, used| hold(root, name, service, expected, data_id, used),
+        use_it,
+    )
+}
+
+/// Runs the steps of `with_recorded_location` in order, stopping at the first
+/// that fails. Only an active record is used, and the key is only ever read.
+fn use_in_order<K, R>(
+    name: &str,
+    service: &[u32; 5],
+    read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
+    hold: impl FnOnce(ExpectedLocation, u64, Use<'_, R>) -> Result<Option<R>, Refusal>,
+    use_it: impl FnOnce(&HeldDirectory<'_>) -> R,
+) -> Result<R, Refusal> {
     recheck_in_order(
         State::Active,
         REG_SAM_FLAGS(0),
         name,
         service,
-        |access| read(parent, access, service),
-        |expected, data_id, used| hold(root, name, service, expected, data_id, used),
+        read,
+        hold,
         |key, _, data| {
             drop(key);
             Some(use_it(data))
@@ -212,7 +230,7 @@ pub enum Reset {
 /// under the lock that it keeps until it is done. Nor does success prove what is
 /// left after a power loss. The calls to Windows can block, and flushing can hold
 /// up others that write to the same part of the registry.
-#[must_use = "the record may not be retired unless this succeeded"]
+#[must_use = "on failure the record may or may not be retired"]
 pub fn mark_for_reset(
     parent: &Owned<HKEY>,
     root: BorrowedHandle<'_>,
@@ -829,6 +847,11 @@ mod tests {
             }
         }
 
+        /// The same value both times.
+        fn unchanged(value: Value) -> Self {
+            Self::new(value.clone(), Some(value))
+        }
+
         fn step(&self, label: &'static str) -> Option<()> {
             self.ran.borrow_mut().push(label);
             (label != self.fails).then_some(())
@@ -870,14 +893,14 @@ mod tests {
 
         /// As `with_recorded_location` does.
         fn used(self) -> (Result<(), Refusal>, Vec<&'static str>) {
-            let used = recheck_in_order(
-                State::Active,
-                REG_SAM_FLAGS(0),
+            let used = use_in_order(
                 NAME,
                 &SERVICE,
                 |access| self.read(access),
                 |expected, data_id, use_it| self.hold(expected, data_id, use_it),
-                |_, _, _| self.step("use"),
+                |_| {
+                    self.step("use");
+                },
             );
             (used, self.ran.into_inner())
         }
@@ -940,8 +963,8 @@ mod tests {
 
     #[test]
     fn an_unchanged_record_is_used_marked_or_confirmed_while_all_is_held() {
-        let active = || Steps::new(active_value(), Some(active_value()));
-        let retired = || Steps::new(retired_value(), Some(retired_value()));
+        let active = || Steps::unchanged(active_value());
+        let retired = || Steps::unchanged(retired_value());
         let used = ["read", "hold", "read", "use", "release"];
         assert_eq!(active().used(), (Ok(()), used.to_vec()));
         let begun = ["read", "hold", "read to write", "write", "flush", "release"];
@@ -975,7 +998,7 @@ mod tests {
                 &["read", "hold", "read", "flush", "release"],
             ),
         ] {
-            let mut steps = Steps::new(value.clone(), Some(value));
+            let mut steps = Steps::unchanged(value);
             steps.fails = fails;
             let (marked, ran) = steps.marked(reset);
             assert_eq!(marked, Err(Refusal::Unavailable), "{reset:?} {fails}");
@@ -983,7 +1006,7 @@ mod tests {
         }
         // Why the location was not held is passed on, and nothing is read again.
         for refusal in [Refusal::Busy, Refusal::Unavailable] {
-            let mut steps = Steps::new(active_value(), Some(active_value()));
+            let mut steps = Steps::unchanged(active_value());
             steps.refusal = Some(refusal);
             assert_eq!(steps.marked(Reset::Begin), (Err(refusal), vec!["read"]));
         }
@@ -994,7 +1017,7 @@ mod tests {
     #[test]
     fn a_record_in_another_state_or_malformed_is_refused_at_once() {
         let refused = (Err(Refusal::Unavailable), vec!["read"]);
-        let steps = |value: Value| Steps::new(value.clone(), Some(value));
+        let steps = Steps::unchanged;
         assert_eq!(steps(retired_value()).used(), refused);
         assert_eq!(steps(retired_value()).marked(Reset::Begin), refused);
         assert_eq!(steps(active_value()).marked(Reset::Confirm), refused);
