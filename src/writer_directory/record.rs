@@ -10,10 +10,11 @@
 //!
 //! A new record names no file. `create_inventory_file` can create the one inventory
 //! file, empty, and returns its ID without recording it, as the service may only
-//! read the key. `bind_file` can add, once, the name and ID of that file, so that a
-//! later process need not be told that ID or learn it from whatever file is there by
-//! then. It stays in the same value, so the file and its location are always read,
-//! compared and retired together.
+//! read the key. `create_and_send_inventory_file` sends that ID to the installer.
+//! `bind_file` can then add, once, the name and ID of that file, so that a later
+//! process need not be told that ID or learn it from whatever file is there by then.
+//! It stays in the same value, so the file and its location are always read, compared
+//! and retired together.
 //!
 //! A retired record differs only in its first bytes, so it still says which
 //! objects it was about. It is written only while the location's lock is held.
@@ -251,10 +252,10 @@ fn use_in_order<K, R>(
 /// the profile, the record and that `leaf` is a single valid name are checked.
 ///
 /// The ID means something only together with this volume, folder, `leaf` and
-/// installation, and must not be logged. It is meant for the trusted installer, but
-/// nothing here hands it over: how it gets there in a trusted way remains open. The
-/// installer must then keep the service stopped and give the ID to `bind_file` while
-/// the file is still empty and closed, before SQLite ever uses it.
+/// installation, and must not be logged. It is meant for the trusted installer, which
+/// `create_and_send_inventory_file` sends it to. The installer must then keep the
+/// service stopped and give the ID to `bind_file` while the file is still empty and
+/// closed, before SQLite ever uses it.
 ///
 /// `Busy` comes only from opening the lock file, with nothing created. `Unavailable`
 /// is anything else, and can leave an empty file behind. The same is true if the
@@ -356,10 +357,10 @@ fn create_in_order<K, F>(
 /// name that this installation fixes for its database.
 ///
 /// `id` must be what `create_inventory_file` returned when the service newly created
-/// that file in this folder, and have reached the caller in a way it trusts. It must
-/// never be looked up from the folder or the file that is there now, as any
-/// replacement would then be accepted. None of that is checked, and nothing here
-/// hands the ID over from the service.
+/// that file in this folder, and have reached the caller in a way it trusts, as
+/// through `FileIdReceiver` under all that its `receive` demands. It must never be
+/// looked up from the folder or the file that is there now, as any replacement would
+/// then be accepted. None of that is checked.
 ///
 /// Only a record without a file is accepted. Another is refused unchanged, even if
 /// it already names this very file, so a file is never replaced or bound again.
