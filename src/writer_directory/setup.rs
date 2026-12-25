@@ -295,7 +295,7 @@ mod tests {
     use crate::{
         native::{Identity, Open},
         writer_directory::{
-            create_location, fits, read_descriptor, role_fits,
+            fits, read_descriptor, role_fits,
             tests::{Fixture, NAME, OTHER, SERVICE, converted},
         },
     };
@@ -307,7 +307,7 @@ mod tests {
     /// The descriptor for `new` laid out as Windows reports that of an open
     /// folder or file, owner first, and its size in bytes.
     fn reported(new: New, service: &[u32; 5]) -> (Vec<u32>, u32) {
-        let (control, owner, dacl) = converted(&descriptor(&new.rules(service)).unwrap());
+        let (control, owner, dacl) = converted(&new.rules(service));
         let units = [&[control, 20, 0, 0, 36], &owner[..], &dacl].concat();
         let bytes = units.len() * 4;
         (units, bytes as u32)

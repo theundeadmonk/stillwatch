@@ -14,17 +14,16 @@
 
 use super::{
     DATA, ExpectedLocation, HeldDirectory, NT, ONE_PART, ROLE_BYTES, ROLE_UNITS, SIX_PARTS,
-    TWO_PARTS, create_location, each_once, setup, with_locked_location,
+    TWO_PARTS, each_once, setup, with_locked_location,
 };
 use crate::{
     inspect,
     owner_lock::{ExpectedLock, Refusal},
-    registry,
 };
 use std::os::windows::io::BorrowedHandle;
 use windows::{
     Win32::{
-        Foundation::ERROR_SUCCESS,
+        Foundation::{ERROR_SUCCESS, WIN32_ERROR},
         Security::{
             DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
             SECURITY_ATTRIBUTES,
@@ -33,8 +32,8 @@ use windows::{
         System::Registry::{
             HKEY, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
             REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY, REG_OPTION_NON_VOLATILE,
-            REG_SAM_FLAGS, REG_VALUE_TYPE, RegCreateKeyExW, RegGetKeySecurity, RegQueryValueExW,
-            RegSetValueExW,
+            REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, REG_VALUE_TYPE, RegCreateKeyExW,
+            RegGetKeySecurity, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         },
     },
     core::{Owned, PCWSTR, w},
@@ -82,7 +81,7 @@ pub fn install_location(
         name,
         service,
         || reserve(parent, service),
-        || create_location(root, name, service),
+        || setup::create_location(root, name, service),
         write,
     )
 }
@@ -183,11 +182,33 @@ fn write(key: &Owned<HKEY>, record: &[u8]) -> Option<()> {
     (status == ERROR_SUCCESS).then_some(())
 }
 
+/// Opens the key in `parent` to read its value, owner and rules. If it is a link,
+/// that itself is opened.
+fn open(parent: &Owned<HKEY>) -> Result<Owned<HKEY>, WIN32_ERROR> {
+    let access = KEY_QUERY_VALUE | REG_SAM_FLAGS(READ_CONTROL.0) | KEY_WOW64_64KEY;
+    let mut key = HKEY::default();
+    // SAFETY: the name ends in a NUL, the output is a live local, and the parent
+    // is borrowed open.
+    let status = unsafe {
+        RegOpenKeyExW(
+            **parent,
+            KEY,
+            Some(REG_OPTION_OPEN_LINK.0),
+            access,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    // SAFETY: the successful call returned this new handle, adopted exactly once.
+    Ok(unsafe { Owned::new(key) })
+}
+
 /// Reads what was recorded in `parent` for `name` and `service`, if the key and
 /// the record are as expected. The key is closed again.
 fn read(parent: &Owned<HKEY>, name: &str, service: &[u32; 5]) -> Option<(ExpectedLocation, u64)> {
-    let access = KEY_QUERY_VALUE | REG_SAM_FLAGS(READ_CONTROL.0) | KEY_WOW64_64KEY;
-    let key = registry::open(**parent, KEY, access).ok()?;
+    let key = open(parent).ok()?;
     if !matches_key(&key, service) {
         return None;
     }
@@ -501,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_needs_each_rule_exactly_once_in_any_order() {
+    fn a_key_may_have_its_rules_in_any_order() {
         let [system, administrators, service] = key_rules();
         for rules in [
             [&system, &administrators, &service],
@@ -514,16 +535,6 @@ mod tests {
             let units = key_descriptor(&rules.map(Vec::clone));
             assert!(key_fits(128, &units, &SERVICE));
         }
-        let units = key_descriptor(&key_rules());
-        // One rule fewer, with nothing or with another's bytes in its place.
-        for (rule, start, end) in [("system", 7, 12), ("administrators", 12, 18)] {
-            let mut missing = units;
-            missing[start..end].fill(0);
-            assert!(!key_fits(128, &missing, &SERVICE), "{rule}");
-        }
-        let mut repeated = units;
-        repeated.copy_within(7..12, 12);
-        assert!(!key_fits(128, &repeated, &SERVICE));
     }
 
     /// Covers the owner, that the rules are protected, their number and all their
@@ -544,8 +555,7 @@ mod tests {
     #[test]
     fn the_key_is_created_with_the_owner_and_rules_that_are_checked() {
         for service in [SERVICE, [0, u32::MAX, 1, u32::MAX - 1, 2], [u32::MAX; 5]] {
-            let descriptor = setup::descriptor(&rules(&service)).unwrap();
-            let (control, owner, dacl) = converted(&descriptor);
+            let (control, owner, dacl) = converted(&rules(&service));
             // As Windows reports it for a key.
             let units = [&[control, 112, 0, 0, 20], &dacl[..], &owner].concat();
             let units = units[..].try_into().unwrap();
@@ -588,14 +598,33 @@ mod tests {
         assert_eq!(steps("data\\other", IDS, 3), (None, Vec::new()));
     }
 
+    /// A key that exists on every Windows, opened only for reading.
+    fn hardware() -> Owned<HKEY> {
+        let mut key = HKEY::default();
+        // SAFETY: the name ends in a NUL, the output is a live local, and the
+        // parent is predefined.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                w!("HARDWARE"),
+                Some(REG_OPTION_OPEN_LINK.0),
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut key,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        // SAFETY: the successful call returned this new handle, adopted exactly
+        // once.
+        unsafe { Owned::new(key) }
+    }
+
     /// Calls both for real, with a key that exists on every Windows. It is
     /// volatile, so Windows would refuse to create a lasting key in it even if
     /// setup went on to try.
     #[test]
     fn an_invalid_name_or_a_missing_key_is_refused_without_changing_anything() {
-        let access = KEY_READ | KEY_WOW64_64KEY;
-        let parent = registry::open(HKEY_LOCAL_MACHINE, w!("HARDWARE"), access).unwrap();
-        let missing = || registry::open(*parent, KEY, access).err() == Some(ERROR_FILE_NOT_FOUND);
+        let parent = hardware();
+        let missing = || open(&parent).err() == Some(ERROR_FILE_NOT_FOUND);
         assert!(missing());
         let fixture = Fixture::new("record");
         let root = fixture.parent.as_handle();

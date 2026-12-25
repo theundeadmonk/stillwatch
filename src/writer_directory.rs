@@ -41,7 +41,6 @@ mod record;
 mod setup;
 
 pub use record::{install_location, with_recorded_location};
-pub use setup::create_location;
 
 /// The names of the lock's folder and the data folder's parent in a location.
 const COORDINATION: &str = "coordination";
@@ -739,19 +738,16 @@ mod tests {
         os::windows::fs::OpenOptionsExt,
         path::PathBuf,
     };
-    use windows::{
-        Win32::{
-            Foundation::{HLOCAL, STATUS_INVALID_PARAMETER},
-            Security::{CONTAINER_INHERIT_ACE, GetSecurityDescriptorLength, OBJECT_INHERIT_ACE},
-            Storage::FileSystem::{
-                DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_ARCHIVE,
-                FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-                FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-                FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-                FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
-            },
+    use windows::Win32::{
+        Foundation::STATUS_INVALID_PARAMETER,
+        Security::{CONTAINER_INHERIT_ACE, GetSecurityDescriptorLength, OBJECT_INHERIT_ACE},
+        Storage::FileSystem::{
+            DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_ARCHIVE,
+            FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+            READ_CONTROL, SYNCHRONIZE,
         },
-        core::Owned,
     };
 
     pub const SERVICE: [u32; 5] = [11, 22, 33, 44, 55];
@@ -776,12 +772,13 @@ mod tests {
         rule
     }
 
-    /// The control, owner and DACL of a self-relative `descriptor` that Windows
-    /// made from text, which must have no group or SACL. The owner must be
+    /// The control, owner and DACL of the descriptor that Windows makes from the
+    /// SDDL text `rules`, which must have no group or SACL. The owner must be
     /// Administrators.
-    pub fn converted(descriptor: &Owned<HLOCAL>) -> (u32, Vec<u32>, Vec<u32>) {
-        // SAFETY: the descriptor is valid and self-relative, so it is one block of
-        // the length reported, and it outlives the copy.
+    pub fn converted(rules: &str) -> (u32, Vec<u32>, Vec<u32>) {
+        let descriptor = setup::descriptor(rules).unwrap();
+        // SAFETY: the conversion returned a valid self-relative descriptor, so it
+        // is one block of the length reported, and it outlives the copy.
         let bytes = unsafe {
             let bytes = GetSecurityDescriptorLength(PSECURITY_DESCRIPTOR(descriptor.0));
             std::slice::from_raw_parts(descriptor.0.cast::<u8>(), bytes as usize).to_vec()

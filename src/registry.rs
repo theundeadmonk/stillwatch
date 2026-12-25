@@ -126,7 +126,7 @@ struct System;
 /// Opens `path` under `parent` with `REG_OPTION_OPEN_LINK` and takes
 /// ownership of the new handle. A registry link at the final key is opened
 /// as the link itself. Windows still resolves earlier parts of `path`.
-pub fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
+fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
     let mut key = HKEY::default();
     // `parent` is a predefined or open key, `path` is nul-terminated and
     // `key` is written only on success.
