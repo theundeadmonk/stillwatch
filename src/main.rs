@@ -40,9 +40,9 @@ mod tree;
 /// parent, alone or with that lock in one location. Can also create such a
 /// location, empty, and record it in the registry for later process starts, create
 /// its one empty file, send that file's ID from the service to the installer, add the
-/// file, closed, to the record, retire the record, check that a retired one still
-/// holds just that file and then remove it, or tell whether it holds that file or
-/// nothing. Also test-only.
+/// file, closed, to the record, check that an active one's location holds just that
+/// file, retire the record, check the same for a retired one and then remove the file,
+/// or tell whether it holds that file or nothing. Also test-only.
 #[cfg(test)]
 mod writer_directory;
 /// Checks this process's token against one service profile, also test-only.
