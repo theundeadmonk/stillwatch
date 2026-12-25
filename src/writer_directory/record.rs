@@ -8,6 +8,11 @@
 //! has succeeded. The registry and the disk are not changed together, and nothing
 //! here retries, resumes, repairs or removes what an attempt left behind.
 //!
+//! A new record names no file. `bind_file` can add, once, the name and ID of the
+//! one inventory file, so that a later process need not be told that ID or learn it
+//! from whatever file is there by then. It stays in the same value, so the file and
+//! its location are always read, compared and retired together.
+//!
 //! A retired record differs only in its first bytes, so it still says which
 //! objects it was about. It is written only while the location's lock is held.
 //! Every use of a record reads it again under that lock and stops if it changed,
@@ -53,7 +58,8 @@ use windows::{
 const KEY: PCWSTR = w!("Binding");
 const VALUE: PCWSTR = w!("Record");
 
-/// Whether a record's location may be used. All else in the record is the same.
+/// Whether a record's location may be used. All else in the record is the same,
+/// including its version and any file.
 #[derive(Clone, Copy, Debug)]
 enum State {
     Active,
@@ -61,13 +67,32 @@ enum State {
 }
 
 impl State {
-    /// What a record starts with, the last byte being its version.
-    fn magic(self) -> [u8; 4] {
+    /// What a record starts with, before its version.
+    fn magic(self) -> [u8; 3] {
         match self {
-            State::Active => *b"SWR\x01",
-            State::Retired => *b"SWX\x01",
+            State::Active => *b"SWR",
+            State::Retired => *b"SWX",
         }
     }
+}
+
+/// A record's version: without and with a file.
+const UNBOUND: u8 = 1;
+const BOUND: u8 = 2;
+
+/// The one inventory file, by its name in the data folder and its file ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoundFile<'a> {
+    leaf: &'a str,
+    id: u64,
+}
+
+/// What a record says besides its state, service and name.
+#[derive(Clone, Copy, Debug)]
+struct Recorded<'a> {
+    expected: ExpectedLocation,
+    data_id: u64,
+    file: Option<BoundFile<'a>>,
 }
 
 /// A registry value as it was read: its type and its bytes.
@@ -80,8 +105,9 @@ type Use<'a, R> = Box<dyn FnOnce(&HeldDirectory<'_>) -> Option<R> + 'a>;
 const VOLUME_AT: usize = 24;
 const IDS_AT: usize = 28;
 const NAME_AT: usize = 68;
-/// Bytes in the longest record. A UTF-16 unit takes at most three in UTF-8.
-const MAX_BYTES: usize = NAME_AT + 3 * inspect::MAX_NAME_UNITS;
+/// Bytes in the longest record: two names, and with the second its file's ID and
+/// two zeros. A UTF-16 unit takes at most three in UTF-8.
+const MAX_BYTES: usize = NAME_AT + 2 * 3 * inspect::MAX_NAME_UNITS + size_of::<u64>() + 2;
 
 /// Tries once to create the storage location `name` in `root` for `service`, as
 /// `create_location` does and with the same demands, and to record it in a new
@@ -132,8 +158,12 @@ fn install_in_order<K>(
     }
     let key = reserve()?;
     let (expected, data_id) = create()?;
-    let record = encode(State::Active, name, service, expected, data_id)?;
-    write(&key, &record)
+    let recorded = Recorded {
+        expected,
+        data_id,
+        file: None,
+    };
+    write(&key, &encode(State::Active, name, service, recorded)?)
 }
 
 /// Tries once to hold the storage location `name` in `root` that was recorded in
@@ -154,8 +184,9 @@ fn install_in_order<K>(
 /// `Busy` comes only from opening the lock file. `Unavailable` is anything else,
 /// including a missing, unreadable, unexpected, changed or retired key or record.
 /// Neither may lead to repairing anything or using another location. Success does
-/// not show that setup finished or that no reset was started. The calls to
-/// Windows can block.
+/// not show that setup finished or that no reset was started. Nor does it show that
+/// a file was bound or is there: a record with a file and one without are treated
+/// the same, and no file is looked for. The calls to Windows can block.
 pub fn with_recorded_location<R>(
     parent: &Owned<HKEY>,
     root: BorrowedHandle<'_>,
@@ -188,11 +219,119 @@ fn use_in_order<K, R>(
         service,
         read,
         hold,
-        |key, _, data| {
-            drop(key);
-            Some(use_it(data))
+        |_| {
+            Some(|key, data: &HeldDirectory<'_>| {
+                drop(key);
+                Some(use_it(data))
+            })
         },
     )
+}
+
+/// Tries once to add the inventory file to the active record of the storage
+/// location `name` in `root`, and to have Windows write that to the disk. The file
+/// is `leaf` in the data folder, with file ID `id` on the location's volume, and
+/// must pass all that `check_retired_file` checks. The location's lock and data
+/// folder are held meanwhile and released before this returns. The file is closed
+/// again before the record is written. Neither it nor the location is changed.
+///
+/// The caller must be the trusted, elevated installer, finishing this very first
+/// installation, with the service stopped and kept disabled, the database closed
+/// and no other privileged process writing here. `parent`, `root`, `name` and
+/// `service` must be as `with_recorded_location` requires. `leaf` must be the one
+/// name that this installation fixes for its database.
+///
+/// `id` must have been read when that file was newly created in this folder, and
+/// have reached the caller in a way it trusts. It must never be looked up from the
+/// folder or the file that is there now, as any replacement would then be accepted.
+/// None of that is checked, and nothing here can supply such an ID.
+///
+/// Only a record without a file is accepted. Another is refused unchanged, even if
+/// it already names this very file, so a file is never replaced or bound again.
+///
+/// `Busy` comes only from opening the lock file, with nothing changed.
+/// `Unavailable` is anything else, and does not show that the record is unchanged:
+/// it may name the file without that being on the disk. The same is true if the
+/// process ends before this returns. Unlike a reset, this has no step to confirm it
+/// later, and it must not be tried again, even if the record then names no file.
+/// The service must stay disabled until someone has looked into it.
+///
+/// Success is no permission to enable the service, and does not prove what is left
+/// after a power loss, that the file is a valid database, or who made it. Anyone
+/// who relies on the file later must check it again. The calls to Windows can
+/// block, and flushing can hold up others that write to the same part of the
+/// registry.
+#[must_use = "on failure the record may or may not name the file"]
+pub fn bind_file(
+    parent: &Owned<HKEY>,
+    root: BorrowedHandle<'_>,
+    name: &str,
+    service: &[u32; 5],
+    leaf: &str,
+    id: u64,
+) -> Result<(), Refusal> {
+    bind_in_order(
+        name,
+        service,
+        BoundFile { leaf, id },
+        |access| read(parent, access, service),
+        |expected, data_id, used| hold(root, name, service, expected, data_id, used),
+        |data| holds_only(data, BoundFile { leaf, id }, service),
+        write,
+        flush,
+    )
+}
+
+/// Runs the steps of `bind_file` in order, stopping at the first that fails.
+/// Nothing is read for a name or ID that no file can have, and nothing is held for
+/// a record that already has a file or whose IDs include this one.
+#[expect(clippy::too_many_arguments, reason = "each step is given separately")]
+fn bind_in_order<K>(
+    name: &str,
+    service: &[u32; 5],
+    file: BoundFile<'_>,
+    read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
+    hold: impl FnOnce(ExpectedLocation, u64, Use<'_, ()>) -> Result<Option<()>, Refusal>,
+    check: impl FnOnce(&HeldDirectory<'_>) -> bool,
+    write: impl FnOnce(&K, &[u8]) -> Option<()>,
+    flush: impl FnOnce(&K) -> Option<()>,
+) -> Result<(), Refusal> {
+    if !inspect::valid_name(file.leaf) || [0, u64::MAX].contains(&file.id) {
+        return Err(Refusal::Unavailable);
+    }
+    recheck_in_order(
+        State::Active,
+        KEY_SET_VALUE,
+        name,
+        service,
+        read,
+        hold,
+        |found| {
+            if found.file.is_some() {
+                return None;
+            }
+            let bound = Recorded {
+                file: Some(file),
+                ..found
+            };
+            let record = encode(State::Active, name, service, bound)?;
+            Some(move |key, data: &HeldDirectory<'_>| {
+                if !check(data) {
+                    return None;
+                }
+                write(&key, &record)?;
+                flush(&key)
+            })
+        },
+    )
+}
+
+/// Whether the held data folder shows nothing but `file`, closed and set up for
+/// `service`, within the limits of `contents::only_file`.
+fn holds_only(data: &HeldDirectory<'_>, file: BoundFile<'_>, service: &[u32; 5]) -> bool {
+    contents::only_file(data.folder.as_handle(), file.leaf, file.id, |file| {
+        matches_data_file(file, service)
+    })
 }
 
 /// Which step of an explicit reset `mark_for_reset` takes.
@@ -207,8 +346,9 @@ pub enum Reset {
 /// Tries once to retire the record of the storage location `name` in `root`, or
 /// to confirm that it is retired, and to have Windows write that to the disk. The
 /// location's lock and data folder are held meanwhile and released before this
-/// returns. The record keeps its volume and IDs, and `with_recorded_location`
-/// refuses it while it is retired. Nothing in the location is changed or removed.
+/// returns. The record keeps its volume, IDs and any file, and
+/// `with_recorded_location` refuses it while it is retired. Nothing in the location
+/// is changed or removed, and no file is looked for.
 ///
 /// The caller must be a trusted, elevated maintenance process that was explicitly
 /// told to reset this very installation, with the service stopped and kept
@@ -265,44 +405,43 @@ fn mark_in_order<K>(
         Reset::Begin => (State::Active, KEY_SET_VALUE),
         Reset::Confirm => (State::Retired, REG_SAM_FLAGS(0)),
     };
-    recheck_in_order(
-        state,
-        access,
-        name,
-        service,
-        read,
-        hold,
-        |key, record, _| {
-            if let Reset::Begin = reset {
-                let magic = State::Retired.magic();
-                write(&key, &[&magic, &record[magic.len()..]].concat())?;
+    recheck_in_order(state, access, name, service, read, hold, |found| {
+        // All but the state stays as it was found.
+        let record = match reset {
+            Reset::Begin => Some(encode(State::Retired, name, service, found)?),
+            Reset::Confirm => None,
+        };
+        Some(move |key, _: &HeldDirectory<'_>| {
+            if let Some(record) = record {
+                write(&key, &record)?;
             }
             flush(&key)
-        },
-    )
+        })
+    })
 }
 
 /// Checks once whether the data folder of the storage location `name` in `root`,
 /// whose record is retired, currently lists nothing but one closed inventory file.
-/// That must be the plain file `leaf`, spelled exactly so, with file ID `id` on the
-/// location's volume, a single link, no other data stream, and the owner and rules
-/// that `matches_data_file` requires. The location's lock and data folder are held
-/// meanwhile and released before this returns. Nothing is changed or flushed, and
-/// the file's data is not read.
+/// That must be the plain file `leaf`, spelled exactly so, with the file ID that
+/// `bind_file` recorded for that name, on the location's volume, with a single link,
+/// no other data stream, and the owner and rules that `matches_data_file` requires.
+/// The location's lock and data folder are held meanwhile and released before this
+/// returns. Nothing is changed or flushed, and the file's data is not read.
 ///
 /// What `mark_for_reset` demands of its caller applies here too. Above all,
 /// a reset of this very installation was asked for, the service is stopped and
 /// stays disabled, and the database is closed. `leaf` must be the one name that
-/// this installation fixes for its database, not one that a user chose. `leaf` and
-/// `id` must come from a trusted source other than the folder, what it lists or
-/// the file it holds now. None of that is checked. Windows must also let the caller
-/// list the folder and read the file, which it does for Administrators.
+/// this installation fixes for its database, not one that a user chose. It must come
+/// from a trusted source other than the record, the folder or what it lists. None
+/// of that is checked. Windows must also let the caller list the folder and read
+/// the file, which it does for Administrators.
 ///
 /// `Busy` comes only from opening the lock file. `Unavailable` is anything else. It
-/// includes an active record, an empty data folder, a missing file, one with a
-/// conflicting open handle, and any file beside it, even one that SQLite left to
-/// recover from. None of these may lead to trying again until it works, or to
-/// repairing or removing anything: each needs someone to look into it.
+/// includes an active record, one that names no file or another one, an empty data
+/// folder, a missing file, one with a conflicting open handle, and any file beside
+/// it, even one that SQLite left to recover from. None of these may lead to trying
+/// again until it works, to binding the file that is there, or to repairing or
+/// removing anything: each needs someone to look into it.
 ///
 /// Success is only what Windows reported during this call, not all at one moment,
 /// and may already be out of date. Only those who take the lock are kept out, and
@@ -318,36 +457,30 @@ pub fn check_retired_file(
     name: &str,
     service: &[u32; 5],
     leaf: &str,
-    id: u64,
 ) -> Result<(), Refusal> {
     check_in_order(
         name,
         service,
         leaf,
-        id,
         |access| read(parent, access, service),
         |expected, data_id, used| hold(root, name, service, expected, data_id, used),
-        |data| {
-            contents::only_file(data.folder.as_handle(), leaf, id, |file| {
-                matches_data_file(file, service)
-            })
-        },
+        |data, id| holds_only(data, BoundFile { leaf, id }, service),
     )
 }
 
 /// Runs the steps of `check_retired_file` in order, stopping at the first that
-/// fails. Nothing is read for an invalid `leaf` or an unusable `id`. Only a retired
-/// record is used, and the key is only ever read.
+/// fails. Nothing is read for an invalid `leaf`, and nothing is held unless the
+/// record names that very file. Only a retired record is used, and the key is only
+/// ever read. `check` is given the recorded file ID.
 fn check_in_order<K>(
     name: &str,
     service: &[u32; 5],
     leaf: &str,
-    id: u64,
     read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
     hold: impl FnOnce(ExpectedLocation, u64, Use<'_, ()>) -> Result<Option<()>, Refusal>,
-    check: impl FnOnce(&HeldDirectory<'_>) -> bool,
+    check: impl FnOnce(&HeldDirectory<'_>, u64) -> bool,
 ) -> Result<(), Refusal> {
-    if !inspect::valid_name(leaf) || [0, u64::MAX].contains(&id) {
+    if !inspect::valid_name(leaf) {
         return Err(Refusal::Unavailable);
     }
     recheck_in_order(
@@ -357,42 +490,46 @@ fn check_in_order<K>(
         service,
         read,
         hold,
-        |key, _, data| {
-            drop(key);
-            check(data).then_some(())
+        |found| {
+            let BoundFile { id, .. } = found.file.filter(|file| file.leaf == leaf)?;
+            Some(move |key, data: &HeldDirectory<'_>| {
+                drop(key);
+                check(data, id).then_some(())
+            })
         },
     )
 }
 
 /// Reads a record in `state` to learn what to hold, holds that, and then reads
-/// the record again. Only if it is still exactly the same is `use_it` called, with
-/// the key opened the second time and the record, while all is still held. Stops
-/// at the first step that fails.
+/// the record again. `prepare` is given what the first read found, before anything
+/// is held. It either refuses that or returns what to do later, which is called only
+/// if the record is still exactly the same, with the key opened the second time and
+/// the data folder, while all is still held. Stops at the first step that fails.
 ///
 /// `read` is given the access to ask for besides reading: none the first time,
 /// then `access`.
-fn recheck_in_order<K, R>(
+fn recheck_in_order<K, R, U: FnOnce(K, &HeldDirectory<'_>) -> Option<R>>(
     state: State,
     access: REG_SAM_FLAGS,
     name: &str,
     service: &[u32; 5],
     read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
     hold: impl FnOnce(ExpectedLocation, u64, Use<'_, R>) -> Result<Option<R>, Refusal>,
-    use_it: impl FnOnce(K, &[u8], &HeldDirectory<'_>) -> Option<R>,
+    prepare: impl FnOnce(Recorded<'_>) -> Option<U>,
 ) -> Result<R, Refusal> {
     // The first key is closed again here.
     let (_, found) = read(REG_SAM_FLAGS(0)).ok_or(Refusal::Unavailable)?;
     let (kind, record) = &found;
-    let (expected, data_id) =
-        decode(state, *kind, record, name, service).ok_or(Refusal::Unavailable)?;
+    let recorded = decode(state, *kind, record, name, service).ok_or(Refusal::Unavailable)?;
+    let use_it = prepare(recorded).ok_or(Refusal::Unavailable)?;
     let recheck = |data: &HeldDirectory<'_>| {
         let (key, again) = read(access)?;
         if again != found {
             return None;
         }
-        use_it(key, record, data)
+        use_it(key, data)
     };
-    hold(expected, data_id, Box::new(recheck))?.ok_or(Refusal::Unavailable)
+    hold(recorded.expected, recorded.data_id, Box::new(recheck))?.ok_or(Refusal::Unavailable)
 }
 
 /// Calls `use_it` with the data folder while it and the location's lock are held.
@@ -522,22 +659,23 @@ fn read(
     Some((key, (kind, record)))
 }
 
-/// The record of a location, all numbers little-endian: the `State`, the service,
-/// the volume, the file IDs of the top folder, the lock's folder, the lock file, the
-/// data folder's parent and the data folder, then the location's name in UTF-8.
-/// `None` if the name is invalid or the IDs are unusable or not all different.
-fn encode(
-    state: State,
-    name: &str,
-    service: &[u32; 5],
-    expected: ExpectedLocation,
-    data_id: u64,
-) -> Option<Vec<u8>> {
-    let ExpectedLocation {
-        location_id,
-        lock,
-        inventory_id,
-    } = expected;
+/// The record of a location, all numbers little-endian: the `State`, the version, the
+/// service, the volume, the file IDs of the top folder, the lock's folder, the lock
+/// file, the data folder's parent and the data folder, then the location's name in
+/// UTF-8. With a file, a zero, its ID, its name in UTF-8 and another zero follow,
+/// so that a name cut short is not taken for another. `None` if a name is invalid
+/// or the IDs are unusable or not all different.
+fn encode(state: State, name: &str, service: &[u32; 5], recorded: Recorded<'_>) -> Option<Vec<u8>> {
+    let Recorded {
+        expected:
+            ExpectedLocation {
+                location_id,
+                lock,
+                inventory_id,
+            },
+        data_id,
+        file,
+    } = recorded;
     let ids = [
         location_id,
         lock.parent_id,
@@ -549,23 +687,35 @@ fn encode(
     if !inspect::valid_name(name) || !ids.iter().enumerate().all(usable) {
         return None;
     }
+    if let Some(BoundFile { leaf, id }) = file
+        && (!inspect::valid_name(leaf) || !usable((ids.len(), &id)))
+    {
+        return None;
+    }
     let mut record = state.magic().to_vec();
+    record.push(if file.is_some() { BOUND } else { UNBOUND });
     record.extend(service.iter().flat_map(|part| part.to_le_bytes()));
     record.extend(lock.volume.to_le_bytes());
     record.extend(ids.iter().flat_map(|id| id.to_le_bytes()));
     record.extend(name.as_bytes());
+    if let Some(BoundFile { leaf, id }) = file {
+        record.push(0);
+        record.extend(id.to_le_bytes());
+        record.extend(leaf.as_bytes());
+        record.push(0);
+    }
     Some(record)
 }
 
 /// What a value of type `kind` records, if it is exactly what `encode` returns
-/// for `state`, `name`, `service` and some volume and IDs.
-fn decode(
+/// for `state`, `name`, `service` and some volume, IDs and file or none.
+fn decode<'a>(
     state: State,
     kind: REG_VALUE_TYPE,
-    record: &[u8],
+    record: &'a [u8],
     name: &str,
     service: &[u32; 5],
-) -> Option<(ExpectedLocation, u64)> {
+) -> Option<Recorded<'a>> {
     if kind != REG_BINARY {
         return None;
     }
@@ -581,8 +731,24 @@ fn decode(
         },
         inventory_id,
     };
-    // Checks all the rest, including the length.
-    (encode(state, name, service, expected, data_id)? == record).then_some((expected, data_id))
+    let file = match record[NAME_AT..].strip_prefix(name.as_bytes())? {
+        [] => None,
+        [0, rest @ ..] => {
+            let (id, leaf) = rest.split_first_chunk()?;
+            Some(BoundFile {
+                leaf: str::from_utf8(leaf.strip_suffix(&[0])?).ok()?,
+                id: u64::from_le_bytes(*id),
+            })
+        }
+        _ => return None,
+    };
+    let recorded = Recorded {
+        expected,
+        data_id,
+        file,
+    };
+    // Checks all the rest, including the version and the length.
+    (encode(state, name, service, recorded)? == record).then_some(recorded)
 }
 
 /// Whether `key`, opened with `READ_CONTROL`, is owned by Administrators and has
@@ -644,7 +810,7 @@ fn key_fits(bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> b
 mod tests {
     use super::*;
     use crate::writer_directory::{
-        Reset, check_retired_file, install_location, mark_for_reset,
+        Reset, bind_file, check_retired_file, install_location, mark_for_reset,
         tests::{Fixture, NAME, OTHER, allow, converted, service_sid, sid},
         with_recorded_location,
     };
@@ -659,7 +825,7 @@ mod tests {
         },
     };
 
-    /// What `record` holds: the bytes 1 to 64 in order.
+    /// What `record` holds: the bytes 1 to 64 in order. `bound` goes on to 72.
     const SERVICE: [u32; 5] = [
         0x0403_0201,
         0x0807_0605,
@@ -676,7 +842,7 @@ mod tests {
         0x403F_3E3D_3C3B_3A39,
     ];
 
-    /// Of a file in the data folder, not recorded.
+    /// Of the file in the data folder.
     const FILE_ID: u64 = 0x4847_4645_4443_4241;
 
     /// The record of `name`, written without `encode`.
@@ -685,9 +851,20 @@ mod tests {
         [b"SWR\x01", &numbers[..], name.as_bytes()].concat()
     }
 
-    /// The same once retired, also written without `encode`.
-    fn retired(name: &str) -> Vec<u8> {
-        [b"SWX\x01", &record(name)[4..]].concat()
+    /// The same with a file, also written without `encode`.
+    fn bound(name: &str, leaf: &str) -> Vec<u8> {
+        bound_bytes(name, leaf.as_bytes())
+    }
+
+    fn bound_bytes(name: &str, leaf: &[u8]) -> Vec<u8> {
+        let numbers: Vec<u8> = (65..=72).collect();
+        let start = [b"SWR\x02", &record(name)[4..]].concat();
+        [&start[..], &[0], &numbers[..], leaf, &[0]].concat()
+    }
+
+    /// The same as `active` once retired, also written without `encode`.
+    fn retired(active: &[u8]) -> Vec<u8> {
+        [b"SWX", &active[3..]].concat()
     }
 
     /// What `create_location` returns for these, in the order recorded.
@@ -705,18 +882,31 @@ mod tests {
         (expected, data_id)
     }
 
-    fn encoded(name: &str, volume: u32, ids: [u64; 5]) -> Option<Vec<u8>> {
+    fn encoded(
+        state: State,
+        name: &str,
+        (volume, ids, file): (u32, [u64; 5], Option<BoundFile<'_>>),
+    ) -> Option<Vec<u8>> {
         let (expected, data_id) = location(volume, ids);
-        encode(State::Active, name, &SERVICE, expected, data_id)
+        let recorded = Recorded {
+            expected,
+            data_id,
+            file,
+        };
+        encode(state, name, &SERVICE, recorded)
     }
 
-    /// The volume and IDs read from `record`.
-    fn decoded(record: &[u8], name: &str) -> Option<(u32, [u64; 5])> {
-        decoded_as(State::Active, record, name)
-    }
-
-    fn decoded_as(state: State, record: &[u8], name: &str) -> Option<(u32, [u64; 5])> {
-        let (expected, data_id) = decode(state, REG_BINARY, record, name, &SERVICE)?;
+    /// The volume, IDs and file read from `record`.
+    fn decoded<'a>(
+        state: State,
+        record: &'a [u8],
+        name: &str,
+    ) -> Option<(u32, [u64; 5], Option<BoundFile<'a>>)> {
+        let Recorded {
+            expected,
+            data_id,
+            file,
+        } = decode(state, REG_BINARY, record, name, &SERVICE)?;
         let lock = expected.lock;
         let ids = [
             expected.location_id,
@@ -725,92 +915,151 @@ mod tests {
             expected.inventory_id,
             data_id,
         ];
-        Some((lock.volume, ids))
+        Some((lock.volume, ids, file))
+    }
+
+    /// The file `leaf` as `bound` writes it.
+    fn file(leaf: &str) -> Option<BoundFile<'_>> {
+        Some(BoundFile { leaf, id: FILE_ID })
     }
 
     #[test]
     fn a_record_has_one_exact_form() {
         let longest = "\u{754C}".repeat(inspect::MAX_NAME_UNITS);
-        assert_eq!(record(&longest).len(), MAX_BYTES);
-        for name in [NAME, "Stillwatch Daten \u{E4}\u{1F512}", &longest] {
-            assert_eq!(encoded(name, VOLUME, IDS), Some(record(name)));
-            assert_eq!(decoded(&record(name), name), Some((VOLUME, IDS)));
+        assert_eq!(MAX_BYTES, 1608);
+        assert_eq!(bound(&longest, &longest).len(), MAX_BYTES);
+        let (active, gone) = (State::Active, State::Retired);
+        let names = [NAME, "Stillwatch Daten \u{E4}\u{1F512}", &longest];
+        for name in names {
+            let unbound = (record(name), (VOLUME, IDS, None));
+            let bound = names.map(|leaf| (bound(name, leaf), (VOLUME, IDS, file(leaf))));
+            for (record, holds) in [unbound].into_iter().chain(bound) {
+                assert_eq!(encoded(active, name, holds).as_ref(), Some(&record));
+                assert_eq!(decoded(active, &record, name), Some(holds));
+                // Once retired, only the third byte differs. Neither is read as
+                // the other.
+                let retired = retired(&record);
+                assert_eq!(encoded(gone, name, holds).as_ref(), Some(&retired));
+                assert_eq!(decoded(gone, &retired, name), Some(holds));
+                assert_eq!(decoded(active, &retired, name), None);
+                assert_eq!(decoded(gone, &record, name), None);
+            }
         }
-        // Once retired, only the third byte differs. Neither is read as the other.
-        let (expected, data_id) = location(VOLUME, IDS);
-        let written = encode(State::Retired, NAME, &SERVICE, expected, data_id);
-        assert_eq!(written, Some(retired(NAME)));
-        let read = |state, record: &[u8]| decoded_as(state, record, NAME);
-        assert_eq!(read(State::Retired, &retired(NAME)), Some((VOLUME, IDS)));
-        assert_eq!(read(State::Active, &retired(NAME)), None);
-        assert_eq!(read(State::Retired, &record(NAME)), None);
         // Any volume is possible.
         for volume in [0, u32::MAX] {
-            let record = encoded(NAME, volume, IDS).unwrap();
-            assert_eq!(decoded(&record, NAME), Some((volume, IDS)));
+            let holds = (volume, IDS, None);
+            let record = encoded(active, NAME, holds).unwrap();
+            assert_eq!(decoded(active, &record, NAME), Some(holds));
         }
     }
 
-    /// The volume and IDs can only be told from others by looking for them, so
-    /// those changed are read as changed. Anything else is refused.
+    /// The volume, the IDs and the file's name can only be told from others by
+    /// looking for them, so those changed are read as changed or refused. Anything
+    /// else is refused.
     #[test]
     fn every_bit_of_a_record_counts() {
-        let record = record(NAME);
-        for bit in 0..record.len() * 8 {
-            let mut changed = record.clone();
-            changed[bit / 8] ^= 1 << (bit % 8);
-            let found = decoded(&changed, NAME);
-            assert_ne!(found, Some((VOLUME, IDS)), "bit {bit}");
-            assert_eq!(found.is_some(), (24..68).contains(&(bit / 8)), "bit {bit}");
+        let numbers = VOLUME_AT..NAME_AT;
+        let file_at = NAME_AT + NAME.len() + 1;
+        let leaf_at = file_at + 8;
+        for (record, holds) in [
+            (record(NAME), (VOLUME, IDS, None)),
+            (bound(NAME, OTHER), (VOLUME, IDS, file(OTHER))),
+        ] {
+            for bit in 0..record.len() * 8 {
+                let mut changed = record.clone();
+                changed[bit / 8] ^= 1 << (bit % 8);
+                let found = decoded(State::Active, &changed, NAME);
+                assert_ne!(found, Some(holds), "bit {bit}");
+                let byte = bit / 8;
+                if !(leaf_at..leaf_at + OTHER.len()).contains(&byte) {
+                    let number = numbers.contains(&byte) || (file_at..leaf_at).contains(&byte);
+                    assert_eq!(found.is_some(), number, "bit {bit}");
+                }
+            }
         }
     }
 
+    /// Above all, a file's name cut short is not another name, and a record cut
+    /// down to its location is not one without a file.
     #[test]
-    fn a_record_of_another_length_or_type_is_refused() {
-        let record = record(NAME);
-        for length in 0..record.len() {
-            assert_eq!(decoded(&record[..length], NAME), None, "{length} bytes");
-        }
-        for trailing in [0, b'a'] {
-            let longer = [&record[..], &[trailing]].concat();
-            assert_eq!(decoded(&longer, NAME), None);
-        }
-        for kind in [REG_NONE, REG_SZ, REG_QWORD] {
-            let found = decode(State::Active, kind, &record, NAME, &SERVICE);
-            assert!(found.is_none(), "{kind:?}");
+    fn a_record_of_another_length_version_or_type_is_refused() {
+        let active = State::Active;
+        for record in [record(NAME), bound(NAME, OTHER)] {
+            for length in 0..record.len() {
+                let found = decoded(active, &record[..length], NAME);
+                assert_eq!(found, None, "{length} bytes");
+            }
+            for trailing in [0, b'a'] {
+                let longer = [&record[..], &[trailing]].concat();
+                assert_eq!(decoded(active, &longer, NAME), None);
+            }
+            for version in (0..=u8::MAX).filter(|&version| version != record[3]) {
+                let mut other = record.clone();
+                other[3] = version;
+                assert_eq!(decoded(active, &other, NAME), None, "version {version}");
+            }
+            for kind in [REG_NONE, REG_SZ, REG_QWORD] {
+                let found = decode(active, kind, &record, NAME, &SERVICE);
+                assert!(found.is_none(), "{kind:?}");
+            }
         }
     }
 
     #[test]
     fn a_record_for_another_service_or_name_is_refused() {
-        for part in 0..5 {
-            let mut other = SERVICE;
-            other[part] ^= 1 << 31;
-            let found = decode(State::Active, REG_BINARY, &record(NAME), NAME, &other);
-            assert!(found.is_none(), "part {part}");
-        }
-        for other in ["DATA", "dat", "data2", OTHER] {
-            assert_eq!(decoded(&record(NAME), other), None, "{other}");
+        let active = State::Active;
+        let long = "n".repeat(inspect::MAX_NAME_UNITS + 1);
+        for record in [record(NAME), bound(NAME, OTHER)] {
+            for part in 0..5 {
+                let mut other = SERVICE;
+                other[part] ^= 1 << 31;
+                let found = decode(active, REG_BINARY, &record, NAME, &other);
+                assert!(found.is_none(), "part {part}");
+            }
+            for other in ["DATA", "dat", "data2", OTHER] {
+                assert_eq!(decoded(active, &record, other), None, "{other}");
+            }
         }
         // Not even if the record agrees.
-        let long = "n".repeat(inspect::MAX_NAME_UNITS + 1);
-        for invalid in ["", "data\\other", "data.", &long] {
-            assert_eq!(encoded(invalid, VOLUME, IDS), None, "{invalid}");
-            assert_eq!(decoded(&record(invalid), invalid), None, "{invalid}");
+        for invalid in ["", "data\\other", "data.", "da\0ta", &long] {
+            let unbound = (VOLUME, IDS, None);
+            assert_eq!(encoded(active, invalid, unbound), None, "{invalid}");
+            assert_eq!(decoded(active, &record(invalid), invalid), None);
+            let named = (VOLUME, IDS, file(invalid));
+            assert_eq!(encoded(active, NAME, named), None, "{invalid}");
+            assert_eq!(decoded(active, &bound(NAME, invalid), NAME), None);
         }
+        assert_eq!(decoded(active, &bound_bytes(NAME, b"\xFF"), NAME), None);
     }
 
     #[test]
     fn unusable_or_repeated_ids_are_neither_recorded_nor_read() {
-        for index in 0..5 {
-            let others = (0..5).filter(|&other| other != index);
-            for id in others.map(|other| IDS[other]).chain([0, u64::MAX]) {
-                let mut ids = IDS;
-                ids[index] = id;
-                assert_eq!(encoded(NAME, VOLUME, ids), None, "{index} {id:#x}");
-                let mut record = record(NAME);
-                record[28 + index * 8..][..8].copy_from_slice(&id.to_le_bytes());
-                assert_eq!(decoded(&record, NAME), None, "{index} {id:#x}");
+        let active = State::Active;
+        let all = [&IDS[..], &[FILE_ID]].concat();
+        for index in 0..6 {
+            let others = (0..6).filter(|&other| other != index);
+            for id in others.map(|other| all[other]).chain([0, u64::MAX]) {
+                let (mut ids, mut named) = (IDS, file(OTHER));
+                let mut record = bound(NAME, OTHER);
+                let at = if index < 5 {
+                    ids[index] = id;
+                    IDS_AT + index * 8
+                } else {
+                    named = Some(BoundFile { leaf: OTHER, id });
+                    NAME_AT + NAME.len() + 1
+                };
+                record[at..][..8].copy_from_slice(&id.to_le_bytes());
+                let holds = (VOLUME, ids, named);
+                assert_eq!(encoded(active, NAME, holds), None, "{index} {id:#x}");
+                assert_eq!(decoded(active, &record, NAME), None, "{index} {id:#x}");
+                // Without a file, its ID does not matter.
+                if index < 5 && id != FILE_ID {
+                    record[3] = UNBOUND;
+                    record.truncate(NAME_AT + NAME.len());
+                    let holds = (VOLUME, ids, None);
+                    assert_eq!(encoded(active, NAME, holds), None, "{index} {id:#x}");
+                    assert_eq!(decoded(active, &record, NAME), None, "{index} {id:#x}");
+                }
             }
         }
     }
@@ -990,7 +1239,28 @@ mod tests {
             (used, self.ran.into_inner())
         }
 
-        /// As `mark_for_reset` does.
+        /// As `bind_file` does.
+        fn bound(self, leaf: &str, id: u64) -> (Result<(), Refusal>, Vec<&'static str>) {
+            let bound = bind_in_order(
+                NAME,
+                &SERVICE,
+                BoundFile { leaf, id },
+                |access| self.read(access),
+                |expected, data_id, use_it| self.hold(expected, data_id, use_it),
+                |_| self.step("check").is_some(),
+                |&key, written| {
+                    assert_eq!((key, written), (KEY_SET_VALUE, &bound(NAME, OTHER)[..]));
+                    self.step("write")
+                },
+                |&key| {
+                    assert_eq!(key, KEY_SET_VALUE);
+                    self.step("flush")
+                },
+            );
+            (bound, self.ran.into_inner())
+        }
+
+        /// As `mark_for_reset` does. All but the state must be written as it was.
         fn marked(self, reset: Reset) -> (Result<(), Refusal>, Vec<&'static str>) {
             let marked = mark_in_order(
                 reset,
@@ -999,7 +1269,8 @@ mod tests {
                 |access| self.read(access),
                 |expected, data_id, use_it| self.hold(expected, data_id, use_it),
                 |&key, written| {
-                    assert_eq!((key, written), (KEY_SET_VALUE, &retired(NAME)[..]));
+                    let (_, active) = self.values[0].as_ref().unwrap();
+                    assert_eq!((key, written), (KEY_SET_VALUE, &retired(active)[..]));
                     self.step("write")
                 },
                 |_| self.step("flush"),
@@ -1008,15 +1279,17 @@ mod tests {
         }
 
         /// As `check_retired_file` does.
-        fn checked(self, leaf: &str, id: u64) -> (Result<(), Refusal>, Vec<&'static str>) {
+        fn checked(self, leaf: &str) -> (Result<(), Refusal>, Vec<&'static str>) {
             let checked = check_in_order(
                 NAME,
                 &SERVICE,
                 leaf,
-                id,
                 |access| self.read(access),
                 |expected, data_id, use_it| self.hold(expected, data_id, use_it),
-                |_| self.step("check").is_some(),
+                |_, id| {
+                    assert_eq!(id, FILE_ID);
+                    self.step("check").is_some()
+                },
             );
             (checked, self.ran.into_inner())
         }
@@ -1026,8 +1299,16 @@ mod tests {
         (REG_BINARY, record(NAME))
     }
 
+    fn bound_value() -> Value {
+        (REG_BINARY, bound(NAME, OTHER))
+    }
+
     fn retired_value() -> Value {
-        (REG_BINARY, retired(NAME))
+        (REG_BINARY, retired(&record(NAME)))
+    }
+
+    fn retired_bound_value() -> Value {
+        (REG_BINARY, retired(&bound(NAME, OTHER)))
     }
 
     /// The first is a reader that was paused right after its first read while the
@@ -1039,55 +1320,74 @@ mod tests {
             Some(value)
         };
         let id = IDS_AT + 4 * 8;
-        let (active, retired) = (active_value(), retired_value());
+        let refused = |ran: [&'static str; 4]| (Err(Refusal::Unavailable), ran.to_vec());
+        let read = refused(["read", "hold", "read", "release"]);
+        let read_to_write = refused(["read", "hold", "read to write", "release"]);
+        let active = active_value();
         for second in [
-            Some(retired.clone()),
+            Some(retired_value()),
+            // Bound meanwhile, even to the same file.
+            Some(bound_value()),
             changed(active.clone(), id),
             Some((REG_SZ, active.1.clone())),
             None,
         ] {
-            let (used, ran) = Steps::new(active.clone(), second.clone()).used();
-            assert_eq!(used, Err(Refusal::Unavailable));
-            assert_eq!(ran, ["read", "hold", "read", "release"]);
-            let (marked, ran) = Steps::new(active.clone(), second).marked(Reset::Begin);
-            assert_eq!(marked, Err(Refusal::Unavailable));
-            assert_eq!(ran, ["read", "hold", "read to write", "release"]);
+            let steps = || Steps::new(active.clone(), second.clone());
+            assert_eq!(steps().used(), read);
+            assert_eq!(steps().marked(Reset::Begin), read_to_write);
+            assert_eq!(steps().bound(OTHER, FILE_ID), read_to_write);
         }
-        for second in [Some(active), changed(retired.clone(), id), None] {
-            let steps = || Steps::new(retired.clone(), second.clone());
-            for (result, ran) in [
-                steps().marked(Reset::Confirm),
-                steps().checked(OTHER, FILE_ID),
-            ] {
-                assert_eq!(result, Err(Refusal::Unavailable));
-                assert_eq!(ran, ["read", "hold", "read", "release"]);
-            }
+        let retired_bound = retired_bound_value();
+        let file_id = NAME_AT + NAME.len() + 1;
+        for second in [
+            Some(bound_value()),
+            Some(retired_value()),
+            changed(retired_bound.clone(), id),
+            // Another valid file.
+            changed(retired_bound.clone(), file_id),
+            Some((REG_BINARY, retired(&bound(NAME, "other2")))),
+            None,
+        ] {
+            let steps = || Steps::new(retired_bound.clone(), second.clone());
+            assert_eq!(steps().marked(Reset::Confirm), read);
+            assert_eq!(steps().checked(OTHER), read);
         }
     }
 
     #[test]
-    fn an_unchanged_record_is_used_marked_confirmed_or_checked_while_all_is_held() {
-        let active = || Steps::unchanged(active_value());
-        let retired = || Steps::unchanged(retired_value());
-        let used = ["read", "hold", "read", "use", "release"];
-        assert_eq!(active().used(), (Ok(()), used.to_vec()));
-        let begun = ["read", "hold", "read to write", "write", "flush", "release"];
-        assert_eq!(active().marked(Reset::Begin), (Ok(()), begun.to_vec()));
-        let confirmed = ["read", "hold", "read", "flush", "release"];
-        assert_eq!(
-            retired().marked(Reset::Confirm),
-            (Ok(()), confirmed.to_vec())
-        );
-        let checked = ["read", "hold", "read", "check", "release"];
-        assert_eq!(
-            retired().checked(OTHER, FILE_ID),
-            (Ok(()), checked.to_vec())
-        );
+    fn an_unchanged_record_is_used_bound_marked_confirmed_or_checked_while_all_is_held() {
+        let steps = Steps::unchanged;
+        let done = |ran: &[&'static str]| (Ok(()), ran.to_vec());
+        let used = done(&["read", "hold", "read", "use", "release"]);
+        let begun = done(&["read", "hold", "read to write", "write", "flush", "release"]);
+        let confirmed = done(&["read", "hold", "read", "flush", "release"]);
+        // With a file or without.
+        for value in [active_value(), bound_value()] {
+            assert_eq!(steps(value.clone()).used(), used);
+            assert_eq!(steps(value).marked(Reset::Begin), begun);
+        }
+        for value in [retired_value(), retired_bound_value()] {
+            assert_eq!(steps(value).marked(Reset::Confirm), confirmed);
+        }
+        let bound = [
+            "read",
+            "hold",
+            "read to write",
+            "check",
+            "write",
+            "flush",
+            "release",
+        ];
+        assert_eq!(steps(active_value()).bound(OTHER, FILE_ID), done(&bound));
+        let checked = done(&["read", "hold", "read", "check", "release"]);
+        assert_eq!(steps(retired_bound_value()).checked(OTHER), checked);
     }
 
+    /// Whatever fails is not tried again, and nothing follows it. After a failed
+    /// write or flush, the record may name the file all the same.
     #[test]
-    fn a_check_of_a_retired_file_stops_at_the_first_step_that_fails() {
-        let steps = || Steps::unchanged(retired_value());
+    fn binding_stops_at_the_first_step_that_fails() {
+        let steps = || Steps::unchanged(active_value());
         // Nothing is even read for a name or ID that no file can have.
         for (leaf, id) in [
             ("", FILE_ID),
@@ -1098,21 +1398,66 @@ mod tests {
             (OTHER, u64::MAX),
         ] {
             let refused = (Err(Refusal::Unavailable), Vec::new());
-            assert_eq!(steps().checked(leaf, id), refused, "{leaf} {id:#x}");
+            assert_eq!(steps().bound(leaf, id), refused, "{leaf} {id:#x}");
         }
+        // Nothing is held for the ID of something else in the location.
+        for id in IDS {
+            let refused = (Err(Refusal::Unavailable), vec!["read"]);
+            assert_eq!(steps().bound(OTHER, id), refused, "{id:#x}");
+        }
+        // That the lock is in use is passed on.
         for refusal in [Refusal::Busy, Refusal::Unavailable] {
             let mut steps = steps();
             steps.refusal = Some(refusal);
-            assert_eq!(steps.checked(OTHER, FILE_ID), (Err(refusal), vec!["read"]));
+            assert_eq!(steps.bound(OTHER, FILE_ID), (Err(refusal), vec!["read"]));
+        }
+        let all = ["read", "hold", "read to write", "check", "write", "flush"];
+        for last in 3..all.len() {
+            let mut steps = steps();
+            steps.fails = all[last];
+            let ran = [&all[..=last], &["release"]].concat();
+            let failed = (Err(Refusal::Unavailable), ran);
+            assert_eq!(steps.bound(OTHER, FILE_ID), failed, "{}", all[last]);
+        }
+    }
+
+    /// Nothing is held, let alone written or flushed.
+    #[test]
+    fn a_record_that_names_a_file_or_is_retired_is_never_bound() {
+        let refused = (Err(Refusal::Unavailable), vec!["read"]);
+        for value in [bound_value(), retired_value(), retired_bound_value()] {
+            // Also not to the file it already names.
+            for (leaf, id) in [(OTHER, FILE_ID), (OTHER, FILE_ID ^ 1), ("new", FILE_ID)] {
+                let steps = Steps::unchanged(value.clone());
+                assert_eq!(steps.bound(leaf, id), refused, "{leaf} {id:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_of_a_retired_file_stops_at_the_first_step_that_fails() {
+        let steps = || Steps::unchanged(retired_bound_value());
+        // Nothing is even read for a name that no file can have.
+        for leaf in ["", "..", "data\\other", "data:other"] {
+            let refused = (Err(Refusal::Unavailable), Vec::new());
+            assert_eq!(steps().checked(leaf), refused, "{leaf}");
+        }
+        // Nothing is held for another name, or if the record names no file.
+        let refused = (Err(Refusal::Unavailable), vec!["read"]);
+        for leaf in ["Other", "othe", "other2", NAME] {
+            assert_eq!(steps().checked(leaf), refused, "{leaf}");
+        }
+        assert_eq!(Steps::unchanged(retired_value()).checked(OTHER), refused);
+        for refusal in [Refusal::Busy, Refusal::Unavailable] {
+            let mut steps = steps();
+            steps.refusal = Some(refusal);
+            assert_eq!(steps.checked(OTHER), (Err(refusal), vec!["read"]));
         }
         // Anything wrong with the file, even that it is in use.
         let mut steps = steps();
         steps.fails = "check";
         let ran = vec!["read", "hold", "read", "check", "release"];
-        assert_eq!(
-            steps.checked(OTHER, FILE_ID),
-            (Err(Refusal::Unavailable), ran)
-        );
+        assert_eq!(steps.checked(OTHER), (Err(Refusal::Unavailable), ran));
     }
 
     #[test]
@@ -1157,19 +1502,24 @@ mod tests {
     fn a_record_in_another_state_or_malformed_is_refused_at_once() {
         let refused = (Err(Refusal::Unavailable), vec!["read"]);
         let steps = Steps::unchanged;
-        assert_eq!(steps(retired_value()).used(), refused);
-        assert_eq!(steps(retired_value()).marked(Reset::Begin), refused);
-        assert_eq!(steps(active_value()).marked(Reset::Confirm), refused);
-        assert_eq!(steps(active_value()).checked(OTHER, FILE_ID), refused);
+        for value in [retired_value(), retired_bound_value()] {
+            assert_eq!(steps(value.clone()).used(), refused);
+            assert_eq!(steps(value).marked(Reset::Begin), refused);
+        }
+        for value in [active_value(), bound_value()] {
+            assert_eq!(steps(value.clone()).marked(Reset::Confirm), refused);
+            assert_eq!(steps(value).checked(OTHER), refused);
+        }
+        let whole = retired(&record(NAME));
         let changed = |index: usize, bytes: &[u8]| {
-            let mut record = retired(NAME);
+            let mut record = whole.clone();
             record[index..][..bytes.len()].copy_from_slice(bytes);
             record
         };
-        let short = retired(NAME)[..NAME_AT].to_vec();
-        let long = [&retired(NAME)[..], &[0]].concat();
+        let short = whole[..NAME_AT].to_vec();
+        let long = [&whole[..], &[0]].concat();
         for (label, kind, record) in [
-            ("type", REG_SZ, retired(NAME)),
+            ("type", REG_SZ, whole.clone()),
             ("empty", REG_BINARY, Vec::new()),
             ("short", REG_BINARY, short),
             ("long", REG_BINARY, long),
@@ -1208,9 +1558,9 @@ mod tests {
         unsafe { Owned::new(key) }
     }
 
-    /// Calls all four for real, with a key that exists on every Windows. It is
+    /// Calls all five for real, with a key that exists on every Windows. It is
     /// volatile, so Windows would refuse to create a lasting key in it even if
-    /// setup went on to try. A reset and a check end at the missing key.
+    /// setup went on to try. The others end at the missing key.
     #[test]
     fn an_invalid_name_or_a_missing_key_is_refused_without_changing_anything() {
         let parent = hardware();
@@ -1228,7 +1578,9 @@ mod tests {
             let marked = mark_for_reset(&parent, root, NAME, &SERVICE, reset);
             assert_eq!(marked, Err(Refusal::Unavailable), "{reset:?}");
         }
-        let checked = check_retired_file(&parent, root, NAME, &SERVICE, OTHER, FILE_ID);
+        let bound = bind_file(&parent, root, NAME, &SERVICE, OTHER, FILE_ID);
+        assert_eq!(bound, Err(Refusal::Unavailable));
+        let checked = check_retired_file(&parent, root, NAME, &SERVICE, OTHER);
         assert_eq!(checked, Err(Refusal::Unavailable));
         assert!(missing());
         assert_eq!(fs::read_dir(&fixture.folder.0).unwrap().count(), 0);
