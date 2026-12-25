@@ -379,8 +379,9 @@ fn create_in_order<K, F>(
 /// process ends before this returns. Unlike a reset, this has no step to confirm it
 /// later, and it must not be tried again, even if the record then names no file.
 /// The service must stay disabled until someone has looked into it. `check_active_file`
-/// can show them whether the record names the file now, but not that this is on the
-/// disk, and neither of its results permits going on with this setup.
+/// can confirm to them that the record names the file now, but not that this is on the
+/// disk. If it refuses, the record may name the file all the same. Neither result
+/// permits going on with this setup.
 ///
 /// Success is no permission to enable the service, and does not prove what is left
 /// after a power loss, that the file is a valid database, or who made it. Anyone
@@ -550,10 +551,10 @@ fn mark_in_order<K>(
 
 /// Checks once whether the active record of the storage location `name` in `root` names
 /// the file `leaf`, and whether its data folder currently lists nothing but that file,
-/// closed, with all that `check_retired_file` checks for a retired record. The file may
-/// be empty or read-only. The location's lock and data folder are held meanwhile and
-/// released before this returns. Nothing is changed or flushed, the file's data is not
-/// read, and SQLite is not used.
+/// with all that `check_retired_file` checks for a retired record. Only an open handle
+/// that conflicts with this check is noticed. The file may be empty or read-only. The
+/// location's lock and data folder are held meanwhile and released before this returns.
+/// Nothing is changed or flushed, the file's data is not read, and SQLite is not used.
 ///
 /// This is for an administrator who looks into a setup that finished or may have been
 /// interrupted. The caller must be a trusted, elevated installer or maintenance process
