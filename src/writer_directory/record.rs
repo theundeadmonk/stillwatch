@@ -25,6 +25,8 @@
 //! can then look at what the data folder shows, but that permits nothing either.
 //! `remove_retired_file` checks all of it again and removes that one file. Nothing
 //! else is ever removed, and the record stays as it is, retired and naming the file.
+//! If that was interrupted or failed, `observe_retired_file` can tell someone who looks
+//! into it whether the folder now shows that file or nothing, but not why.
 //!
 //! A record is trusted for where it is and for its key's owner and rules. It does
 //! not show who made it, that it is recent, or that an ID was not reused. It is
@@ -34,8 +36,8 @@
 //! a usable record alone must never decide that the service can be enabled.
 
 use super::{
-    DATA, ExpectedLocation, HeldDirectory, NT, ONE_PART, ROLE_BYTES, ROLE_UNITS, SIX_PARTS,
-    TWO_PARTS, contents, each_once, matches_data_file, setup, with_locked_location,
+    DATA, ExpectedLocation, HeldDirectory, NT, ONE_PART, ROLE_BYTES, ROLE_UNITS, RetiredContents,
+    SIX_PARTS, TWO_PARTS, contents, each_once, matches_data_file, setup, with_locked_location,
 };
 use crate::{
     inspect,
@@ -571,7 +573,8 @@ fn mark_in_order<K>(
 /// database, who made it, or that its ID was not reused. It is no permission to
 /// delete anything or to enable the service. `remove_retired_file` does not rely on
 /// it: it checks all of this again, and flushes the record again, under a lock and
-/// holds that are kept until it is done. The calls to Windows can block.
+/// holds that are kept until it is done. `observe_retired_file` accepts an empty folder
+/// too, and tells the two apart. The calls to Windows can block.
 pub fn check_retired_file(
     parent: &Owned<HKEY>,
     root: BorrowedHandle<'_>,
@@ -588,6 +591,64 @@ pub fn check_retired_file(
         |key, data, id| {
             drop(key);
             holds_only(data, BoundFile { leaf, id }, service).then_some(())
+        },
+    )
+}
+
+/// Looks once at what the data folder shows in the storage location `name` in `root`,
+/// whose record is retired and names the file `leaf`. This is meant for after a reset
+/// that was interrupted or failed. The location's lock and data folder are held meanwhile and
+/// released before this returns. Nothing is changed or flushed, and the file's data is
+/// not read.
+///
+/// `File` means only that this call confirmed all that `check_retired_file` does. The
+/// file may be empty, read-only or still mapped. `Empty` means only that the folder was
+/// twice listed as empty. The file may have been removed, but also moved elsewhere, and
+/// may still exist there. Neither shows how the folder got that way, how far a reset
+/// came, or that the record is retired on the disk.
+///
+/// All that `check_retired_file` demands of its caller applies here too, and none of it
+/// is checked either. Above all, an administrator explicitly asked for this very
+/// installation to be reset, and the caller is a trusted, elevated maintenance process.
+/// The service is stopped and stays disabled, even if the record turns out to be active,
+/// the database is closed with nobody using it, and no other privileged process changes
+/// anything here meanwhile. `parent`, `root`, `name`, `service` and `leaf` are known
+/// independently of what is found here.
+///
+/// `Busy` comes only from opening the lock file. `Unavailable` is anything else, and
+/// does not show whether the file is there. It includes an active record, a retired one
+/// that names no file or another one, any other entry in the folder, a file that cannot
+/// be opened or does not suit, one that is still going to be removed, and listings that
+/// disagree.
+///
+/// No result is permission to enable the service, to call this until it says something
+/// else, to call `remove_retired_file` again, to bind, adopt, repair or create anything,
+/// or to take the reset for complete. Each needs someone to look into it.
+///
+/// This is only what Windows reported during this call, not all at one moment, and may
+/// already be out of date. What `contents::only_file` says about its limits applies here
+/// too: other streams, links, open handles and changes between or right after the
+/// listings can all be missed. Nor does it show that the data was erased, who made the
+/// file, that its ID was not reused, or what is left after a power loss. The calls to
+/// Windows can block.
+pub fn observe_retired_file(
+    parent: &Owned<HKEY>,
+    root: BorrowedHandle<'_>,
+    name: &str,
+    service: &[u32; 5],
+    leaf: &str,
+) -> Result<RetiredContents, Refusal> {
+    check_in_order(
+        name,
+        service,
+        leaf,
+        |access| read(parent, access, service),
+        |expected, data_id, used| hold(root, name, service, expected, data_id, used),
+        |key, data, id| {
+            drop(key);
+            contents::only_file_or_empty(data.folder.as_handle(), leaf, id, |file| {
+                matches_data_file(file, service)
+            })
         },
     )
 }
@@ -617,7 +678,8 @@ pub fn check_retired_file(
 /// going to be removed once some other handle or mapping is gone. The same is true if
 /// the process ends before this returns. That must never lead to trying again, to
 /// adopting, repairing or creating anything, or to enabling the service: it needs
-/// someone to look into it.
+/// someone to look into it. `observe_retired_file` can show them what is there, but
+/// permits none of this either.
 ///
 /// Success means only that Windows accepted the removal and that the folder then
 /// listed nothing. It does not show that this lasts, such as after a power loss, that
@@ -670,19 +732,19 @@ fn remove_in_order<K>(
     })
 }
 
-/// Runs the steps of `check_retired_file` in order, stopping at the first that
-/// fails. Nothing is read for an invalid `leaf`, and nothing is held unless the
-/// record names that very file. Only a retired record is used, and the key is only
-/// ever opened to read. `check` is given the key as it was opened the second time and
-/// the recorded file ID.
-fn check_in_order<K>(
+/// Runs the steps of `check_retired_file` or `observe_retired_file` in order, stopping
+/// at the first that fails. Nothing is read for an invalid `leaf`, and nothing is held
+/// unless the record names that very file. Only a retired record is used, and the key is
+/// only ever opened to read. `check` is given the key as it was opened the second time
+/// and the recorded file ID, and its result is returned.
+fn check_in_order<K, R>(
     name: &str,
     service: &[u32; 5],
     leaf: &str,
     read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
-    hold: impl FnOnce(ExpectedLocation, u64, Use<'_, ()>) -> Result<Option<()>, Refusal>,
-    check: impl FnOnce(K, &HeldDirectory<'_>, u64) -> Option<()>,
-) -> Result<(), Refusal> {
+    hold: impl FnOnce(ExpectedLocation, u64, Use<'_, R>) -> Result<Option<R>, Refusal>,
+    check: impl FnOnce(K, &HeldDirectory<'_>, u64) -> Option<R>,
+) -> Result<R, Refusal> {
     if !inspect::valid_name(leaf) {
         return Err(Refusal::Unavailable);
     }
@@ -1011,7 +1073,7 @@ mod tests {
     use super::*;
     use crate::writer_directory::{
         Reset, bind_file, check_retired_file, create_inventory_file, install_location,
-        mark_for_reset, remove_retired_file,
+        mark_for_reset, observe_retired_file, remove_retired_file,
         tests::{Fixture, NAME, OTHER, allow, converted, service_sid, sid},
         with_recorded_location,
     };
@@ -1518,7 +1580,12 @@ mod tests {
 
         /// As `check_retired_file` does.
         fn checked(self, leaf: &str) -> (Result<(), Refusal>, Vec<&'static str>) {
-            let checked = check_in_order(
+            self.shown(leaf, ())
+        }
+
+        /// As `observe_retired_file` does, if the folder shows `contents`.
+        fn shown<R>(self, leaf: &str, contents: R) -> (Result<R, Refusal>, Vec<&'static str>) {
+            let shown = check_in_order(
                 NAME,
                 &SERVICE,
                 leaf,
@@ -1526,10 +1593,10 @@ mod tests {
                 |expected, data_id, use_it| self.hold(expected, data_id, use_it),
                 |_, _, id| {
                     assert_eq!(id, FILE_ID);
-                    self.step("check")
+                    self.step("check").map(|()| contents)
                 },
             );
-            (checked, self.ran.into_inner())
+            (shown, self.ran.into_inner())
         }
 
         /// As `remove_retired_file` does.
@@ -1639,6 +1706,11 @@ mod tests {
         assert_eq!(steps(active_value()).bound(OTHER, FILE_ID), done(&bound));
         let checked = done(&["read", "hold", "read", "check", "release"]);
         assert_eq!(steps(retired_bound_value()).checked(OTHER), checked);
+        // Either is passed on as it was found.
+        for contents in [RetiredContents::File, RetiredContents::Empty] {
+            let shown = steps(retired_bound_value()).shown(OTHER, contents);
+            assert_eq!(shown, (Ok(contents), checked.1.clone()));
+        }
         let removed = done(&["read", "hold", "read", "flush", "remove", "release"]);
         assert_eq!(steps(retired_bound_value()).removed(OTHER), removed);
     }
@@ -1818,6 +1890,16 @@ mod tests {
         steps.fails = "check";
         let ran = vec!["read", "hold", "read", "check", "release"];
         assert_eq!(steps.checked(OTHER), (Err(Refusal::Unavailable), ran));
+        // Without the exact record, an empty folder is never even looked at.
+        for (value, leaf, ran) in [
+            (retired_bound_value(), "data:other", &[][..]),
+            (retired_bound_value(), "Other", &["read"]),
+            (retired_value(), OTHER, &["read"]),
+            (bound_value(), OTHER, &["read"]),
+        ] {
+            let shown = Steps::unchanged(value).shown(leaf, RetiredContents::Empty);
+            assert_eq!(shown, (Err(Refusal::Unavailable), ran.to_vec()), "{leaf}");
+        }
         // The file is not even looked at unless the record was flushed.
         let all = ["read", "hold", "read", "flush", "remove"];
         for last in 3..all.len() {
@@ -1928,7 +2010,7 @@ mod tests {
         unsafe { Owned::new(key) }
     }
 
-    /// Calls all seven for real, with a key that exists on every Windows. It is
+    /// Calls all eight for real, with a key that exists on every Windows. It is
     /// volatile, so Windows would refuse to create a lasting key in it even if
     /// setup went on to try. Creating the file already ends at this process's profile,
     /// which is not that of a service, and the others at the missing key.
@@ -1955,6 +2037,9 @@ mod tests {
         assert_eq!(bound, Err(Refusal::Unavailable));
         let checked = check_retired_file(&parent, root, NAME, &SERVICE, OTHER);
         assert_eq!(checked, Err(Refusal::Unavailable));
+        // The missing key is not taken for a missing file.
+        let observed = observe_retired_file(&parent, root, NAME, &SERVICE, OTHER);
+        assert_eq!(observed, Err(Refusal::Unavailable));
         let removed = remove_retired_file(&parent, root, NAME, &SERVICE, OTHER);
         assert_eq!(removed, Err(Refusal::Unavailable));
         assert!(missing());
