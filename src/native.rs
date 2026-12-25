@@ -17,7 +17,7 @@ use std::{
 #[cfg(test)]
 use windows::Win32::{
     Foundation::STATUS_INVALID_PARAMETER,
-    Storage::FileSystem::{FILE_ADD_FILE, FILE_TRAVERSE},
+    Storage::FileSystem::{DELETE, FILE_ADD_FILE, FILE_TRAVERSE},
 };
 use windows::{
     Wdk::{
@@ -106,6 +106,10 @@ pub enum Open {
     /// for the test-only owner lock and for checking a closed data file.
     #[cfg(test)]
     UnsharedData,
+    /// As `UnsharedData`, also allowed to delete the file, which opening it does not
+    /// do. Only for the test-only removal of a checked data file.
+    #[cfg(test)]
+    RemovableData,
     /// A folder that is already open, opened again by an empty name to hold it
     /// in place: also allowed to add files and read the folder's permissions,
     /// but not sharing deletion. Any other name, or no parent, is refused, as on
@@ -177,6 +181,8 @@ pub fn open(
         ),
         #[cfg(test)]
         Open::UnsharedData => (data | READ_CONTROL, FILE_SHARE_MODE(0), file),
+        #[cfg(test)]
+        Open::RemovableData => (data | READ_CONTROL | DELETE, FILE_SHARE_MODE(0), file),
         #[cfg(test)]
         Open::HoldFolder | Open::HoldParent if parent.is_none() || !name.is_empty() => {
             return Err(STATUS_INVALID_PARAMETER);

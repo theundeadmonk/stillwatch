@@ -12,9 +12,9 @@
 //! inventory file, new and empty, and returns its ID. Only
 //! `create_and_send_inventory_file` calls it and sends that ID to the installer's
 //! `FileIdReceiver`. The installer must then pass it to `bind_file`, which alone adds
-//! that file to an active record. That and `check_retired_file`, which looks for that
-//! file once the record is retired, are all that list a data folder. Nothing calls any
-//! of them outside tests.
+//! that file to an active record. Once the record is retired, `check_retired_file`
+//! looks for that file and only `remove_retired_file` removes it. These three are all
+//! that list a data folder. Nothing calls any of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
 //! permission to use, change, replace or delete anything, and does not show
@@ -51,7 +51,7 @@ mod setup;
 pub use handoff::{FileIdReceiver, create_and_send_inventory_file};
 pub use record::{
     Reset, bind_file, check_retired_file, create_inventory_file, install_location, mark_for_reset,
-    with_recorded_location,
+    remove_retired_file, with_recorded_location,
 };
 
 /// The names of the lock's folder and the data folder's parent in a location.
@@ -465,7 +465,8 @@ pub fn matches(handle: BorrowedHandle<'_>, volume: u32, id: u64, service: &[u32;
 ///
 /// Only before SQLite first uses the file, or once it has closed it for good, may a
 /// handle that shares nothing be checked instead, as `create_inventory_file`,
-/// `bind_file` and `check_retired_file` do. SQLite could not open the file meanwhile.
+/// `bind_file`, `check_retired_file` and `remove_retired_file` do. SQLite could not
+/// open the file meanwhile.
 ///
 /// The links are counted before the owner and rules are read, so the two may
 /// describe different moments, and either call can block. A match does not show
