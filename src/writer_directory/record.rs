@@ -259,17 +259,18 @@ fn use_in_order<K, R>(
 /// `Busy` comes only from opening the lock file, with nothing created. `Unavailable`
 /// is anything else, and can leave an empty file behind. The same is true if the
 /// process ends before this returns. This is meant to be called only once, which is
-/// not enforced: a second call is refused only while something has that name. After a
-/// failure, or if the ID was lost, it must not be tried again. The ID must never be
-/// looked up from the file that is there, nor that file removed or replaced. The
-/// service must stay disabled until someone has looked into it.
+/// not enforced: while the record is active and names no file, a second call is
+/// refused only if something has that name. After a failure, or if the ID was lost, it
+/// must not be tried again. The ID must never be looked up from the file that is
+/// there, nor that file removed or replaced. The service must stay disabled until
+/// someone has looked into it.
 ///
 /// Success is no permission to open the file, with SQLite or otherwise, to enable
 /// the service, or to repair or remove anything. It does not show that the folder
 /// holds nothing else, such as files that SQLite would recover from, that the file
 /// has no other stream or stays the same, that its ID will not be reused, or what is
 /// left after a power loss. The calls to Windows can block.
-#[must_use = "the ID cannot be found out again, and a failure may leave a file"]
+#[must_use = "the ID must never be looked up later, and a failure may leave a file"]
 pub fn create_inventory_file(
     parent: &Owned<HKEY>,
     root: BorrowedHandle<'_>,
@@ -319,27 +320,21 @@ fn create_in_order<K, F>(
         read,
         hold,
         |found| {
-            let Recorded {
-                expected,
-                data_id,
-                file: None,
-            } = found
-            else {
+            if found.file.is_some() {
                 return None;
-            };
+            }
             Some(move |key, data: &HeldDirectory<'_>| {
                 drop(key);
                 // Covers creating and checking the file, and ends after it is closed.
                 let _exposed = Exposure::new()?;
                 let (file, Identity { volume, id, .. }) = create(data)?;
-                if volume != expected.lock.volume || !check(&file) {
+                if volume != found.expected.lock.volume || !check(&file) {
                     return None;
                 }
                 // Only an ID that could be recorded with this location is usable.
                 let bound = Recorded {
-                    expected,
-                    data_id,
                     file: Some(BoundFile { leaf, id }),
+                    ..found
                 };
                 encode(State::Active, name, service, bound).map(|_| id)
             })
@@ -1363,13 +1358,13 @@ mod tests {
         }
 
         /// As `create_inventory_file` does, for a file that is said to be on `volume`
-        /// with ID `id`. If that succeeds, it must return just that ID.
+        /// with ID `id`.
         fn created(
             self,
             leaf: &str,
             volume: u32,
             id: u64,
-        ) -> (Result<(), Refusal>, Vec<&'static str>) {
+        ) -> (Result<u64, Refusal>, Vec<&'static str>) {
             /// Notes when it is closed.
             struct New<'a>(&'a Steps);
             impl Drop for New<'_> {
@@ -1386,9 +1381,8 @@ mod tests {
                 |expected, data_id, use_it| self.hold(expected, data_id, use_it),
                 |_| {
                     self.step("create")?;
-                    let attributes = 0;
                     let found = Identity {
-                        attributes,
+                        attributes: 0,
                         volume,
                         id,
                     };
@@ -1396,7 +1390,6 @@ mod tests {
                 },
                 |_| self.step("check").is_some(),
             );
-            let created = created.map(|returned| assert_eq!(returned, id));
             (created, self.ran.into_inner())
         }
 
@@ -1555,7 +1548,7 @@ mod tests {
     fn a_new_file_is_checked_and_closed_while_all_is_held() {
         let steps = Steps::unchanged(active_value());
         let created = steps.created(OTHER, VOLUME, FILE_ID);
-        assert_eq!(created, (Ok(()), CREATING.to_vec()));
+        assert_eq!(created, (Ok(FILE_ID), CREATING.to_vec()));
     }
 
     /// Nothing follows what fails but closing the file and releasing the location. A
@@ -1609,7 +1602,7 @@ mod tests {
             assert!(ran.contains(&"create") && ran.contains(&"close"));
             created
         };
-        assert_eq!(created(VOLUME, FILE_ID), Ok(()));
+        assert_eq!(created(VOLUME, FILE_ID), Ok(FILE_ID));
         for volume in [0, VOLUME ^ 1, u32::MAX] {
             let refused = Err(Refusal::Unavailable);
             assert_eq!(created(volume, FILE_ID), refused, "{volume:#x}");

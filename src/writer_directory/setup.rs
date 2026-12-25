@@ -239,8 +239,8 @@ fn create(
             (FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE)
         }
     };
-    let rules = new.rules(service);
-    create_new(parent, name, Some(&rules), right, share, options)
+    let descriptor = descriptor(&new.rules(service)).ok_or(STATUS_INVALID_SECURITY_DESCR)?;
+    create_new(parent, name, Some(&descriptor), right, share, options)
 }
 
 /// Creates the empty file `name` in `folder`, a synchronous handle to a plain
@@ -265,13 +265,12 @@ pub fn create_file(folder: BorrowedHandle<'_>, name: &str) -> Result<OwnedHandle
 }
 
 /// Creates `name` in `parent` for `create` and `create_file`, with the owner and
-/// rules in the SDDL text `rules`, or without any with those that Windows chooses.
-/// The handle is synchronous and may read attributes and permissions besides
-/// `right`.
+/// rules in `descriptor`. If there is none, Windows chooses them. The handle is
+/// synchronous and may read attributes and permissions besides `right`.
 fn create_new(
     parent: BorrowedHandle<'_>,
     name: &str,
-    rules: Option<&str>,
+    descriptor: Option<&Owned<HLOCAL>>,
     right: FILE_ACCESS_RIGHTS,
     share: FILE_SHARE_MODE,
     options: NTCREATEFILE_CREATE_OPTIONS,
@@ -287,19 +286,12 @@ fn create_new(
         MaximumLength: bytes,
         Buffer: PWSTR(units.as_mut_ptr()),
     };
-    let descriptor = match rules {
-        // Never falls back to what Windows chooses.
-        Some(rules) => Some(descriptor(rules).ok_or(STATUS_INVALID_SECURITY_DESCR)?),
-        None => None,
-    };
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: HANDLE(parent.as_raw_handle()),
         ObjectName: &unicode,
         Attributes: OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: descriptor
-            .as_ref()
-            .map_or(ptr::null(), |descriptor| descriptor.0.cast()),
+        SecurityDescriptor: descriptor.map_or(ptr::null(), |descriptor| descriptor.0.cast()),
         ..Default::default()
     };
     let mut handle = HANDLE::default();
