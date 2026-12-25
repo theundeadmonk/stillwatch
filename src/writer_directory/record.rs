@@ -270,13 +270,14 @@ pub fn bind_file(
     leaf: &str,
     id: u64,
 ) -> Result<(), Refusal> {
+    let file = BoundFile { leaf, id };
     bind_in_order(
         name,
         service,
-        BoundFile { leaf, id },
+        file,
         |access| read(parent, access, service),
         |expected, data_id, used| hold(root, name, service, expected, data_id, used),
-        |data| holds_only(data, BoundFile { leaf, id }, service),
+        |data| holds_only(data, file, service),
         write,
         flush,
     )
@@ -844,6 +845,8 @@ mod tests {
 
     /// Of the file in the data folder.
     const FILE_ID: u64 = 0x4847_4645_4443_4241;
+    /// Where it starts in a record of `NAME`, after the zero.
+    const FILE_ID_AT: usize = NAME_AT + NAME.len() + 1;
 
     /// The record of `name`, written without `encode`.
     fn record(name: &str) -> Vec<u8> {
@@ -959,8 +962,7 @@ mod tests {
     #[test]
     fn every_bit_of_a_record_counts() {
         let numbers = VOLUME_AT..NAME_AT;
-        let file_at = NAME_AT + NAME.len() + 1;
-        let leaf_at = file_at + 8;
+        let leaf_at = FILE_ID_AT + 8;
         for (record, holds) in [
             (record(NAME), (VOLUME, IDS, None)),
             (bound(NAME, OTHER), (VOLUME, IDS, file(OTHER))),
@@ -972,7 +974,7 @@ mod tests {
                 assert_ne!(found, Some(holds), "bit {bit}");
                 let byte = bit / 8;
                 if !(leaf_at..leaf_at + OTHER.len()).contains(&byte) {
-                    let number = numbers.contains(&byte) || (file_at..leaf_at).contains(&byte);
+                    let number = numbers.contains(&byte) || (FILE_ID_AT..leaf_at).contains(&byte);
                     assert_eq!(found.is_some(), number, "bit {bit}");
                 }
             }
@@ -1046,7 +1048,7 @@ mod tests {
                     IDS_AT + index * 8
                 } else {
                     named = Some(BoundFile { leaf: OTHER, id });
-                    NAME_AT + NAME.len() + 1
+                    FILE_ID_AT
                 };
                 record[at..][..8].copy_from_slice(&id.to_le_bytes());
                 let holds = (VOLUME, ids, named);
@@ -1338,13 +1340,12 @@ mod tests {
             assert_eq!(steps().bound(OTHER, FILE_ID), read_to_write);
         }
         let retired_bound = retired_bound_value();
-        let file_id = NAME_AT + NAME.len() + 1;
         for second in [
             Some(bound_value()),
             Some(retired_value()),
             changed(retired_bound.clone(), id),
             // Another valid file.
-            changed(retired_bound.clone(), file_id),
+            changed(retired_bound.clone(), FILE_ID_AT),
             Some((REG_BINARY, retired(&bound(NAME, "other2")))),
             None,
         ] {
