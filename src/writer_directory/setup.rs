@@ -6,8 +6,8 @@
 //! and nothing here resumes, repairs or removes what an attempt left behind.
 
 use super::{
-    COORDINATION, ExpectedLocation, INVENTORY, Role, matches, matches_owner_lock, matches_parent,
-    with_locked_location,
+    COORDINATION, DATA, ExpectedLocation, INVENTORY, Role, matches, matches_owner_lock,
+    matches_parent, with_locked_location,
 };
 use crate::{
     candidates::MARKED,
@@ -47,9 +47,6 @@ use windows::{
     core::{HSTRING, Owned, PWSTR},
 };
 
-/// The data folder's name in its parent.
-const DATA: &str = "data";
-
 /// What `NtCreateFile` reports for a new file or folder, from `winternl.h`.
 const FILE_CREATED: usize = 2;
 
@@ -72,9 +69,10 @@ const FILE_CREATED: usize = 2;
 /// repairing or deleting what is there, or to trying the same name again.
 ///
 /// The owner and rules are checked, but not the group, any audit rules or an
-/// integrity label. The result describes what was seen at that moment. It is
-/// recorded nowhere, may not survive a power loss, and is no permission to write.
-/// The calls to Windows can block.
+/// integrity label. The result describes what was seen at that moment. It is not
+/// recorded here, which only `install_location` does. What was created may not
+/// survive a power loss, and the result is no permission to write. The calls to
+/// Windows can block.
 pub fn create_location(
     root: BorrowedHandle<'_>,
     name: &str,
@@ -184,26 +182,27 @@ impl New {
             ),
         }
     }
+}
 
-    /// The security descriptor for `rules`, freed when dropped.
-    fn descriptor(self, service: &[u32; 5]) -> Option<Owned<HLOCAL>> {
-        let rules = HSTRING::from(self.rules(service));
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: the text ends in a NUL and outlives the call, and the output is
-        // a live local.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &rules,
-                SDDL_REVISION_1,
-                &mut descriptor,
-                None,
-            )
-        }
-        .ok()?;
-        // SAFETY: the successful call allocated this for the caller to free with
-        // `LocalFree`, and it is adopted exactly once.
-        Some(unsafe { Owned::new(HLOCAL(descriptor.0)) })
+/// The security descriptor that the SDDL text `rules` describes, freed when
+/// dropped.
+pub fn descriptor(rules: &str) -> Option<Owned<HLOCAL>> {
+    let rules = HSTRING::from(rules);
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the text ends in a NUL and outlives the call, and the output is a
+    // live local.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &rules,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
     }
+    .ok()?;
+    // SAFETY: the successful call allocated this for the caller to free with
+    // `LocalFree`, and it is adopted exactly once.
+    Some(unsafe { Owned::new(HLOCAL(descriptor.0)) })
 }
 
 /// Creates `name` in `parent`, a synchronous handle to a plain folder. Returns the
@@ -228,9 +227,7 @@ fn create(
         MaximumLength: bytes,
         Buffer: PWSTR(units.as_mut_ptr()),
     };
-    let descriptor = new
-        .descriptor(service)
-        .ok_or(STATUS_INVALID_SECURITY_DESCR)?;
+    let descriptor = descriptor(&new.rules(service)).ok_or(STATUS_INVALID_SECURITY_DESCR)?;
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: HANDLE(parent.as_raw_handle()),
@@ -299,41 +296,21 @@ mod tests {
         native::{Identity, Open},
         writer_directory::{
             create_location, fits, read_descriptor, role_fits,
-            tests::{Fixture, NAME, OTHER, SERVICE},
+            tests::{Fixture, NAME, OTHER, SERVICE, converted},
         },
     };
     use std::fs;
-    use windows::Win32::{
-        Foundation::{STATUS_FILE_IS_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION},
-        Security::GetSecurityDescriptorLength,
-    };
+    use windows::Win32::Foundation::{STATUS_FILE_IS_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION};
 
     const ALL: [New; 4] = [New::Parent, New::LockFolder, New::LockFile, New::Data];
 
     /// The descriptor for `new` laid out as Windows reports that of an open
     /// folder or file, owner first, and its size in bytes.
     fn reported(new: New, service: &[u32; 5]) -> (Vec<u32>, u32) {
-        let descriptor = new.descriptor(service).unwrap();
-        // SAFETY: the descriptor is valid and self-relative, so it is one block of
-        // the length reported, and it outlives the copy.
-        let bytes = unsafe {
-            let bytes = GetSecurityDescriptorLength(PSECURITY_DESCRIPTOR(descriptor.0));
-            std::slice::from_raw_parts(descriptor.0.cast::<u8>(), bytes as usize).to_vec()
-        };
-        let (units, rest) = bytes.as_chunks();
-        assert!(rest.is_empty());
-        let units: Vec<u32> = units.iter().map(|&unit| u32::from_le_bytes(unit)).collect();
-        // Its first five units are the revision and control, then the offsets of
-        // the owner, group, SACL and DACL.
-        let [control, owner, group, sacl, dacl] = *units.first_chunk().unwrap();
-        // Administrators has two parts, and a DACL starts with its size.
-        let owner = &units[owner as usize / 4..][..4];
-        let dacl = &units[dacl as usize / 4..];
-        let dacl = &dacl[..(dacl[0] >> 16) as usize / 4];
-        let units = [&[control, 20, group, sacl, 36], owner, dacl].concat();
-        // Nothing else was in it.
-        assert_eq!(units.len() * 4, bytes.len());
-        (units, bytes.len() as u32)
+        let (control, owner, dacl) = converted(&descriptor(&new.rules(service)).unwrap());
+        let units = [&[control, 20, 0, 0, 36], &owner[..], &dacl].concat();
+        let bytes = units.len() * 4;
+        (units, bytes as u32)
     }
 
     #[test]
