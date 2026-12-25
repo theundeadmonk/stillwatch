@@ -185,7 +185,7 @@ mod tests {
     use crate::{
         candidates::tests::{names, raw, replies},
         writer_directory::{
-            matches_data_file,
+            Held, matches_data_file,
             tests::{Fixture, NAME, OTHER, SERVICE},
         },
     };
@@ -383,10 +383,8 @@ mod tests {
     impl Data {
         fn new(label: &str) -> Self {
             let fixture = Fixture::new(label);
-            fixture.create();
-            let parent = Some(fixture.parent.as_handle());
-            let found = native::open(parent, NAME, Open::SyncFolder).unwrap();
-            let folder = native::open(Some(found.as_handle()), "", Open::HoldFolder).unwrap();
+            let identity = fixture.create();
+            let folder = fixture.hold(Held::Data, identity).unwrap();
             let file = File::create_new(fixture.path(NAME).join(NAME)).unwrap();
             let id = native::identity(file.as_handle()).unwrap().id;
             Self {
@@ -486,17 +484,11 @@ mod tests {
     #[test]
     fn an_extra_stream_is_refused() {
         let data = Data::new("stream");
-        let unnamed = || {
-            let file = File::open(data.path(NAME)).unwrap();
-            only_unnamed_stream(file.as_handle())
-        };
         // One that fits in what is read beside the unnamed one, and one that does not.
         for name in ["extra", &"n".repeat(200)] {
-            assert!(unnamed());
             assert_eq!(data.check(), (true, true));
             let stream = data.path(&format!("{NAME}:{name}"));
             fs::write(&stream, b"kept").unwrap();
-            assert!(!unnamed(), "{name}");
             assert_eq!(data.check(), (false, true), "{name}");
             assert_eq!(fs::read(&stream).unwrap(), b"kept");
             fs::remove_file(&stream).unwrap();

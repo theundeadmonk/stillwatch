@@ -299,8 +299,8 @@ fn mark_in_order<K>(
 /// list the folder and read the file, which it does for Administrators.
 ///
 /// `Busy` comes only from opening the lock file. `Unavailable` is anything else. It
-/// includes an active record, an empty data folder, a missing file, one that
-/// another handle is using, and any file beside it, even one that SQLite left to
+/// includes an active record, an empty data folder, a missing file, one with a
+/// conflicting open handle, and any file beside it, even one that SQLite left to
 /// recover from. None of these may lead to trying again until it works, or to
 /// repairing or removing anything: each needs someone to look into it.
 ///

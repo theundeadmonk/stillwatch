@@ -1076,7 +1076,7 @@ mod tests {
         }
 
         /// Both steps with nothing in between.
-        fn hold(&self, held: Held, identity: (u32, u64)) -> Option<OwnedHandle> {
+        pub(super) fn hold(&self, held: Held, identity: (u32, u64)) -> Option<OwnedHandle> {
             self.hold_found(held, self.look_up(NAME, identity)?, identity)
         }
 
