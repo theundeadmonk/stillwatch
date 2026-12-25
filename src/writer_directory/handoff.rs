@@ -310,7 +310,7 @@ fn pipe_fits(bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> 
     [0, ROLE_BYTES].contains(&(bytes as usize)) && three_rules(0, 0x0012_0082, descriptor, service)
 }
 
-/// Only pipes that this user may open are used here, with other rules than the real
+/// All but one test use pipes that this user may open, with other rules than the real
 /// one, whose owner only an administrator could set.
 #[cfg(test)]
 mod tests {
@@ -380,13 +380,12 @@ mod tests {
         assert!(!matches(sender.as_handle(), &SERVICE));
     }
 
-    /// Without the rights to set the owner, nothing is prepared.
+    /// Without the rights to set the owner, this only shows that nothing is prepared.
+    /// With them, the real pipe must also pass its own check.
     #[test]
-    fn a_prepared_pipe_has_a_tag_and_holds_nothing_yet() {
-        if let Some(receiver) = FileIdReceiver::prepare(&SERVICE) {
-            assert_ne!(receiver.tag(), 0);
-            assert_eq!(receiver.receive(), None);
-        }
+    fn a_pipe_is_prepared_if_its_owner_can_be_set() {
+        let allowed = FileIdReceiver::create(&rules(&SERVICE)).is_some();
+        assert_eq!(FileIdReceiver::prepare(&SERVICE).is_some(), allowed);
     }
 
     #[test]
@@ -497,12 +496,12 @@ mod tests {
     #[test]
     fn sending_fails_if_the_receiver_is_gone() {
         let receiver = receiver();
-        let sender = open(receiver.tag());
+        let sender = open(receiver.tag()).unwrap();
         let create = || {
             drop(receiver);
             Ok(ID)
         };
-        let result = send_in_order(OTHER, 1, || true, || sender, create);
+        let result = send_in_order(OTHER, 1, || true, || Some(sender), create);
         assert_eq!(result, Err(Refusal::Unavailable));
     }
 
