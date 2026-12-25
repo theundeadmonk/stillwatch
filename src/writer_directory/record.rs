@@ -1,5 +1,6 @@
 //! Recording a new storage location in the registry, so that a later process
-//! start can find the same five objects again without being told their IDs.
+//! start can find the same five objects again without being told their IDs, and
+//! retiring that record, so that no later start uses the location.
 //!
 //! Test-only like its parent, and nothing calls it outside tests. The record is
 //! the one value of one protected key that the service can only read. That the
@@ -7,10 +8,18 @@
 //! has succeeded. The registry and the disk are not changed together, and nothing
 //! here retries, resumes, repairs or removes what an attempt left behind.
 //!
+//! A retired record differs only in its first bytes, so it still says which
+//! objects it was about. It is written only while the location's lock is held.
+//! Every use of a record reads it again under that lock and stops if it changed,
+//! so one read just before it was retired is not used either. Retiring it is not
+//! a reset: nothing in the location is changed or removed.
+//!
 //! A record is trusted for where it is and for its key's owner and rules. It does
 //! not show who made it, that it is recent, or that an ID was not reused. It is
 //! no permission to write or to enable the service. Another process can see it
-//! once it is written, but nothing is promised after a power loss.
+//! once it is written, but nothing is promised after a power loss. That includes
+//! a retired record that was never confirmed: the active one may then be back. So
+//! a usable record alone must never decide that the service can be enabled.
 
 use super::{
     DATA, ExpectedLocation, HeldDirectory, NT, ONE_PART, ROLE_BYTES, ROLE_UNITS, SIX_PARTS,
@@ -32,7 +41,7 @@ use windows::{
         System::Registry::{
             HKEY, KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
             REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY, REG_OPTION_NON_VOLATILE,
-            REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, REG_VALUE_TYPE, RegCreateKeyExW,
+            REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, REG_VALUE_TYPE, RegCreateKeyExW, RegFlushKey,
             RegGetKeySecurity, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         },
     },
@@ -43,8 +52,29 @@ use windows::{
 const KEY: PCWSTR = w!("Binding");
 const VALUE: PCWSTR = w!("Record");
 
-/// What a record starts with, the last byte being its version.
-const MAGIC: [u8; 4] = *b"SWR\x01";
+/// Whether a record's location may be used. All else in the record is the same.
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Active,
+    Retired,
+}
+
+impl State {
+    /// What a record starts with, the last byte being its version.
+    fn magic(self) -> [u8; 4] {
+        match self {
+            State::Active => *b"SWR\x01",
+            State::Retired => *b"SWX\x01",
+        }
+    }
+}
+
+/// A registry value as it was read: its type and its bytes.
+type Value = (REG_VALUE_TYPE, Vec<u8>);
+
+/// What to do with the held data folder, once.
+type Use<'a, R> = Box<dyn FnOnce(&HeldDirectory<'_>) -> Option<R> + 'a>;
+
 /// Where the volume, the file IDs and the name start. The service comes first.
 const VOLUME_AT: usize = 24;
 const IDS_AT: usize = 28;
@@ -101,12 +131,18 @@ fn install_in_order<K>(
     }
     let key = reserve()?;
     let (expected, data_id) = create()?;
-    write(&key, &encode(name, service, expected, data_id)?)
+    let record = encode(State::Active, name, service, expected, data_id)?;
+    write(&key, &record)
 }
 
 /// Tries once to hold the storage location `name` in `root` that was recorded in
 /// `parent` for `service`, and its data folder, then calls `use_it` with that
 /// folder and returns its result. Everything is released before this returns.
+///
+/// The key and the record are checked again once all is held, and must not have
+/// changed. A record that `mark_for_reset` retired is refused, even if that
+/// happened after it was first read. This holds only if nobody changes the record
+/// without holding the lock.
 ///
 /// `name` and `service` must come from a trusted source other than the record,
 /// which must agree with both. `parent` must be the key that `install_location`
@@ -115,9 +151,10 @@ fn install_in_order<K>(
 /// says about its limits and about `use_it` applies here too.
 ///
 /// `Busy` comes only from opening the lock file. `Unavailable` is anything else,
-/// including a missing, unreadable or unexpected key or record. Neither may lead
-/// to repairing anything or using another location. Success does not show that
-/// setup finished. The calls to Windows can block.
+/// including a missing, unreadable, unexpected, changed or retired key or record.
+/// Neither may lead to repairing anything or using another location. Success does
+/// not show that setup finished or that no reset was started. The calls to
+/// Windows can block.
 pub fn with_recorded_location<R>(
     parent: &Owned<HKEY>,
     root: BorrowedHandle<'_>,
@@ -125,12 +162,150 @@ pub fn with_recorded_location<R>(
     service: &[u32; 5],
     use_it: impl FnOnce(&HeldDirectory<'_>) -> R,
 ) -> Result<R, Refusal> {
-    let (expected, data_id) = read(parent, name, service).ok_or(Refusal::Unavailable)?;
+    recheck_in_order(
+        State::Active,
+        REG_SAM_FLAGS(0),
+        name,
+        service,
+        |access| read(parent, access, service),
+        |expected, data_id, used| hold(root, name, service, expected, data_id, used),
+        |key, _, data| {
+            drop(key);
+            Some(use_it(data))
+        },
+    )
+}
+
+/// Which step of an explicit reset `mark_for_reset` takes.
+#[derive(Clone, Copy, Debug)]
+pub enum Reset {
+    /// Retires an active record.
+    Begin,
+    /// Only asks Windows again to put an already retired record on the disk.
+    Confirm,
+}
+
+/// Tries once to retire the record of the storage location `name` in `root`, or
+/// to confirm that it is retired, and to have Windows write that to the disk. The
+/// location's lock and data folder are held meanwhile and released before this
+/// returns. The record keeps its volume and IDs, and `with_recorded_location`
+/// refuses it while it is retired. Nothing in the location is changed or removed.
+///
+/// The caller must be a trusted, elevated maintenance process that was explicitly
+/// told to reset this very installation, with the service stopped and kept
+/// disabled and the database closed. Windows may let the service itself flush the
+/// key, so that `Confirm` succeeds does not show who asked. `parent`, `root`,
+/// `name` and `service` must be as `with_recorded_location` requires. None of
+/// that is checked.
+///
+/// `Begin` accepts only an active record and `Confirm` only a retired one. One
+/// must never be turned into the other without someone having looked into it.
+///
+/// `Busy` comes only from opening the lock file, with nothing changed.
+/// `Unavailable` is anything else, and does not show that the record is unchanged:
+/// it may be retired without that being on the disk. The same is true if the
+/// process ends before this returns. After a power loss, the record may then be
+/// active again. So the service must stay disabled whatever the record says.
+///
+/// Success is no permission to delete anything, as the lock is released by then.
+/// Whoever later removes the data must first check and flush the record again
+/// under the lock that it keeps until it is done. Nor does success prove what is
+/// left after a power loss. The calls to Windows can block, and flushing can hold
+/// up others that write to the same part of the registry.
+#[must_use = "the record may not be retired unless this succeeded"]
+pub fn mark_for_reset(
+    parent: &Owned<HKEY>,
+    root: BorrowedHandle<'_>,
+    name: &str,
+    service: &[u32; 5],
+    reset: Reset,
+) -> Result<(), Refusal> {
+    mark_in_order(
+        reset,
+        name,
+        service,
+        |access| read(parent, access, service),
+        |expected, data_id, used| hold(root, name, service, expected, data_id, used),
+        write,
+        flush,
+    )
+}
+
+/// Runs the steps of `mark_for_reset` in order, stopping at the first that fails.
+/// Only `Begin` asks to write, and only when the key is opened again.
+fn mark_in_order<K>(
+    reset: Reset,
+    name: &str,
+    service: &[u32; 5],
+    read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
+    hold: impl FnOnce(ExpectedLocation, u64, Use<'_, ()>) -> Result<Option<()>, Refusal>,
+    write: impl FnOnce(&K, &[u8]) -> Option<()>,
+    flush: impl FnOnce(&K) -> Option<()>,
+) -> Result<(), Refusal> {
+    let (state, access) = match reset {
+        Reset::Begin => (State::Active, KEY_SET_VALUE),
+        Reset::Confirm => (State::Retired, REG_SAM_FLAGS(0)),
+    };
+    recheck_in_order(
+        state,
+        access,
+        name,
+        service,
+        read,
+        hold,
+        |key, record, _| {
+            if let Reset::Begin = reset {
+                let magic = State::Retired.magic();
+                write(&key, &[&magic, &record[magic.len()..]].concat())?;
+            }
+            flush(&key)
+        },
+    )
+}
+
+/// Reads a record in `state` to learn what to hold, holds that, and then reads
+/// the record again. Only if it is still exactly the same is `use_it` called, with
+/// the key opened the second time and the record, while all is still held. Stops
+/// at the first step that fails.
+///
+/// `read` is given the access to ask for besides reading: none the first time,
+/// then `access`.
+fn recheck_in_order<K, R>(
+    state: State,
+    access: REG_SAM_FLAGS,
+    name: &str,
+    service: &[u32; 5],
+    read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
+    hold: impl FnOnce(ExpectedLocation, u64, Use<'_, R>) -> Result<Option<R>, Refusal>,
+    use_it: impl FnOnce(K, &[u8], &HeldDirectory<'_>) -> Option<R>,
+) -> Result<R, Refusal> {
+    // The first key is closed again here.
+    let (_, found) = read(REG_SAM_FLAGS(0)).ok_or(Refusal::Unavailable)?;
+    let (kind, record) = &found;
+    let (expected, data_id) =
+        decode(state, *kind, record, name, service).ok_or(Refusal::Unavailable)?;
+    let recheck = |data: &HeldDirectory<'_>| {
+        let (key, again) = read(access)?;
+        if again != found {
+            return None;
+        }
+        use_it(key, record, data)
+    };
+    hold(expected, data_id, Box::new(recheck))?.ok_or(Refusal::Unavailable)
+}
+
+/// Calls `use_it` with the data folder while it and the location's lock are held.
+fn hold<R>(
+    root: BorrowedHandle<'_>,
+    name: &str,
+    service: &[u32; 5],
+    expected: ExpectedLocation,
+    data_id: u64,
+    use_it: Use<'_, R>,
+) -> Result<Option<R>, Refusal> {
     with_locked_location(root, name, expected, service, |location| {
-        let data = location.hold_data(DATA, data_id)?;
-        Some(use_it(&data))
-    })?
-    .ok_or(Refusal::Unavailable)
+        use_it(&location.hold_data(DATA, data_id)?)
+    })
 }
 
 /// The owner, Administrators, and the protected rules that `key_fits` requires,
@@ -182,10 +357,17 @@ fn write(key: &Owned<HKEY>, record: &[u8]) -> Option<()> {
     (status == ERROR_SUCCESS).then_some(())
 }
 
-/// Opens the key in `parent` to read its value, owner and rules. If it is a link,
-/// that itself is opened.
-fn open(parent: &Owned<HKEY>) -> Result<Owned<HKEY>, WIN32_ERROR> {
-    let access = KEY_QUERY_VALUE | REG_SAM_FLAGS(READ_CONTROL.0) | KEY_WOW64_64KEY;
+/// Has Windows write the key's part of the registry to the disk.
+fn flush(key: &Owned<HKEY>) -> Option<()> {
+    // SAFETY: the key is borrowed open.
+    let status = unsafe { RegFlushKey(**key) };
+    (status == ERROR_SUCCESS).then_some(())
+}
+
+/// Opens the key in `parent` to read its value, owner and rules, and for `access`
+/// besides. If it is a link, that itself is opened.
+fn open(parent: &Owned<HKEY>, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
+    let access = access | KEY_QUERY_VALUE | REG_SAM_FLAGS(READ_CONTROL.0) | KEY_WOW64_64KEY;
     let mut key = HKEY::default();
     // SAFETY: the name ends in a NUL, the output is a live local, and the parent
     // is borrowed open.
@@ -205,10 +387,14 @@ fn open(parent: &Owned<HKEY>) -> Result<Owned<HKEY>, WIN32_ERROR> {
     Ok(unsafe { Owned::new(key) })
 }
 
-/// Reads what was recorded in `parent` for `name` and `service`, if the key and
-/// the record are as expected. The key is closed again.
-fn read(parent: &Owned<HKEY>, name: &str, service: &[u32; 5]) -> Option<(ExpectedLocation, u64)> {
-    let key = open(parent).ok()?;
+/// Opens the key in `parent` as `open` does and reads its value, if the key has
+/// the owner and rules for `service`. The value itself is not checked.
+fn read(
+    parent: &Owned<HKEY>,
+    access: REG_SAM_FLAGS,
+    service: &[u32; 5],
+) -> Option<(Owned<HKEY>, Value)> {
+    let key = open(parent, access).ok()?;
     if !matches_key(&key, service) {
         return None;
     }
@@ -231,14 +417,16 @@ fn read(parent: &Owned<HKEY>, name: &str, service: &[u32; 5]) -> Option<(Expecte
     if status != ERROR_SUCCESS {
         return None;
     }
-    decode(kind, record.get(..bytes as usize)?, name, service)
+    let record = record.get(..bytes as usize)?.to_vec();
+    Some((key, (kind, record)))
 }
 
-/// The record of a location, all numbers little-endian: `MAGIC`, the service, the
-/// volume, the file IDs of the top folder, the lock's folder, the lock file, the
+/// The record of a location, all numbers little-endian: the `State`, the service,
+/// the volume, the file IDs of the top folder, the lock's folder, the lock file, the
 /// data folder's parent and the data folder, then the location's name in UTF-8.
 /// `None` if the name is invalid or the IDs are unusable or not all different.
 fn encode(
+    state: State,
     name: &str,
     service: &[u32; 5],
     expected: ExpectedLocation,
@@ -260,7 +448,7 @@ fn encode(
     if !inspect::valid_name(name) || !ids.iter().enumerate().all(usable) {
         return None;
     }
-    let mut record = MAGIC.to_vec();
+    let mut record = state.magic().to_vec();
     record.extend(service.iter().flat_map(|part| part.to_le_bytes()));
     record.extend(lock.volume.to_le_bytes());
     record.extend(ids.iter().flat_map(|id| id.to_le_bytes()));
@@ -269,8 +457,9 @@ fn encode(
 }
 
 /// What a value of type `kind` records, if it is exactly what `encode` returns
-/// for `name`, `service` and some volume and IDs.
+/// for `state`, `name`, `service` and some volume and IDs.
 fn decode(
+    state: State,
     kind: REG_VALUE_TYPE,
     record: &[u8],
     name: &str,
@@ -292,7 +481,7 @@ fn decode(
         inventory_id,
     };
     // Checks all the rest, including the length.
-    (encode(name, service, expected, data_id)? == record).then_some((expected, data_id))
+    (encode(state, name, service, expected, data_id)? == record).then_some((expected, data_id))
 }
 
 /// Whether `key`, opened with `READ_CONTROL`, is owned by Administrators and has
@@ -354,11 +543,15 @@ fn key_fits(bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> b
 mod tests {
     use super::*;
     use crate::writer_directory::{
-        install_location,
+        Reset, install_location, mark_for_reset,
         tests::{Fixture, NAME, OTHER, allow, converted, service_sid, sid},
         with_recorded_location,
     };
-    use std::{cell::RefCell, fs, os::windows::io::AsHandle};
+    use std::{
+        cell::RefCell,
+        fs::{self, File},
+        os::windows::io::AsHandle,
+    };
     use windows::Win32::{
         Foundation::ERROR_FILE_NOT_FOUND,
         System::Registry::{
@@ -389,6 +582,11 @@ mod tests {
         [b"SWR\x01", &numbers[..], name.as_bytes()].concat()
     }
 
+    /// The same once retired, also written without `encode`.
+    fn retired(name: &str) -> Vec<u8> {
+        [b"SWX\x01", &record(name)[4..]].concat()
+    }
+
     /// What `create_location` returns for these, in the order recorded.
     fn location(volume: u32, ids: [u64; 5]) -> (ExpectedLocation, u64) {
         let [location_id, parent_id, file_id, inventory_id, data_id] = ids;
@@ -406,12 +604,16 @@ mod tests {
 
     fn encoded(name: &str, volume: u32, ids: [u64; 5]) -> Option<Vec<u8>> {
         let (expected, data_id) = location(volume, ids);
-        encode(name, &SERVICE, expected, data_id)
+        encode(State::Active, name, &SERVICE, expected, data_id)
     }
 
     /// The volume and IDs read from `record`.
     fn decoded(record: &[u8], name: &str) -> Option<(u32, [u64; 5])> {
-        let (expected, data_id) = decode(REG_BINARY, record, name, &SERVICE)?;
+        decoded_as(State::Active, record, name)
+    }
+
+    fn decoded_as(state: State, record: &[u8], name: &str) -> Option<(u32, [u64; 5])> {
+        let (expected, data_id) = decode(state, REG_BINARY, record, name, &SERVICE)?;
         let lock = expected.lock;
         let ids = [
             expected.location_id,
@@ -431,6 +633,14 @@ mod tests {
             assert_eq!(encoded(name, VOLUME, IDS), Some(record(name)));
             assert_eq!(decoded(&record(name), name), Some((VOLUME, IDS)));
         }
+        // Once retired, only the third byte differs. Neither is read as the other.
+        let (expected, data_id) = location(VOLUME, IDS);
+        let written = encode(State::Retired, NAME, &SERVICE, expected, data_id);
+        assert_eq!(written, Some(retired(NAME)));
+        let read = |state, record: &[u8]| decoded_as(state, record, NAME);
+        assert_eq!(read(State::Retired, &retired(NAME)), Some((VOLUME, IDS)));
+        assert_eq!(read(State::Active, &retired(NAME)), None);
+        assert_eq!(read(State::Retired, &record(NAME)), None);
         // Any volume is possible.
         for volume in [0, u32::MAX] {
             let record = encoded(NAME, volume, IDS).unwrap();
@@ -463,7 +673,8 @@ mod tests {
             assert_eq!(decoded(&longer, NAME), None);
         }
         for kind in [REG_NONE, REG_SZ, REG_QWORD] {
-            assert!(decode(kind, &record, NAME, &SERVICE).is_none(), "{kind:?}");
+            let found = decode(State::Active, kind, &record, NAME, &SERVICE);
+            assert!(found.is_none(), "{kind:?}");
         }
     }
 
@@ -472,7 +683,7 @@ mod tests {
         for part in 0..5 {
             let mut other = SERVICE;
             other[part] ^= 1 << 31;
-            let found = decode(REG_BINARY, &record(NAME), NAME, &other);
+            let found = decode(State::Active, REG_BINARY, &record(NAME), NAME, &other);
             assert!(found.is_none(), "part {part}");
         }
         for other in ["DATA", "dat", "data2", OTHER] {
@@ -598,6 +809,222 @@ mod tests {
         assert_eq!(steps("data\\other", IDS, 3), (None, Vec::new()));
     }
 
+    /// Runs the real sequences on two values, the first and second read, with steps
+    /// that only note that they ran. Holding the location is refused with `refusal`,
+    /// and the step named `fails` fails.
+    struct Steps {
+        values: [Option<Value>; 2],
+        refusal: Option<Refusal>,
+        fails: &'static str,
+        ran: RefCell<Vec<&'static str>>,
+    }
+
+    impl Steps {
+        fn new(first: Value, second: Option<Value>) -> Self {
+            Self {
+                values: [Some(first), second],
+                refusal: None,
+                fails: "",
+                ran: RefCell::default(),
+            }
+        }
+
+        fn step(&self, label: &'static str) -> Option<()> {
+            self.ran.borrow_mut().push(label);
+            (label != self.fails).then_some(())
+        }
+
+        /// The key returned is the access asked for.
+        fn read(&self, access: REG_SAM_FLAGS) -> Option<(REG_SAM_FLAGS, Value)> {
+            let again = self.ran.borrow().contains(&"hold");
+            let label = match access {
+                REG_SAM_FLAGS(0) => "read",
+                KEY_SET_VALUE => "read to write",
+                _ => panic!("{access:?}"),
+            };
+            self.step(label)?;
+            Some((access, self.values[usize::from(again)].clone()?))
+        }
+
+        fn hold<R>(
+            &self,
+            expected: ExpectedLocation,
+            data_id: u64,
+            use_it: Use<'_, R>,
+        ) -> Result<Option<R>, Refusal> {
+            assert_eq!((expected.lock.volume, data_id), (VOLUME, IDS[4]));
+            if let Some(refusal) = self.refusal {
+                return Err(refusal);
+            }
+            self.step("hold");
+            // Stands in for the data folder, which only an administrator could set
+            // up as expected.
+            let file = File::open("NUL").unwrap();
+            let used = use_it(&HeldDirectory {
+                _folder: file.try_clone().unwrap().into(),
+                _parent: file.as_handle(),
+            });
+            self.step("release");
+            Ok(used)
+        }
+
+        /// As `with_recorded_location` does.
+        fn used(self) -> (Result<(), Refusal>, Vec<&'static str>) {
+            let used = recheck_in_order(
+                State::Active,
+                REG_SAM_FLAGS(0),
+                NAME,
+                &SERVICE,
+                |access| self.read(access),
+                |expected, data_id, use_it| self.hold(expected, data_id, use_it),
+                |_, _, _| self.step("use"),
+            );
+            (used, self.ran.into_inner())
+        }
+
+        /// As `mark_for_reset` does.
+        fn marked(self, reset: Reset) -> (Result<(), Refusal>, Vec<&'static str>) {
+            let marked = mark_in_order(
+                reset,
+                NAME,
+                &SERVICE,
+                |access| self.read(access),
+                |expected, data_id, use_it| self.hold(expected, data_id, use_it),
+                |&key, written| {
+                    assert_eq!((key, written), (KEY_SET_VALUE, &retired(NAME)[..]));
+                    self.step("write")
+                },
+                |_| self.step("flush"),
+            );
+            (marked, self.ran.into_inner())
+        }
+    }
+
+    fn active_value() -> Value {
+        (REG_BINARY, record(NAME))
+    }
+
+    fn retired_value() -> Value {
+        (REG_BINARY, retired(NAME))
+    }
+
+    /// The first is a reader that was paused right after its first read while the
+    /// record was retired.
+    #[test]
+    fn a_record_that_changed_before_the_lock_was_held_is_not_used() {
+        let changed = |mut value: Value, index: usize| {
+            value.1[index] ^= 1;
+            Some(value)
+        };
+        let id = IDS_AT + 4 * 8;
+        let (active, retired) = (active_value(), retired_value());
+        for second in [
+            Some(retired.clone()),
+            changed(active.clone(), id),
+            Some((REG_SZ, active.1.clone())),
+            None,
+        ] {
+            let (used, ran) = Steps::new(active.clone(), second.clone()).used();
+            assert_eq!(used, Err(Refusal::Unavailable));
+            assert_eq!(ran, ["read", "hold", "read", "release"]);
+            let (marked, ran) = Steps::new(active.clone(), second).marked(Reset::Begin);
+            assert_eq!(marked, Err(Refusal::Unavailable));
+            assert_eq!(ran, ["read", "hold", "read to write", "release"]);
+        }
+        for second in [Some(active), changed(retired.clone(), id), None] {
+            let (marked, ran) = Steps::new(retired.clone(), second).marked(Reset::Confirm);
+            assert_eq!(marked, Err(Refusal::Unavailable));
+            assert_eq!(ran, ["read", "hold", "read", "release"]);
+        }
+    }
+
+    #[test]
+    fn an_unchanged_record_is_used_marked_or_confirmed_while_all_is_held() {
+        let active = || Steps::new(active_value(), Some(active_value()));
+        let retired = || Steps::new(retired_value(), Some(retired_value()));
+        let used = ["read", "hold", "read", "use", "release"];
+        assert_eq!(active().used(), (Ok(()), used.to_vec()));
+        let begun = ["read", "hold", "read to write", "write", "flush", "release"];
+        assert_eq!(active().marked(Reset::Begin), (Ok(()), begun.to_vec()));
+        let confirmed = ["read", "hold", "read", "flush", "release"];
+        assert_eq!(
+            retired().marked(Reset::Confirm),
+            (Ok(()), confirmed.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_reset_stops_at_the_first_step_that_fails() {
+        for (reset, value, fails, expected) in [
+            (
+                Reset::Begin,
+                active_value(),
+                "write",
+                &["read", "hold", "read to write", "write", "release"][..],
+            ),
+            (
+                Reset::Begin,
+                active_value(),
+                "flush",
+                &["read", "hold", "read to write", "write", "flush", "release"],
+            ),
+            (
+                Reset::Confirm,
+                retired_value(),
+                "flush",
+                &["read", "hold", "read", "flush", "release"],
+            ),
+        ] {
+            let mut steps = Steps::new(value.clone(), Some(value));
+            steps.fails = fails;
+            let (marked, ran) = steps.marked(reset);
+            assert_eq!(marked, Err(Refusal::Unavailable), "{reset:?} {fails}");
+            assert_eq!(ran, expected, "{reset:?} {fails}");
+        }
+        // Why the location was not held is passed on, and nothing is read again.
+        for refusal in [Refusal::Busy, Refusal::Unavailable] {
+            let mut steps = Steps::new(active_value(), Some(active_value()));
+            steps.refusal = Some(refusal);
+            assert_eq!(steps.marked(Reset::Begin), (Err(refusal), vec!["read"]));
+        }
+    }
+
+    /// Nothing is held, let alone written or flushed. The malformed records are
+    /// otherwise retired ones, so that not only their state refuses them.
+    #[test]
+    fn a_record_in_another_state_or_malformed_is_refused_at_once() {
+        let refused = (Err(Refusal::Unavailable), vec!["read"]);
+        let steps = |value: Value| Steps::new(value.clone(), Some(value));
+        assert_eq!(steps(retired_value()).used(), refused);
+        assert_eq!(steps(retired_value()).marked(Reset::Begin), refused);
+        assert_eq!(steps(active_value()).marked(Reset::Confirm), refused);
+        let changed = |index: usize, bytes: &[u8]| {
+            let mut record = retired(NAME);
+            record[index..][..bytes.len()].copy_from_slice(bytes);
+            record
+        };
+        let short = retired(NAME)[..NAME_AT].to_vec();
+        let long = [&retired(NAME)[..], &[0]].concat();
+        for (label, kind, record) in [
+            ("type", REG_SZ, retired(NAME)),
+            ("empty", REG_BINARY, Vec::new()),
+            ("short", REG_BINARY, short),
+            ("long", REG_BINARY, long),
+            ("version", REG_BINARY, changed(3, &[2])),
+            ("service", REG_BINARY, changed(4, &[0])),
+            ("zero ID", REG_BINARY, changed(IDS_AT, &[0; 8])),
+            (
+                "same ID",
+                REG_BINARY,
+                changed(IDS_AT, &IDS[1].to_le_bytes()),
+            ),
+            ("name", REG_BINARY, changed(NAME_AT, b"_")),
+        ] {
+            let confirmed = steps((kind, record)).marked(Reset::Confirm);
+            assert_eq!(confirmed, refused, "{label}");
+        }
+    }
+
     /// A key that exists on every Windows, opened only for reading.
     fn hardware() -> Owned<HKEY> {
         let mut key = HKEY::default();
@@ -618,13 +1045,13 @@ mod tests {
         unsafe { Owned::new(key) }
     }
 
-    /// Calls both for real, with a key that exists on every Windows. It is
+    /// Calls all three for real, with a key that exists on every Windows. It is
     /// volatile, so Windows would refuse to create a lasting key in it even if
-    /// setup went on to try.
+    /// setup went on to try. A reset ends at the missing key.
     #[test]
     fn an_invalid_name_or_a_missing_key_is_refused_without_changing_anything() {
         let parent = hardware();
-        let missing = || open(&parent).err() == Some(ERROR_FILE_NOT_FOUND);
+        let missing = || open(&parent, REG_SAM_FLAGS(0)).err() == Some(ERROR_FILE_NOT_FOUND);
         assert!(missing());
         let fixture = Fixture::new("record");
         let root = fixture.parent.as_handle();
@@ -634,6 +1061,10 @@ mod tests {
         let used = with_recorded_location(&parent, root, NAME, &SERVICE, |_| called = true);
         assert_eq!(used, Err(Refusal::Unavailable));
         assert!(!called);
+        for reset in [Reset::Begin, Reset::Confirm] {
+            let marked = mark_for_reset(&parent, root, NAME, &SERVICE, reset);
+            assert_eq!(marked, Err(Refusal::Unavailable), "{reset:?}");
+        }
         assert!(missing());
         assert_eq!(fs::read_dir(&fixture.folder.0).unwrap().count(), 0);
         // An ordinary key has other rules.
