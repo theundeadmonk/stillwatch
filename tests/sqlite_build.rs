@@ -7,20 +7,19 @@
 
 use std::{
     ffi::{CStr, c_int},
-    mem,
     ptr::{null, null_mut},
+    thread,
 };
 
 use libsqlite3_sys::*;
 
 /// An open handle, or the handle that a failed open still has to close.
-/// `close` leaves null behind, which SQLite accepts and ignores.
 struct Connection(*mut sqlite3);
 
 impl Connection {
     fn open_in_memory() -> Self {
         let mut db = null_mut();
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_PRIVATECACHE;
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_EXRESCODE;
         // SAFETY: the name is a constant C string, `db` is a valid out
         // pointer and a null VFS name selects the default one.
         let status = unsafe { sqlite3_open_v2(c":memory:".as_ptr(), &mut db, flags, null()) };
@@ -33,12 +32,7 @@ impl Connection {
     fn run(&self, sql: &CStr) -> c_int {
         // SAFETY: the connection is open, `sql` is a valid C string, and
         // SQLite accepts null for the callback, its context and the message.
-        unsafe {
-            match sqlite3_exec(self.0, sql.as_ptr(), None, null_mut(), null_mut()) {
-                SQLITE_OK => SQLITE_OK,
-                _ => sqlite3_extended_errcode(self.0),
-            }
-        }
+        unsafe { sqlite3_exec(self.0, sql.as_ptr(), None, null_mut(), null_mut()) }
     }
 
     /// Returns the single integer that a query produces.
@@ -66,20 +60,16 @@ impl Connection {
         // SAFETY: the connection is open.
         unsafe { sqlite3_get_autocommit(self.0) == 0 }
     }
-
-    fn close(mut self) {
-        // SAFETY: the handle came from sqlite3_open_v2 and has no statements
-        // left. Taking it keeps `drop` from closing it again.
-        let status = unsafe { sqlite3_close(mem::replace(&mut self.0, null_mut())) };
-        assert_eq!(status, SQLITE_OK, "close");
-    }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // SAFETY: the handle is null or still open and owned by this value.
-        // After a failed check there is nothing to do about a failed close.
-        unsafe { sqlite3_close(self.0) };
+        // SAFETY: the handle came from sqlite3_open_v2 and is owned by this
+        // value. SQLite ignores a null one.
+        let status = unsafe { sqlite3_close(self.0) };
+        if !thread::panicking() {
+            assert_eq!(status, SQLITE_OK, "close");
+        }
     }
 }
 
@@ -181,6 +171,4 @@ fn bundled_sqlite_has_restricted_settings() {
     assert_eq!(db.run(c"ROLLBACK"), SQLITE_OK);
     assert!(!db.in_transaction());
     assert_eq!(db.integer(count), 1);
-
-    db.close();
 }
