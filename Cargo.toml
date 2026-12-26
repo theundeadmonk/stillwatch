@@ -7,6 +7,17 @@ edition = "2024"
 windows = { version = "0.101.0", features = ["ApplicationModel", "Management_Deployment", "System", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_System_Diagnostics_Etw", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Time", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT"] }
 
 [dev-dependencies]
+# Test-only: bundled SQLite 3.55.0, configured in .cargo/config.toml. No normal
+# or build dependency may use it. Its sqlite3.c and sqlite3.h match the release
+#   https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+#   SHA3-256 d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214
+# and the tested libsqlite3-sys crate file has
+#   SHA-256 7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa
+# To update, and before SQLite is used for anything beyond this test, compare
+# with the latest stable release on sqlite.org and repeat that source check.
+# Review the version, Cargo.lock, features, flags and source ID together, then
+# update tests/sqlite_build.rs and scripts/check-sqlite.ps1 and run the script.
+libsqlite3-sys = { version = "=0.41.0", features = ["bundled"] }
 # Test-only: the package identity reader in src/package_identity.rs, and the
 # storage location setup and file ID handoff in src/writer_directory.
 windows = { version = "0.101.0", features = ["Win32_Security_Authorization", "Win32_Storage_Packaging_Appx", "Win32_System_Pipes"] }

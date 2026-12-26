@@ -1,0 +1,7 @@
+# Settings of the test-only SQLite build. The options applied last win, so
+# these undo or replace options that the libsqlite3-sys build script sets.
+# Cargo finds this file from the working directory, not from the manifest: run
+# Cargo from the repository root. tests/sqlite_build.rs and
+# scripts/check-sqlite.ps1 fail if these settings did not take effect.
+[env]
+LIBSQLITE3_FLAGS = { value = "-USQLITE_USE_URI -USQLITE_ENABLE_LOAD_EXTENSION SQLITE_OMIT_LOAD_EXTENSION SQLITE_TEMP_STORE=3 SQLITE_DQS=0 SQLITE_TRUSTED_SCHEMA=0", force = true }

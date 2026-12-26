@@ -22,8 +22,10 @@ jobs:
         run: rustup toolchain install stable --no-self-update --profile minimal --component rustfmt,clippy && rustup default stable
 
       - run: cargo fmt --check
+      # Also makes the ordinary locked release build and checks its version. That
+      # build must stay the last release build: a release test build replaces
+      # stillwatch.exe at the same path.
+      - name: Check the test-only SQLite build and the ordinary release
+        run: '& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy RemoteSigned -File scripts\check-sqlite.ps1'
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked
-      - name: Check the embedded version
-        run: '& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy RemoteSigned -File scripts\check-version.ps1'
