@@ -276,6 +276,7 @@ impl Worker {
     }
 }
 
+/// All of a session's reports must go to the same worker.
 impl Observer for Worker {
     fn retry(&self, route: Route, path: &str, missed: bool) -> bool {
         self.has_room() && (missed || self.pending[route as usize].contains(path))

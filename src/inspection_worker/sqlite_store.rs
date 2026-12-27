@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     Inspected, Outcome, Route,
-    candidates::tests::Fixture,
+    candidates::tests::{Fixture, set_attributes},
     delivery::worker::tests::{bounded, wait},
     inspect::{FileFacts, Inspector, Mode},
     install,
@@ -39,17 +39,11 @@ use std::{
     fs::{self, File},
     marker::PhantomData,
     os::windows::fs::MetadataExt,
-    path::Path,
     ptr::{null, null_mut},
     slice,
     sync::mpsc::{Receiver, TryRecvError, channel},
 };
-use windows::{
-    Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW,
-    },
-    core::HSTRING,
-};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE};
 
 /// The only `user_version` the sink writes to.
 const FORMAT: i64 = 3;
@@ -961,23 +955,19 @@ fn a_database_of_another_format_is_refused_unchanged() {
     });
 }
 
-/// Marks `folder` as offline, so that nothing in it is inspected, or as usual
-/// again. The files in it stay as they are.
-fn mark_offline(folder: &Path, offline: bool) {
-    let attributes = if offline {
-        FILE_ATTRIBUTE_OFFLINE
-    } else {
-        FILE_ATTRIBUTE_NORMAL
-    };
-    let folder = HSTRING::from(folder);
-    // SAFETY: the name is a valid string that outlives the call.
-    unsafe { SetFileAttributesW(&folder, attributes) }.unwrap();
+/// The versions that `listed_fixture` claims, as a complete check saves them.
+fn listed_versions() -> Versions {
+    let [_, _, file, product] = LISTED.map(|text| text.map(Into::into));
+    Versions {
+        file,
+        product,
+        fixed: Some(LISTED_FIXED),
+    }
 }
 
 /// What a complete check by `route` of the generated file at `path` must save.
 fn listed(route: Route, path: &str) -> Row {
     let disk = fs::metadata(path).unwrap();
-    let [_, _, file, product] = LISTED.map(|text| text.map(Into::into));
     Row {
         scope: 1,
         route,
@@ -987,11 +977,7 @@ fn listed(route: Route, path: &str) -> Row {
                 size: disk.file_size(),
                 created: disk.creation_time(),
             },
-            versions: Versions {
-                file,
-                product,
-                fixed: Some(LISTED_FIXED),
-            },
+            versions: listed_versions(),
         },
     }
 }
@@ -1002,14 +988,6 @@ fn failed(route: Route, path: &str) -> Row {
         route,
         path: path.into(),
         check: Check::Failed,
-    }
-}
-
-/// The versions of a complete check.
-fn versions(row: &Row) -> Versions {
-    match &row.check {
-        Check::Complete { versions, .. } => versions.clone(),
-        other => panic!("not complete: {other:?}"),
     }
 }
 
@@ -1028,20 +1006,20 @@ fn an_unchanged_file_replaces_its_failed_check_when_it_can_be_read_again() {
         assert_eq!(next(&saves), Ok(()));
         assert_eq!(store.rows(), [alone(1, complete.clone())]);
 
-        mark_offline(&folder.0, true);
+        set_attributes(&folder.0, FILE_ATTRIBUTE_OFFLINE.0);
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         assert_eq!(next(&saves), Ok(()));
         let unread = Saved {
             saved: 2,
             row: failed(Route::Live, path),
-            previous: Some((1, versions(&complete))),
+            previous: Some((1, listed_versions())),
         };
         assert_eq!(store.rows(), [unread]);
         let warned = summary().unwrap();
         assert!(warned.contains("checked safely = 1"), "{warned}");
 
         // A retry that fails too is silent, and does not use up the next one.
-        mark_offline(&folder.0, false);
+        set_attributes(&folder.0, FILE_ATTRIBUTE_NORMAL.0);
         let writer = File::options().write(true).open(&file).unwrap();
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         drop(writer);
@@ -1071,14 +1049,14 @@ fn a_first_failed_check_has_no_facts_and_only_its_own_key_ends_the_wait() {
         let mut image = listed_fixture();
         fs::write(path, &image).unwrap();
         let (mut worker, saves) = store.start(1, &[UPSERT]);
-        mark_offline(&folder.0, true);
+        set_attributes(&folder.0, FILE_ATTRIBUTE_OFFLINE.0);
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         assert_eq!(next(&saves), Ok(()));
         let unread = alone(1, failed(Route::Live, path));
         assert_eq!(store.rows(), slice::from_ref(&unread));
 
         // The same file is inspected in another case, then by another route.
-        mark_offline(&folder.0, false);
+        set_attributes(&folder.0, FILE_ATTRIBUTE_NORMAL.0);
         assert!(sight(&mut worker, Route::Live, upper).ends_with("\tnew\n"));
         assert_eq!(next(&saves), Ok(()));
         let other_case = alone(2, listed(Route::Live, upper));
@@ -1144,11 +1122,11 @@ fn a_failure_without_room_is_lost_but_the_file_is_read_again_with_room() {
         }
         assert!(!worker.has_room() && !worker.lost());
 
-        mark_offline(&folder.0, true);
+        set_attributes(&folder.0, FILE_ATTRIBUTE_OFFLINE.0);
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         assert!(worker.lost());
         // Still without room, the file is a silent repeat.
-        mark_offline(&folder.0, false);
+        set_attributes(&folder.0, FILE_ATTRIBUTE_NORMAL.0);
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         assert_eq!(store.rows(), [alone(1, complete.clone())]);
 

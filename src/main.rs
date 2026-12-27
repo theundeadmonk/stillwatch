@@ -5,7 +5,7 @@ mod cell;
 mod delivery;
 mod failures;
 mod inspect;
-/// Hands inspected files to another thread within a bound, also test-only.
+/// Hands inspection outcomes to another thread within a bound, also test-only.
 #[cfg(test)]
 mod inspection_worker;
 mod lifecycle;
@@ -311,23 +311,6 @@ impl Observer for Unobserved {
 fn report(route: Route, pid: u32, native: &str) {
     let out = &mut io::stdout();
     deliver_observed(&LIFECYCLE, out, route, pid, native, &mut Unobserved);
-}
-
-/// Reports like `report`, but to `out`, and offers `worker` the files inspected
-/// and those that could not be. While it has room, an unchanged file is offered
-/// again when next seen if there was no room for it, or if its last inspection
-/// by the same route and spelling failed. All of a session's reports must go to
-/// the same worker.
-#[cfg(test)]
-fn deliver_to_worker<C: Cleanup>(
-    lifecycle: &Lifecycle<C>,
-    out: &mut impl Write,
-    route: Route,
-    pid: u32,
-    native: &str,
-    worker: &mut inspection_worker::Worker,
-) -> bool {
-    deliver_observed(lifecycle, out, route, pid, native, worker)
 }
 
 /// Reports through this thread's inspector to `out`, cancelling `lifecycle`
@@ -1733,7 +1716,7 @@ mod tests {
         let checks = CHECKS.get();
         let mut out = Vec::new();
         let lifecycle = Lifecycle::new(NoEtw);
-        let written = deliver_to_worker(&lifecycle, &mut out, route, 3, path, worker);
+        let written = deliver_observed(&lifecycle, &mut out, route, 3, path, worker);
         assert_eq!(written, !out.is_empty());
         assert_eq!(CHECKS.get(), checks + 1);
         String::from_utf8(out).unwrap()
@@ -1810,7 +1793,7 @@ mod tests {
             let stopped = Lifecycle::new(NoEtw);
             stopped.cancel();
             let mut out = Vec::new();
-            let written = deliver_to_worker(&stopped, &mut out, Route::Live, 3, &path, &mut worker);
+            let written = deliver_observed(&stopped, &mut out, Route::Live, 3, &path, &mut worker);
             assert!(!written && out.is_empty() && worker.has_room());
 
             // It is then offered as it is seen now, silently and only once.
