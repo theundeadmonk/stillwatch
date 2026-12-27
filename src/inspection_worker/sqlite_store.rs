@@ -9,6 +9,12 @@
 //! It is not when anything launched, nor a sign that no record is missing. The
 //! tests reopen a database that was closed cleanly, never one left by a crash.
 //!
+//! A row holds the last check of its file and, apart from it, the versions of
+//! the last complete one. An incomplete or failed check leaves those as they
+//! were, under the order of the save they came from. They are what was once read
+//! at that path, not proof that the same file is still there. The worker is only
+//! given files that were inspected, so the tests save a failed check themselves.
+//!
 //! The sink opens the database anew for each record, so a handle never leaves
 //! the thread that opened it. Nothing here changes SQLite's process-wide
 //! settings, which tests/sqlite_build.rs checks in a process of its own.
@@ -19,7 +25,7 @@ use super::{
 };
 use crate::{
     Inspected, Route, candidates::tests::Fixture, delivery::worker::tests::bounded,
-    inspect::FileFacts,
+    inspect::FileFacts, pe::FixedVersions,
 };
 use libsqlite3_sys::*;
 use std::{
@@ -32,17 +38,25 @@ use std::{
 };
 
 /// The only `user_version` the sink writes to.
-const FORMAT: i64 = 2;
-/// `size_bits` holds an unsigned size as the signed integer of the same bits.
-/// `saved` is the value `counter` had when the row was last written.
+const FORMAT: i64 = 3;
+/// Each `_bits` column holds an unsigned value as the signed integer of the same
+/// bits, so none of them sorts by value.
+/// `saved` is the value `counter` had when the row was last written, and
+/// `versions_saved` the one it had when the four columns after it were.
 const CREATE: &CStr = c"BEGIN;
     CREATE TABLE file (
         scope INTEGER NOT NULL,
         live INTEGER NOT NULL CHECK (live IN (0, 1)),
         path TEXT NOT NULL,
-        size_bits INTEGER NOT NULL,
-        version TEXT,
+        outcome TEXT NOT NULL,
+        size_bits INTEGER,
+        created_bits INTEGER,
         saved INTEGER NOT NULL CHECK (saved > 0),
+        versions_saved INTEGER,
+        file_version TEXT,
+        product_version TEXT,
+        fixed_file_bits INTEGER,
+        fixed_product_bits INTEGER,
         PRIMARY KEY (scope, live, path)
     ) STRICT, WITHOUT ROWID;
     CREATE TABLE counter (
@@ -50,19 +64,40 @@ const CREATE: &CStr = c"BEGIN;
         last INTEGER NOT NULL CHECK (last >= 0)
     ) STRICT;
     INSERT INTO counter (id, last) VALUES (1, 0);
-    PRAGMA user_version = 2;
+    PRAGMA user_version = 3;
     COMMIT";
 /// Past the largest integer this fails, as the column takes no other number.
 const ADVANCE: &CStr = c"UPDATE counter SET last = last + 1";
-const INSERT: &CStr = c"INSERT INTO file (scope, live, path, size_bits, version, saved)
-    VALUES (?1, ?2, ?3, ?4, ?5, (SELECT last FROM counter))";
-const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, size_bits, version, saved)
-    VALUES (?1, ?2, ?3, ?4, ?5, (SELECT last FROM counter))
+const INSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits, created_bits,
+        saved, versions_saved,
+        file_version, product_version, fixed_file_bits, fixed_product_bits)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+        (SELECT last FROM counter), iif(?4 = 'complete', (SELECT last FROM counter), NULL),
+        ?7, ?8, ?9, ?10)";
+/// The versions are replaced together, even by none, or not at all.
+const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits, created_bits,
+        saved, versions_saved,
+        file_version, product_version, fixed_file_bits, fixed_product_bits)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+        (SELECT last FROM counter), iif(?4 = 'complete', (SELECT last FROM counter), NULL),
+        ?7, ?8, ?9, ?10)
     ON CONFLICT (scope, live, path)
-    DO UPDATE SET size_bits = excluded.size_bits, version = excluded.version,
-        saved = excluded.saved";
-const SELECT: &CStr = c"SELECT scope, live, path, size_bits, version, saved FROM file
-    ORDER BY scope, live, path";
+    DO UPDATE SET outcome = excluded.outcome, size_bits = excluded.size_bits,
+        created_bits = excluded.created_bits, saved = excluded.saved,
+        versions_saved = iif(excluded.outcome = 'complete',
+            excluded.versions_saved, file.versions_saved),
+        file_version = iif(excluded.outcome = 'complete',
+            excluded.file_version, file.file_version),
+        product_version = iif(excluded.outcome = 'complete',
+            excluded.product_version, file.product_version),
+        fixed_file_bits = iif(excluded.outcome = 'complete',
+            excluded.fixed_file_bits, file.fixed_file_bits),
+        fixed_product_bits = iif(excluded.outcome = 'complete',
+            excluded.fixed_product_bits, file.fixed_product_bits)";
+const SELECT: &CStr = c"SELECT scope, live, path, outcome, size_bits, created_bits,
+        saved, versions_saved,
+        file_version, product_version, fixed_file_bits, fixed_product_bits
+    FROM file ORDER BY scope, live, path";
 
 /// An open handle, or the handle that a failed open still has to close.
 struct Database(*mut sqlite3);
@@ -114,10 +149,28 @@ impl Database {
         statement.bind_integer(1, row.scope);
         statement.bind_integer(2, i64::from(row.route == Route::Live));
         statement.bind_text(3, &row.path);
-        statement.bind_integer(4, row.size.cast_signed());
+        let (outcome, facts, versions) = match &row.check {
+            Check::Complete { facts, versions } => ("complete", Some(facts), Some(versions)),
+            Check::Partial { facts } => ("partial", Some(facts), None),
+            Check::Failed => ("failed", None, None),
+        };
+        statement.bind_text(4, outcome);
         // A parameter that is not bound is NULL.
-        if let Some(version) = &row.version {
-            statement.bind_text(5, version);
+        if let Some(facts) = facts {
+            statement.bind_integer(5, facts.size.cast_signed());
+            statement.bind_integer(6, facts.created.cast_signed());
+        }
+        if let Some(versions) = versions {
+            if let Some(text) = &versions.file {
+                statement.bind_text(7, text);
+            }
+            if let Some(text) = &versions.product {
+                statement.bind_text(8, text);
+            }
+            if let Some(fixed) = versions.fixed {
+                statement.bind_integer(9, pack(fixed.file));
+                statement.bind_integer(10, pack(fixed.product));
+            }
         }
         let code = statement.step();
         // Finalizing repeats the error of a failed step.
@@ -126,26 +179,13 @@ impl Database {
         code
     }
 
-    /// Every row after its save order, sorted by scope, then route, then the
-    /// bytes of the path.
-    fn rows(&self) -> Vec<(i64, Row)> {
+    /// Every row, sorted by scope, then route, then the bytes of the path.
+    fn rows(&self) -> Vec<Saved> {
         let mut statement = self.prepare(SELECT);
         let mut rows = Vec::new();
         loop {
             match statement.step() {
-                SQLITE_ROW => {
-                    let row = Row {
-                        scope: statement.integer(0),
-                        route: match statement.integer(1) {
-                            0 => Route::Startup,
-                            _ => Route::Live,
-                        },
-                        path: statement.text(2).unwrap(),
-                        size: statement.integer(3).cast_unsigned(),
-                        version: statement.text(4),
-                    };
-                    rows.push((statement.integer(5), row));
-                }
+                SQLITE_ROW => rows.push(statement.saved()),
                 code => {
                     assert_eq!(code, SQLITE_DONE);
                     break;
@@ -218,9 +258,26 @@ impl Statement<'_> {
     }
 
     fn integer(&self, column: c_int) -> i64 {
+        self.nullable(column).unwrap()
+    }
+
+    /// The integer, or `None` for NULL, which SQLite would read as 0.
+    fn nullable(&self, column: c_int) -> Option<i64> {
         self.check(column);
         // SAFETY: the statement is on a row that has this column.
-        unsafe { sqlite3_column_int64(self.0, column) }
+        match unsafe { sqlite3_column_type(self.0, column) } {
+            SQLITE_NULL => None,
+            // SAFETY: as above.
+            SQLITE_INTEGER => Some(unsafe { sqlite3_column_int64(self.0, column) }),
+            other => panic!("type {other} in column {column}"),
+        }
+    }
+
+    /// The integers in `column` and the next one, or `None` if both are NULL.
+    fn pair(&self, column: c_int) -> Option<(i64, i64)> {
+        let (first, second) = (self.nullable(column), self.nullable(column + 1));
+        assert_eq!(first.is_some(), second.is_some(), "half a pair");
+        first.zip(second)
     }
 
     /// A copy of the text, or `None` for NULL.
@@ -241,6 +298,53 @@ impl Statement<'_> {
         Some(String::from_utf8(bytes).unwrap())
     }
 
+    /// The current row of `SELECT`. Fails if its columns contradict each other.
+    fn saved(&self) -> Saved {
+        let saved = self.integer(6);
+        let facts = self.pair(4).map(|(size, created)| Facts {
+            size: size.cast_unsigned(),
+            created: created.cast_unsigned(),
+        });
+        let versions = Versions {
+            file: self.text(8),
+            product: self.text(9),
+            fixed: self.pair(10).map(|(file, product)| FixedVersions {
+                file: unpack(file),
+                product: unpack(product),
+            }),
+        };
+        let versions_saved = self.nullable(7);
+        assert!(
+            versions_saved.is_some() || versions == Versions::default(),
+            "versions without an order"
+        );
+        let versions = versions_saved.map(|order| (order, versions));
+        let (check, previous) = match (self.text(3).unwrap().as_str(), facts, versions) {
+            ("complete", Some(facts), Some((order, versions))) if order == saved => {
+                (Check::Complete { facts, versions }, None)
+            }
+            ("partial", Some(facts), previous) => (Check::Partial { facts }, previous),
+            ("failed", None, previous) => (Check::Failed, previous),
+            other => panic!("contradictory row: {other:?}"),
+        };
+        if let Some((order, _)) = &previous {
+            assert!((1..saved).contains(order), "previous versions not older");
+        }
+        Saved {
+            saved,
+            row: Row {
+                scope: self.integer(0),
+                route: match self.integer(1) {
+                    0 => Route::Startup,
+                    _ => Route::Live,
+                },
+                path: self.text(2).unwrap(),
+                check,
+            },
+            previous,
+        }
+    }
+
     /// Finalizes the statement and returns the result code.
     fn finish(mut self) -> c_int {
         // SAFETY: the statement is prepared, and forgotten right after.
@@ -258,34 +362,101 @@ impl Drop for Statement<'_> {
     }
 }
 
-/// The part of a record that is kept, under the scope of its worker.
-#[derive(Debug, PartialEq, Eq)]
+/// The bits of a version number, its first part highest.
+fn pack(parts: [u16; 4]) -> i64 {
+    let bits = parts
+        .iter()
+        .fold(0, |bits, &part| bits << 16 | u64::from(part));
+    bits.cast_signed()
+}
+
+fn unpack(bits: i64) -> [u16; 4] {
+    [48, 32, 16, 0].map(|shift| (bits >> shift) as u16)
+}
+
+/// The facts of an inspected file that are kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Facts {
+    size: u64,
+    created: u64,
+}
+
+/// The versions one complete inspection found, where `None` is one the file
+/// does not have. The texts say nothing about the numbers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Versions {
+    file: Option<String>,
+    product: Option<String>,
+    fixed: Option<FixedVersions>,
+}
+
+/// How one check of a file went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Check {
+    Complete {
+        facts: Facts,
+        versions: Versions,
+    },
+    /// The versions could not be read completely.
+    Partial {
+        facts: Facts,
+    },
+    /// The file could not be inspected at all.
+    Failed,
+}
+
+/// One check to save, under the scope of its worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
     scope: i64,
     route: Route,
     path: String,
-    size: u64,
-    version: Option<String>,
+    check: Check,
 }
 
 impl Row {
     fn of(scope: i64, seen: &Inspected<'_>) -> Self {
+        let facts = Facts {
+            size: seen.facts.size,
+            created: seen.facts.created,
+        };
+        let check = if seen.incomplete {
+            Check::Partial { facts }
+        } else {
+            let versions = Versions {
+                file: seen.file_version.map(Into::into),
+                product: seen.product_version.map(Into::into),
+                fixed: seen.fixed,
+            };
+            Check::Complete { facts, versions }
+        };
         Self {
             scope,
             route: seen.route,
             path: seen.path.into(),
-            size: seen.facts.size,
-            version: seen.file_version.map(Into::into),
+            check,
         }
     }
 }
 
-/// The row saved last for exactly this scope and path, whatever its route.
-fn last_known<'a>(rows: &'a [(i64, Row)], scope: i64, path: &str) -> Option<&'a Row> {
+/// A row as read back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Saved {
+    /// The save order of `row`.
+    saved: i64,
+    row: Row,
+    /// The versions of the last complete check of this key and their own save
+    /// order. `None` if there was none, or if `row` is that check.
+    previous: Option<(i64, Versions)>,
+}
+
+/// The check saved last for exactly this scope and path, and its route. Leaves
+/// out any previous versions, which may be older than those of the other route.
+fn latest_check<'a>(rows: &'a [Saved], scope: i64, path: &str) -> Option<(Route, &'a Check)> {
     rows.iter()
-        .filter(|(_, row)| row.scope == scope && row.path == path)
-        .max_by_key(|(saved, _)| saved)
-        .map(|(_, row)| row)
+        .filter(|kept| kept.row.scope == scope && kept.row.path == path)
+        .max_by_key(|kept| kept.saved)
+        .map(|kept| (kept.row.route, &kept.row.check))
 }
 
 /// Why the sink refused a record. Only made once its database is closed.
@@ -326,8 +497,8 @@ fn commit(file: &CStr, writes: &[&'static CStr], row: &Row) -> Result<(), Refusa
                 open_after_rollback,
             });
         }
-        // The key is unique, so this row has replaced any earlier one.
-        let staged = db.rows().iter().any(|(_, kept)| kept == row);
+        // The key is unique, so this check has replaced any earlier one.
+        let staged = db.rows().iter().any(|kept| kept.row == *row);
         assert!(db.in_transaction() && staged, "not staged");
     }
     db.run(c"COMMIT");
@@ -379,9 +550,8 @@ impl Store {
         (clean, refused.iter().collect())
     }
 
-    /// Every row after its save order, read through a new connection that
-    /// cannot write.
-    fn rows(&self) -> Vec<(i64, Row)> {
+    /// Every row, read through a new connection that cannot write.
+    fn rows(&self) -> Vec<Saved> {
         let db = Database::open(&self.file, SQLITE_OPEN_READONLY);
         assert_eq!(db.format(), FORMAT);
         let rows = db.rows();
@@ -402,6 +572,15 @@ fn sized(size: u64) -> FileFacts {
     FileFacts {
         size,
         ..*bare("").facts
+    }
+}
+
+/// A row without previous versions.
+fn alone(saved: i64, row: Row) -> Saved {
+    Saved {
+        saved,
+        row,
+        previous: None,
     }
 }
 
@@ -443,30 +622,38 @@ fn a_clean_drain_leaves_the_last_values_of_each_scope_route_and_path() {
             scope,
             route,
             path: path.into(),
-            size,
-            version: version.map(Into::into),
+            check: Check::Complete {
+                facts: Facts {
+                    size,
+                    created: 1 << 63,
+                },
+                versions: Versions {
+                    file: version.map(Into::into),
+                    ..Versions::default()
+                },
+            },
         };
         let (startup, live) = (Route::Startup, Route::Live);
         let mut rows = [
-            (1, row(1, startup, r"C:\App\Tool.exe", 7, Some("1.0"))),
-            (
+            alone(1, row(1, startup, r"C:\App\Tool.exe", 7, Some("1.0"))),
+            alone(
                 2,
                 row(1, live, r"C:\App\Tool.exe", 7, Some("2.0 \u{1f600}")),
             ),
-            (3, row(1, live, r"C:\App\tool.exe", 0, None)),
-            (
+            alone(3, row(1, live, r"C:\App\tool.exe", 0, None)),
+            alone(
                 4,
                 row(1, live, "C:\\e\u{301}\\\u{1f600}.exe", u64::MAX, None),
             ),
-            (5, row(1, live, "C:\\\u{e9}\\\u{1f600}.exe", u64::MAX, None)),
-            (6, row(2, live, r"C:\App\Tool.exe", 0, Some("3.0"))),
+            alone(5, row(1, live, "C:\\\u{e9}\\\u{1f600}.exe", u64::MAX, None)),
+            alone(6, row(2, live, r"C:\App\Tool.exe", 0, Some("3.0"))),
         ];
         assert_eq!(store.rows(), rows);
 
         // Another size and no version, for one key among similar ones.
         let last = [bare(r"C:\App\Tool.exe")];
         assert_eq!(store.deliver(1, &[UPSERT], &last), (true, vec![]));
-        rows[1] = (7, row(1, live, r"C:\App\Tool.exe", u64::MAX, None));
+        rows[1] = alone(7, row(1, live, r"C:\App\Tool.exe", u64::MAX, None));
         assert_eq!(store.rows(), rows);
         store.remove();
     });
@@ -491,9 +678,13 @@ fn the_last_save_of_a_path_is_known_across_routes_after_a_clean_reopen() {
         ];
         assert_eq!(store.deliver(1, &[UPSERT], &seen), (true, vec![]));
         let rows = store.rows();
-        let expected = [(1, Row::of(1, &seen[0])), (2, Row::of(1, &seen[1]))];
+        let expected = [
+            alone(1, Row::of(1, &seen[0])),
+            alone(2, Row::of(1, &seen[1])),
+        ];
         assert_eq!(rows, expected);
-        assert_eq!(last_known(&rows, 1, path), Some(&Row::of(1, &seen[1])));
+        let live = Row::of(1, &seen[1]).check;
+        assert_eq!(latest_check(&rows, 1, path), Some((Route::Live, &live)));
 
         // The same startup record again, which only its order can put last.
         assert_eq!(store.deliver(1, &[UPSERT], &seen[..1]), (true, vec![]));
@@ -510,13 +701,17 @@ fn the_last_save_of_a_path_is_known_across_routes_after_a_clean_reopen() {
         assert_eq!(store.deliver(2, &[UPSERT], &other), (true, vec![]));
         let rows = store.rows();
         let expected = [
-            (3, Row::of(1, &seen[0])),
-            (2, Row::of(1, &seen[1])),
-            (4, Row::of(1, &case[0])),
-            (5, Row::of(2, &other[0])),
+            alone(3, Row::of(1, &seen[0])),
+            alone(2, Row::of(1, &seen[1])),
+            alone(4, Row::of(1, &case[0])),
+            alone(5, Row::of(2, &other[0])),
         ];
         assert_eq!(rows, expected);
-        assert_eq!(last_known(&rows, 1, path), Some(&Row::of(1, &seen[0])));
+        let startup = Row::of(1, &seen[0]).check;
+        assert_eq!(
+            latest_check(&rows, 1, path),
+            Some((Route::Startup, &startup))
+        );
         store.remove();
     });
 }
@@ -534,7 +729,7 @@ fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows_and_order() {
         let earlier = [old, bare(r"C:\App\b.exe")];
         assert_eq!(store.deliver(1, &[UPSERT], &earlier), (true, vec![]));
         let [a, b] = earlier.each_ref().map(|seen| Row::of(1, seen));
-        let mut rows = [(1, a), (2, b)];
+        let mut rows = [alone(1, a), alone(2, b)];
         assert_eq!(store.rows(), rows);
 
         // The first write replaces the row, and the second repeats its key.
@@ -553,8 +748,160 @@ fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows_and_order() {
 
         // The next save takes the number that the failed one gave back.
         assert_eq!(store.deliver(1, &[UPSERT], &new), (true, vec![]));
-        rows[0] = (3, Row::of(1, &new[0]));
+        rows[0] = alone(3, Row::of(1, &new[0]));
         assert_eq!(store.rows(), rows);
+        store.remove();
+    });
+}
+
+#[test]
+fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
+    bounded(|| {
+        let store = Store::new("store-previous");
+        let path = r"C:\App\Tool.exe";
+        let seen = |size, created| FileFacts {
+            created,
+            ..sized(size)
+        };
+        // Both spelled out, as `Row::of` is part of what is tested.
+        let facts = |size, created| Facts { size, created };
+        let row = |route, check| Row {
+            scope: 1,
+            route,
+            path: path.into(),
+            check,
+        };
+        let startup = Check::Complete {
+            facts: facts(5, 6),
+            versions: Versions {
+                product: Some("1".into()),
+                ..Versions::default()
+            },
+        };
+        let startup = alone(1, row(Route::Startup, startup));
+        // The live row is as given, comes last, and never changes the other.
+        let expect = |saved, check: Check, previous| {
+            let live = Saved {
+                saved,
+                row: row(Route::Live, check.clone()),
+                previous,
+            };
+            let rows = store.rows();
+            assert_eq!(rows, [startup.clone(), live]);
+            assert_eq!(latest_check(&rows, 1, path), Some((Route::Live, &check)));
+        };
+        let deliver =
+            |item: Inspected<'_>| assert_eq!(store.deliver(1, &[UPSERT], &[item]), (true, vec![]));
+        // No worker is running when this is called.
+        let fail = || {
+            let failed = row(Route::Live, Check::Failed);
+            assert_eq!(commit(&store.file, &[UPSERT], &failed), Ok(()));
+        };
+
+        deliver(Inspected {
+            route: Route::Startup,
+            facts: &seen(5, 6),
+            product_version: Some("1"),
+            ..bare(path)
+        });
+        assert_eq!(store.rows(), slice::from_ref(&startup));
+        // The versions of the startup row do not count as previous ones.
+        fail();
+        expect(2, Check::Failed, None);
+
+        let high = FixedVersions {
+            file: [32769, 2, 3, 65535],
+            product: [65534, 32768, 32767, 0],
+        };
+        deliver(Inspected {
+            facts: &seen(7, 0x8000_0000_0000_0011),
+            file_version: Some("9.1 (live)"),
+            product_version: Some("2026 R1"),
+            fixed: Some(high),
+            ..bare(path)
+        });
+        let first = Versions {
+            file: Some("9.1 (live)".into()),
+            product: Some("2026 R1".into()),
+            fixed: Some(high),
+        };
+        let complete = Check::Complete {
+            facts: facts(7, 0x8000_0000_0000_0011),
+            versions: first.clone(),
+        };
+        expect(3, complete.clone(), None);
+        let db = Database::open(&store.file, SQLITE_OPEN_READONLY);
+        let mut statement = db.prepare(
+            c"SELECT created_bits, fixed_file_bits, fixed_product_bits FROM file WHERE saved = 3",
+        );
+        assert_eq!(statement.step(), SQLITE_ROW);
+        let bits = [0, 1, 2].map(|column| statement.integer(column).cast_unsigned());
+        assert_eq!(statement.finish(), SQLITE_OK);
+        db.close();
+        let expected = [
+            0x8000_0000_0000_0011,
+            0x8001_0002_0003_FFFF,
+            0xFFFE_8000_7FFF_0000,
+        ];
+        assert_eq!(bits, expected);
+
+        // The first write stages this check, and the second repeats its key.
+        let empty = seen(0, 0);
+        let partial = Inspected {
+            facts: &empty,
+            incomplete: true,
+            ..bare(path)
+        };
+        let refusal = Refusal::Write {
+            code: SQLITE_CONSTRAINT_PRIMARYKEY,
+            open: true,
+            open_after_rollback: false,
+        };
+        let outcome = store.deliver(1, &[UPSERT, INSERT], &[Inspected { ..partial }]);
+        assert_eq!(outcome, (false, vec![refusal]));
+        expect(3, complete, None);
+
+        // Facts of zero are not missing ones, and the order is used again.
+        deliver(Inspected { ..partial });
+        let zero = Check::Partial { facts: facts(0, 0) };
+        expect(4, zero.clone(), Some((3, first.clone())));
+        fail();
+        expect(5, Check::Failed, Some((3, first)));
+
+        // Lower numbers replace higher ones like any others.
+        let low = FixedVersions {
+            file: [0; 4],
+            product: [0; 4],
+        };
+        deliver(Inspected {
+            facts: &seen(8, u64::MAX),
+            file_version: Some("0.1"),
+            product_version: Some("2025"),
+            fixed: Some(low),
+            ..bare(path)
+        });
+        let second = Check::Complete {
+            facts: facts(8, u64::MAX),
+            versions: Versions {
+                file: Some("0.1".into()),
+                product: Some("2025".into()),
+                fixed: Some(low),
+            },
+        };
+        expect(6, second, None);
+
+        // A complete check that found no versions leaves none to keep.
+        deliver(Inspected {
+            facts: &seen(9, 10),
+            ..bare(path)
+        });
+        let none = Check::Complete {
+            facts: facts(9, 10),
+            versions: Versions::default(),
+        };
+        expect(7, none, None);
+        deliver(partial);
+        expect(8, zero, Some((7, Versions::default())));
         store.remove();
     });
 }
@@ -565,12 +912,12 @@ fn a_database_of_another_format_is_refused_unchanged() {
         let store = Store::new("store-format");
         // The tables still fit, so only the check keeps the sink from writing.
         let db = Database::open(&store.file, SQLITE_OPEN_READWRITE);
-        db.run(c"PRAGMA user_version = 1");
+        db.run(c"PRAGMA user_version = 2");
         db.close();
         let read = || fs::read(store.folder.path(Store::NAME)).unwrap();
         let before = read();
         let outcome = store.deliver(1, &[UPSERT], &[bare(r"C:\App\a.exe")]);
-        assert_eq!(outcome, (false, vec![Refusal::Format(1)]));
+        assert_eq!(outcome, (false, vec![Refusal::Format(2)]));
         assert!(read() == before, "changed");
         store.remove();
     });
