@@ -24,16 +24,26 @@
 //! worker takes a refused record as handled, its clean end does not say that
 //! every record was saved. Only what the sink shows for each one does.
 //!
+//! Each worker here saves under an attempt of its own, as `session` describes.
+//! The tests stand in for its caller: they number the attempts, vouch for what
+//! was monitored and remember what was not.
+//!
 //! The sink opens the database anew for each record, so a handle never leaves
 //! the thread that opened it. Nothing here changes SQLite's process-wide
 //! settings, which tests/sqlite_build.rs checks in a process of its own.
 
+mod session;
+
+use self::session::{
+    Attempt, CREATE, Cause, Check, Database, Facts, Finisher, Handoff, LIMITS, Limits, Refusal,
+    Row, SET_PAGE, Saver, Statement, Status, Versions,
+};
 use super::{
     Offer, Worker,
     tests::{bare, next, reap, until},
 };
 use crate::{
-    Inspected, Outcome, Route,
+    Inspected, Route,
     candidates::tests::{Fixture, set_attributes},
     delivery::worker::tests::{bounded, wait},
     inspect::{FileFacts, Inspector, Mode},
@@ -43,304 +53,42 @@ use crate::{
 };
 use libsqlite3_sys::*;
 use std::{
+    cell::Cell,
     ffi::{CStr, CString, c_int},
     fs::{self, File},
-    marker::PhantomData,
     os::windows::fs::MetadataExt,
-    ptr::{null, null_mut},
     slice,
     sync::mpsc::{Receiver, TryRecvError, channel},
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE};
 
-/// The only `user_version` the sink writes to.
-const FORMAT: i64 = 3;
-/// The page size of every database here, in bytes. SQLite may choose a larger
-/// one by itself, and it is fixed once the first table is made.
-const PAGE: u32 = 4096;
-const SET_PAGE: &CStr = c"PRAGMA page_size = 4096";
-/// Each `_bits` column holds an unsigned value as the signed integer of the same
-/// bits, so none of them sorts by value.
-/// `saved` is the value `counter` had when the row was last written, and
-/// `versions_saved` the one it had when the four columns after it were.
-const CREATE: &CStr = c"BEGIN;
-    CREATE TABLE file (
-        scope INTEGER NOT NULL,
-        live INTEGER NOT NULL CHECK (live IN (0, 1)),
-        path TEXT NOT NULL,
-        outcome TEXT NOT NULL,
-        size_bits INTEGER,
-        created_bits INTEGER,
-        saved INTEGER NOT NULL CHECK (saved > 0),
-        versions_saved INTEGER,
-        file_version TEXT,
-        product_version TEXT,
-        fixed_file_bits INTEGER,
-        fixed_product_bits INTEGER,
-        PRIMARY KEY (scope, live, path)
-    ) STRICT, WITHOUT ROWID;
-    CREATE TABLE counter (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        last INTEGER NOT NULL CHECK (last >= 0)
-    ) STRICT;
-    INSERT INTO counter (id, last) VALUES (1, 0);
-    PRAGMA user_version = 3;
-    COMMIT";
-/// Past the largest integer this fails, as the column takes no other number.
-const ADVANCE: &CStr = c"UPDATE counter SET last = last + 1";
+/// Adds a row like a save does, but fails if its key has one.
 const INSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits, created_bits,
         saved, versions_saved,
         file_version, product_version, fixed_file_bits, fixed_product_bits)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6,
         (SELECT last FROM counter), iif(?4 = 'complete', (SELECT last FROM counter), NULL),
         ?7, ?8, ?9, ?10)";
-/// The versions are replaced together, even by none, or not at all.
-const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits, created_bits,
-        saved, versions_saved,
-        file_version, product_version, fixed_file_bits, fixed_product_bits)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-        (SELECT last FROM counter), iif(?4 = 'complete', (SELECT last FROM counter), NULL),
-        ?7, ?8, ?9, ?10)
-    ON CONFLICT (scope, live, path)
-    DO UPDATE SET outcome = excluded.outcome, size_bits = excluded.size_bits,
-        created_bits = excluded.created_bits, saved = excluded.saved,
-        versions_saved = iif(excluded.outcome = 'complete',
-            excluded.versions_saved, file.versions_saved),
-        file_version = iif(excluded.outcome = 'complete',
-            excluded.file_version, file.file_version),
-        product_version = iif(excluded.outcome = 'complete',
-            excluded.product_version, file.product_version),
-        fixed_file_bits = iif(excluded.outcome = 'complete',
-            excluded.fixed_file_bits, file.fixed_file_bits),
-        fixed_product_bits = iif(excluded.outcome = 'complete',
-            excluded.fixed_product_bits, file.fixed_product_bits)";
 const SELECT: &CStr = c"SELECT scope, live, path, outcome, size_bits, created_bits,
         saved, versions_saved,
         file_version, product_version, fixed_file_bits, fixed_product_bits
     FROM file ORDER BY scope, live, path";
 
-/// Finds a row by its whole primary key.
-const KNOWN: &CStr = c"SELECT 1 FROM file WHERE scope = ?1 AND live = ?2 AND path = ?3";
-
-/// How large a database may get, in pages of `PAGE` bytes.
-#[derive(Clone, Copy)]
-struct Limits {
-    /// From this size on, only keys that have a row are saved.
-    pause: u32,
-    /// The size that no write may exceed.
-    max: u32,
+/// Every row, sorted by scope, then route, then the bytes of the path.
+fn rows(db: &Database) -> Vec<Saved> {
+    let mut statement = db.prepare(SELECT).unwrap();
+    let mut rows = Vec::new();
+    while statement.step().unwrap() {
+        rows.push(statement.saved());
+    }
+    statement.finish().unwrap();
+    rows
 }
 
-/// 64 and 128 MiB.
-const LIMITS: Limits = Limits {
-    pause: (64 << 20) / PAGE,
-    max: (128 << 20) / PAGE,
-};
-
-/// An open handle, or the handle that a failed open still has to close.
-struct Database(*mut sqlite3);
-
-impl Database {
-    /// Opens an existing file. `access` never lets SQLite create one.
-    fn open(file: &CStr, access: c_int) -> Self {
-        let mut db = null_mut();
-        let flags = access | SQLITE_OPEN_PRIVATECACHE | SQLITE_OPEN_EXRESCODE;
-        // SAFETY: the name is a valid C string, `db` is a valid out pointer
-        // and a null VFS name selects the default one.
-        let status = unsafe { sqlite3_open_v2(file.as_ptr(), &mut db, flags, null()) };
-        let database = Self(db);
-        assert_eq!(status, SQLITE_OK, "open");
-        database
-    }
-
-    fn run(&self, sql: &'static CStr) {
-        // SAFETY: the connection is open, `sql` is a valid C string, and
-        // SQLite accepts null for the callback, its context and the message.
-        let status = unsafe { sqlite3_exec(self.0, sql.as_ptr(), None, null_mut(), null_mut()) };
-        assert_eq!(status, SQLITE_OK, "{sql:?}");
-    }
-
-    fn prepare(&self, sql: &CStr) -> Statement<'_> {
-        let mut statement = null_mut();
-        // SAFETY: the connection is open, `sql` is a valid C string, read up
-        // to its end, `statement` is a valid out pointer, and SQLite accepts
-        // null for the tail.
-        let status =
-            unsafe { sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut statement, null_mut()) };
-        let statement = Statement(statement, PhantomData);
-        assert_eq!(status, SQLITE_OK, "prepare {sql:?}");
-        statement
-    }
-
-    /// The integer in the first row that `sql` gives.
-    fn number(&self, sql: &CStr) -> i64 {
-        let mut statement = self.prepare(sql);
-        assert_eq!(statement.step(), SQLITE_ROW, "{sql:?}");
-        let number = statement.integer(0);
-        assert_eq!(statement.finish(), SQLITE_OK);
-        number
-    }
-
-    fn format(&self) -> i64 {
-        self.number(c"PRAGMA user_version")
-    }
-
-    fn pages(&self) -> i64 {
-        self.number(c"PRAGMA page_count")
-    }
-
-    /// Keeps this connection from growing the file past `max` pages. Fails if
-    /// it is larger already, as SQLite then answers with its size instead.
-    fn limit(&self, max: u32) {
-        assert_eq!(self.number(c"PRAGMA page_size"), i64::from(PAGE));
-        let sql = CString::new(format!("PRAGMA max_page_count = {max}")).unwrap();
-        assert_eq!(self.number(&sql), i64::from(max), "page limit");
-    }
-
-    /// Whether exactly the scope, route and path of `row` have a row.
-    fn knows(&self, row: &Row) -> bool {
-        let mut statement = self.prepare(KNOWN);
-        statement.bind_key(row);
-        let code = statement.step();
-        assert!(matches!(code, SQLITE_ROW | SQLITE_DONE), "find: {code}");
-        assert_eq!(statement.finish(), SQLITE_OK);
-        code == SQLITE_ROW
-    }
-
-    /// Runs `sql` with the values of `row` and returns the extended result
-    /// code, `SQLITE_DONE` if it succeeded.
-    fn write(&self, sql: &'static CStr, row: &Row) -> c_int {
-        let mut statement = self.prepare(sql);
-        statement.bind_key(row);
-        let (outcome, facts, versions) = match &row.check {
-            Check::Complete { facts, versions } => ("complete", Some(facts), Some(versions)),
-            Check::Partial { facts } => ("partial", Some(facts), None),
-            Check::Failed => ("failed", None, None),
-        };
-        statement.bind_text(4, outcome);
-        // A parameter that is not bound is NULL.
-        if let Some(facts) = facts {
-            statement.bind_integer(5, facts.size.cast_signed());
-            statement.bind_integer(6, facts.created.cast_signed());
-        }
-        if let Some(versions) = versions {
-            if let Some(text) = &versions.file {
-                statement.bind_text(7, text);
-            }
-            if let Some(text) = &versions.product {
-                statement.bind_text(8, text);
-            }
-            if let Some(fixed) = versions.fixed {
-                statement.bind_integer(9, pack(fixed.file));
-                statement.bind_integer(10, pack(fixed.product));
-            }
-        }
-        let code = statement.step();
-        // Finalizing repeats the error of a failed step.
-        let finished = if code == SQLITE_DONE { SQLITE_OK } else { code };
-        assert_eq!(statement.finish(), finished);
-        code
-    }
-
-    /// Every row, sorted by scope, then route, then the bytes of the path.
-    fn rows(&self) -> Vec<Saved> {
-        let mut statement = self.prepare(SELECT);
-        let mut rows = Vec::new();
-        loop {
-            match statement.step() {
-                SQLITE_ROW => rows.push(statement.saved()),
-                code => {
-                    assert_eq!(code, SQLITE_DONE);
-                    break;
-                }
-            }
-        }
-        assert_eq!(statement.finish(), SQLITE_OK);
-        rows
-    }
-
-    fn in_transaction(&self) -> bool {
-        // SAFETY: the connection is open.
-        unsafe { sqlite3_get_autocommit(self.0) == 0 }
-    }
-
-    /// Closes the file and fails if SQLite could not.
-    fn close(mut self) {
-        // SAFETY: the connection is open, and no statement can outlive it.
-        let status = unsafe { sqlite3_close(self.0) };
-        assert_eq!(status, SQLITE_OK, "close");
-        self.0 = null_mut();
-    }
-}
-
-impl Drop for Database {
-    /// Only cleans up after a failed assertion, as `close` leaves null.
-    fn drop(&mut self) {
-        // SAFETY: this value owns the handle, and SQLite ignores a null one.
-        unsafe { sqlite3_close(self.0) };
-    }
-}
-
-/// A prepared statement, which has to go before its connection does.
-struct Statement<'a>(*mut sqlite3_stmt, PhantomData<&'a Database>);
-
+/// Reading back, where anything unexpected fails the test.
 impl Statement<'_> {
-    fn bind_integer(&mut self, index: c_int, value: i64) {
-        // SAFETY: the statement is prepared.
-        let status = unsafe { sqlite3_bind_int64(self.0, index, value) };
-        assert_eq!(status, SQLITE_OK, "bind {index}");
-    }
-
-    fn bind_text(&mut self, index: c_int, text: &str) {
-        let length = c_int::try_from(text.len()).unwrap();
-        // SAFETY: the statement is prepared, `text` is valid for `length`
-        // bytes, and SQLite makes its own copy before this returns.
-        let status = unsafe {
-            sqlite3_bind_text(
-                self.0,
-                index,
-                text.as_ptr().cast(),
-                length,
-                SQLITE_TRANSIENT(),
-            )
-        };
-        assert_eq!(status, SQLITE_OK, "bind {index}");
-    }
-
-    /// Binds the primary key of `row` to the first three parameters.
-    fn bind_key(&mut self, row: &Row) {
-        self.bind_integer(1, row.scope);
-        self.bind_integer(2, i64::from(row.route == Route::Live));
-        self.bind_text(3, &row.path);
-    }
-
-    fn step(&mut self) -> c_int {
-        // SAFETY: the statement is prepared.
-        unsafe { sqlite3_step(self.0) }
-    }
-
-    /// Fails unless the statement is on a row that has `column`, as SQLite
-    /// leaves reading any other undefined.
-    fn check(&self, column: c_int) {
-        // SAFETY: the statement is prepared. Without a row the count is 0.
-        let columns = unsafe { sqlite3_data_count(self.0) };
-        assert!((0..columns).contains(&column), "no column {column}");
-    }
-
-    fn integer(&self, column: c_int) -> i64 {
-        self.nullable(column).unwrap()
-    }
-
-    /// The integer, or `None` for NULL, which SQLite would read as 0.
     fn nullable(&self, column: c_int) -> Option<i64> {
-        self.check(column);
-        // SAFETY: the statement is on a row that has this column.
-        match unsafe { sqlite3_column_type(self.0, column) } {
-            SQLITE_NULL => None,
-            // SAFETY: as above.
-            SQLITE_INTEGER => Some(unsafe { sqlite3_column_int64(self.0, column) }),
-            other => panic!("type {other} in column {column}"),
-        }
+        self.integer(column).unwrap()
     }
 
     /// The integers in `column` and the next one, or `None` if both are NULL.
@@ -352,17 +100,19 @@ impl Statement<'_> {
 
     /// A copy of the text, or `None` for NULL.
     fn text(&self, column: c_int) -> Option<String> {
-        self.check(column);
+        // SAFETY: the statement is prepared. Without a row the count is 0.
+        let columns = unsafe { sqlite3_data_count(self.as_ptr()) };
+        assert!((0..columns).contains(&column), "no column {column}");
         // SAFETY: the statement is on a row that has this column. The length
         // is asked for after the text, as SQLite requires, and the text is
         // copied before any later call could make it invalid.
         let bytes = unsafe {
-            if sqlite3_column_type(self.0, column) == SQLITE_NULL {
+            if sqlite3_column_type(self.as_ptr(), column) == SQLITE_NULL {
                 return None;
             }
-            let text = sqlite3_column_text(self.0, column);
+            let text = sqlite3_column_text(self.as_ptr(), column);
             assert!(!text.is_null(), "out of memory");
-            let length = sqlite3_column_bytes(self.0, column);
+            let length = sqlite3_column_bytes(self.as_ptr(), column);
             slice::from_raw_parts(text, usize::try_from(length).unwrap()).to_vec()
         };
         Some(String::from_utf8(bytes).unwrap())
@@ -370,7 +120,7 @@ impl Statement<'_> {
 
     /// The current row of `SELECT`. Fails if its columns contradict each other.
     fn saved(&self) -> Saved {
-        let saved = self.integer(6);
+        let saved = self.nullable(6).unwrap();
         let facts = self.pair(4).map(|(size, created)| Facts {
             size: size.cast_unsigned(),
             created: created.cast_unsigned(),
@@ -403,8 +153,8 @@ impl Statement<'_> {
         Saved {
             saved,
             row: Row {
-                scope: self.integer(0),
-                route: match self.integer(1) {
+                scope: self.nullable(0).unwrap(),
+                route: match self.nullable(1).unwrap() {
                     0 => Route::Startup,
                     _ => Route::Live,
                 },
@@ -414,111 +164,10 @@ impl Statement<'_> {
             previous,
         }
     }
-
-    /// Finalizes the statement and returns the result code.
-    fn finish(mut self) -> c_int {
-        // SAFETY: the statement is prepared, and forgotten right after.
-        let status = unsafe { sqlite3_finalize(self.0) };
-        self.0 = null_mut();
-        status
-    }
-}
-
-impl Drop for Statement<'_> {
-    /// Only cleans up after a failed assertion, as `finish` leaves null.
-    fn drop(&mut self) {
-        // SAFETY: this value owns the statement, and SQLite ignores a null one.
-        unsafe { sqlite3_finalize(self.0) };
-    }
-}
-
-/// The bits of a version number, its first part highest.
-fn pack(parts: [u16; 4]) -> i64 {
-    let bits = parts
-        .iter()
-        .fold(0, |bits, &part| bits << 16 | u64::from(part));
-    bits.cast_signed()
 }
 
 fn unpack(bits: i64) -> [u16; 4] {
     [48, 32, 16, 0].map(|shift| (bits >> shift) as u16)
-}
-
-/// The facts of an inspected file that are kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Facts {
-    size: u64,
-    created: u64,
-}
-
-/// The versions one complete inspection found, where `None` is one the file
-/// does not have. The texts say nothing about the numbers.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Versions {
-    file: Option<String>,
-    product: Option<String>,
-    fixed: Option<FixedVersions>,
-}
-
-/// How one check of a file went.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Check {
-    Complete {
-        facts: Facts,
-        versions: Versions,
-    },
-    /// The versions could not be read completely.
-    Partial {
-        facts: Facts,
-    },
-    /// The file could not be inspected at all.
-    Failed,
-}
-
-/// One check to save, under the scope of its worker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Row {
-    scope: i64,
-    route: Route,
-    path: String,
-    check: Check,
-}
-
-impl Row {
-    fn new(scope: i64, outcome: &Outcome<'_>) -> Self {
-        match outcome {
-            Outcome::Inspected(seen) => Self::of(scope, seen),
-            Outcome::Failed { route, path } => Self {
-                scope,
-                route: *route,
-                path: (*path).into(),
-                check: Check::Failed,
-            },
-        }
-    }
-
-    fn of(scope: i64, seen: &Inspected<'_>) -> Self {
-        let facts = Facts {
-            size: seen.facts.size,
-            created: seen.facts.created,
-        };
-        let check = if seen.incomplete {
-            Check::Partial { facts }
-        } else {
-            let versions = Versions {
-                file: seen.file_version.map(Into::into),
-                product: seen.product_version.map(Into::into),
-                fixed: seen.fixed,
-            };
-            Check::Complete { facts, versions }
-        };
-        Self {
-            scope,
-            route: seen.route,
-            path: seen.path.into(),
-            check,
-        }
-    }
 }
 
 /// A row as read back.
@@ -541,77 +190,37 @@ fn latest_check<'a>(rows: &'a [Saved], scope: i64, path: &str) -> Option<(Route,
         .map(|kept| (kept.row.route, &kept.row.check))
 }
 
-/// Why the sink refused a record. Only made once its database is closed.
-#[derive(Debug, PartialEq, Eq)]
-enum Refusal {
-    Format(i64),
-    /// The key has no row, and the database is too large to take new ones.
-    Paused,
-    /// The extended result code of the failed write, and whether a transaction
-    /// was open after it and after the rollback, which is left out if SQLite
-    /// has already rolled back by itself.
-    Write {
-        code: c_int,
-        open: bool,
-        open_after_rollback: bool,
-    },
-}
+/// How a sink saves one record.
+type Save = fn(&mut Saver, &Row) -> Result<(), Refusal>;
 
-/// Commits `row` with each of `writes` in one transaction, under one new save
-/// order, or changes nothing.
-/// Any other failure panics, so that it cannot pass for a refusal.
-fn commit(file: &CStr, writes: &[&'static CStr], row: &Row) -> Result<(), Refusal> {
-    commit_within(file, LIMITS, writes, row)
-}
-
-/// Like `commit`, for a database with other limits.
-fn commit_within(
-    file: &CStr,
-    limits: Limits,
-    writes: &[&'static CStr],
-    row: &Row,
-) -> Result<(), Refusal> {
-    let db = Database::open(file, SQLITE_OPEN_READWRITE);
-    let format = db.format();
-    if format != FORMAT {
-        db.close();
-        return Err(Refusal::Format(format));
-    }
-    // Not kept in the file, so every connection that writes needs it.
-    db.limit(limits.max);
-    db.run(c"BEGIN IMMEDIATE");
-    if db.pages() >= i64::from(limits.pause) && !db.knows(row) {
-        db.run(c"ROLLBACK");
-        assert!(!db.in_transaction());
-        db.close();
-        return Err(Refusal::Paused);
-    }
-    db.run(ADVANCE);
-    for sql in writes {
-        let code = db.write(sql, row);
-        if code != SQLITE_DONE {
-            let open = db.in_transaction();
-            // SQLite may have rolled back already, and fails if told to again.
-            if open {
-                db.run(c"ROLLBACK");
-            }
-            let open_after_rollback = db.in_transaction();
-            db.close();
-            return Err(Refusal::Write {
-                code,
-                open,
-                open_after_rollback,
-            });
-        }
+/// Saves like `Saver::save`, but then fails by adding the same key again, once
+/// the row is shown to be staged.
+fn save_twice(saver: &mut Saver, row: &Row) -> Result<(), Refusal> {
+    saver.save_then(row, |db| {
         // The key is unique, so this check has replaced any earlier one.
-        let staged = db.rows().iter().any(|kept| kept.row == *row);
-        assert!(db.in_transaction() && staged, "not staged");
-    }
-    db.run(c"COMMIT");
-    assert!(!db.in_transaction());
-    db.close();
-    Ok(())
+        assert!(rows(db).iter().any(|kept| kept.row == *row), "not staged");
+        db.write(INSERT, row)
+    })
 }
+
+/// A refusal within a transaction, which was rolled back.
+fn refused(cause: Cause) -> Refusal {
+    Refusal {
+        rollback: Some(SQLITE_OK),
+        ..cause.into()
+    }
+}
+
+/// What `save_twice` ends with.
+fn repeated() -> Refusal {
+    refused(Cause::Sqlite(SQLITE_CONSTRAINT_PRIMARYKEY))
+}
+
+/// A caller that has no doubt.
+const SURE: Handoff = Handoff {
+    drained: true,
+    covered: true,
+};
 
 /// A database in a folder of its own. Holds no handle to either.
 struct Store {
@@ -619,6 +228,8 @@ struct Store {
     file: CString,
     /// What the workers started here keep to.
     limits: Limits,
+    /// The number of the latest attempt to begin, whether it did or not.
+    attempts: Cell<i64>,
 }
 
 impl Store {
@@ -630,69 +241,89 @@ impl Store {
         // SQLite takes an empty file for an empty database.
         File::create_new(&path).unwrap();
         let file = CString::new(path.to_str().unwrap()).unwrap();
-        let db = Database::open(&file, SQLITE_OPEN_READWRITE);
-        db.run(SET_PAGE);
-        db.run(CREATE);
-        db.close();
+        let db = Database::open(&file, SQLITE_OPEN_READWRITE).unwrap();
+        db.run(SET_PAGE).unwrap();
+        db.run(CREATE).unwrap();
+        assert_eq!(db.close(), SQLITE_OK);
         Self {
             folder,
             file,
             limits: LIMITS,
+            attempts: Cell::new(0),
         }
     }
 
-    /// Starts a worker for `scope` that shows how each save went once its
-    /// database is closed. It goes on after a pause, but no other refusal.
-    fn start(
-        &self,
-        scope: i64,
-        writes: &'static [&'static CStr],
-    ) -> (Worker, Receiver<Result<(), Refusal>>) {
-        let (file, limits) = (self.file.clone(), self.limits);
+    /// The latest attempt to begin.
+    fn latest(&self) -> Attempt {
+        Attempt::new(self.attempts.get()).unwrap()
+    }
+
+    /// Begins an attempt under a new number, which a failed one uses up too.
+    fn begin(&self, known_gap: bool) -> Result<(Saver, Finisher), Refusal> {
+        self.attempts.set(self.attempts.get() + 1);
+        session::begin(&self.file, self.limits, self.latest(), known_gap)
+    }
+
+    /// Starts a worker for `scope`, in an attempt of its own, that shows how each
+    /// save went once its database is closed. It goes on after a pause, but no
+    /// other refusal.
+    fn start(&self, scope: i64, save: Save) -> (Worker, Receiver<Result<(), Refusal>>, Finisher) {
+        let (mut saver, finisher) = self.begin(false).unwrap();
         let (show, saves) = channel();
         let worker = Worker::start(move |outcome| {
-            let saved = commit_within(&file, limits, writes, &Row::new(scope, &outcome));
+            let saved = save(&mut saver, &Row::new(scope, &outcome));
             // To the worker this means handled, which is not always saved.
             let handled = match &saved {
-                Ok(()) | Err(Refusal::Paused) => Ok(()),
+                Ok(()) => Ok(()),
+                Err(refusal) if *refusal == refused(Cause::Paused) => Ok(()),
                 Err(_) => Err(()),
             };
             show.send(saved).unwrap();
             handled
         });
-        (worker.unwrap(), saves)
+        (worker.unwrap(), saves, finisher)
     }
 
     /// Offers `items` to a new worker for `scope`, which ends before this
-    /// returns. Gives whether it ended clean, and what its sink refused.
-    fn deliver(
-        &self,
-        scope: i64,
-        writes: &'static [&'static CStr],
-        items: &[Inspected<'_>],
-    ) -> (bool, Vec<Refusal>) {
-        let (mut worker, saves) = self.start(scope, writes);
+    /// returns. Gives whether it ended clean, and what its sink refused. Its
+    /// attempt must finish exactly if both show no loss.
+    fn deliver(&self, scope: i64, save: Save, items: &[Inspected<'_>]) -> (bool, Vec<Refusal>) {
+        let (mut worker, saves, finisher) = self.start(scope, save);
         let offers: Vec<_> = items.iter().map(|item| worker.offer(item)).collect();
-        let clean = reap(worker.close());
+        let drained = reap(worker.close());
         // Checked only now, so that no failure leaves the file in use.
         assert!(offers.iter().all(|offer| *offer == Offer::Queued));
-        (clean, saves.iter().filter_map(Result::err).collect())
+        let refusals: Vec<_> = saves.iter().filter_map(Result::err).collect();
+        let finished = finisher.finish(Handoff { drained, ..SURE });
+        let expected = if drained && refusals.is_empty() {
+            Ok(())
+        } else {
+            Err(Cause::Uncertain.into())
+        };
+        assert_eq!(finished, expected);
+        (drained, refusals)
     }
 
-    /// Every row, read through a new connection that cannot write.
+    /// What the database says of `attempt`, and every row, through a new
+    /// connection that cannot write.
+    fn read(&self, attempt: Attempt) -> (Status, Vec<Saved>) {
+        session::read(&self.file, attempt, |db| Ok(rows(db))).unwrap()
+    }
+
+    /// What the database says of the latest attempt to begin.
+    fn status(&self) -> Status {
+        self.read(self.latest()).0
+    }
+
     fn rows(&self) -> Vec<Saved> {
-        let db = Database::open(&self.file, SQLITE_OPEN_READONLY);
-        assert_eq!(db.format(), FORMAT);
-        let rows = db.rows();
-        db.close();
-        rows
+        self.read(self.latest()).1
     }
 
     /// What `sql` gives through a new connection that cannot write.
     fn number(&self, sql: &CStr) -> i64 {
-        let db = Database::open(&self.file, SQLITE_OPEN_READONLY);
-        let number = db.number(sql);
-        db.close();
+        let db = Database::open(&self.file, SQLITE_OPEN_READONLY).unwrap();
+        let number = db.number(sql).unwrap();
+        assert_eq!(db.close(), SQLITE_OK);
         number
     }
 
@@ -756,8 +387,8 @@ fn a_clean_drain_leaves_the_last_values_of_each_scope_route_and_path() {
             file_version: Some("3.0"),
             ..bare(r"C:\App\Tool.exe")
         }];
-        assert_eq!(store.deliver(1, &[UPSERT], &first), (true, vec![]));
-        assert_eq!(store.deliver(2, &[UPSERT], &other), (true, vec![]));
+        assert_eq!(store.deliver(1, Saver::save, &first), (true, vec![]));
+        assert_eq!(store.deliver(2, Saver::save, &other), (true, vec![]));
         // Spelled out, as `Row::of` is part of what is tested.
         let row = |scope, route, path: &str, size, version: Option<&str>| Row {
             scope,
@@ -793,7 +424,7 @@ fn a_clean_drain_leaves_the_last_values_of_each_scope_route_and_path() {
 
         // Another size and no version, for one key among similar ones.
         let last = [bare(r"C:\App\Tool.exe")];
-        assert_eq!(store.deliver(1, &[UPSERT], &last), (true, vec![]));
+        assert_eq!(store.deliver(1, Saver::save, &last), (true, vec![]));
         rows[1] = alone(7, row(1, live, r"C:\App\Tool.exe", u64::MAX, None));
         assert_eq!(store.rows(), rows);
         store.remove();
@@ -817,7 +448,7 @@ fn the_last_save_of_a_path_is_known_across_routes_after_a_clean_reopen() {
                 ..bare(path)
             },
         ];
-        assert_eq!(store.deliver(1, &[UPSERT], &seen), (true, vec![]));
+        assert_eq!(store.deliver(1, Saver::save, &seen), (true, vec![]));
         let rows = store.rows();
         let expected = [
             alone(1, Row::of(1, &seen[0])),
@@ -828,7 +459,7 @@ fn the_last_save_of_a_path_is_known_across_routes_after_a_clean_reopen() {
         assert_eq!(latest_check(&rows, 1, path), Some((Route::Live, &live)));
 
         // The same startup record again, which only its order can put last.
-        assert_eq!(store.deliver(1, &[UPSERT], &seen[..1]), (true, vec![]));
+        assert_eq!(store.deliver(1, Saver::save, &seen[..1]), (true, vec![]));
         // Later saves of a path that differs in case, and in another scope.
         let case = [Inspected {
             file_version: Some("8.0"),
@@ -838,8 +469,8 @@ fn the_last_save_of_a_path_is_known_across_routes_after_a_clean_reopen() {
             file_version: Some("9.0"),
             ..bare(path)
         }];
-        assert_eq!(store.deliver(1, &[UPSERT], &case), (true, vec![]));
-        assert_eq!(store.deliver(2, &[UPSERT], &other), (true, vec![]));
+        assert_eq!(store.deliver(1, Saver::save, &case), (true, vec![]));
+        assert_eq!(store.deliver(2, Saver::save, &other), (true, vec![]));
         let rows = store.rows();
         let expected = [
             alone(3, Row::of(1, &seen[0])),
@@ -868,7 +499,7 @@ fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows_and_order() {
             ..bare(r"C:\App\a.exe")
         };
         let earlier = [old, bare(r"C:\App\b.exe")];
-        assert_eq!(store.deliver(1, &[UPSERT], &earlier), (true, vec![]));
+        assert_eq!(store.deliver(1, Saver::save, &earlier), (true, vec![]));
         let [a, b] = earlier.each_ref().map(|seen| Row::of(1, seen));
         let mut rows = [alone(1, a), alone(2, b)];
         assert_eq!(store.rows(), rows);
@@ -878,19 +509,17 @@ fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows_and_order() {
             file_version: Some("2.0"),
             ..bare(r"C:\App\a.exe")
         }];
-        let refusal = Refusal::Write {
-            code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            open: true,
-            open_after_rollback: false,
-        };
-        let outcome = store.deliver(1, &[UPSERT, INSERT], &new);
-        assert_eq!(outcome, (false, vec![refusal]));
-        assert_eq!(store.rows(), rows);
+        let outcome = store.deliver(1, save_twice, &new);
+        assert_eq!(outcome, (false, vec![repeated()]));
+        let uncertain = Status::Pending { prior: false };
+        assert_eq!(store.read(store.latest()), (uncertain, rows.to_vec()));
 
-        // The next save takes the number that the failed one gave back.
-        assert_eq!(store.deliver(1, &[UPSERT], &new), (true, vec![]));
+        // The next save takes the number that the failed one gave back. Its
+        // clean end does not hide that something was missing before.
+        assert_eq!(store.deliver(1, Saver::save, &new), (true, vec![]));
         rows[0] = alone(3, Row::of(1, &new[0]));
-        assert_eq!(store.rows(), rows);
+        let recovered = Status::Finished { prior: true };
+        assert_eq!(store.read(store.latest()), (recovered, rows.to_vec()));
         store.remove();
     });
 }
@@ -931,12 +560,16 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
             assert_eq!(rows, [startup.clone(), live]);
             assert_eq!(latest_check(&rows, 1, path), Some((Route::Live, &check)));
         };
-        let deliver =
-            |item: Inspected<'_>| assert_eq!(store.deliver(1, &[UPSERT], &[item]), (true, vec![]));
+        let deliver = |item: Inspected<'_>| {
+            assert_eq!(store.deliver(1, Saver::save, &[item]), (true, vec![]))
+        };
         // No worker is running when this is called.
         let fail = || {
             let failed = row(Route::Live, Check::Failed);
-            assert_eq!(commit(&store.file, &[UPSERT], &failed), Ok(()));
+            let (mut saver, finisher) = store.begin(false).unwrap();
+            assert_eq!(saver.save(&failed), Ok(()));
+            drop(saver);
+            assert_eq!(finisher.finish(SURE), Ok(()));
         };
 
         deliver(Inspected {
@@ -971,14 +604,12 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
             versions: first.clone(),
         };
         expect(3, complete.clone(), None);
-        let db = Database::open(&store.file, SQLITE_OPEN_READONLY);
-        let mut statement = db.prepare(
-            c"SELECT created_bits, fixed_file_bits, fixed_product_bits FROM file WHERE saved = 3",
-        );
-        assert_eq!(statement.step(), SQLITE_ROW);
-        let bits = [0, 1, 2].map(|column| statement.integer(column).cast_unsigned());
-        assert_eq!(statement.finish(), SQLITE_OK);
-        db.close();
+        let bits = [
+            c"SELECT created_bits FROM file WHERE saved = 3",
+            c"SELECT fixed_file_bits FROM file WHERE saved = 3",
+            c"SELECT fixed_product_bits FROM file WHERE saved = 3",
+        ]
+        .map(|sql| store.number(sql).cast_unsigned());
         let expected = [
             0x8000_0000_0000_0011,
             0x8001_0002_0003_FFFF,
@@ -993,13 +624,8 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
             incomplete: true,
             ..bare(path)
         };
-        let refusal = Refusal::Write {
-            code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            open: true,
-            open_after_rollback: false,
-        };
-        let outcome = store.deliver(1, &[UPSERT, INSERT], &[Inspected { ..partial }]);
-        assert_eq!(outcome, (false, vec![refusal]));
+        let outcome = store.deliver(1, save_twice, &[Inspected { ..partial }]);
+        assert_eq!(outcome, (false, vec![repeated()]));
         expect(3, complete, None);
 
         // Facts of zero are not missing ones, and the order is used again.
@@ -1051,14 +677,18 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
 fn a_database_of_another_format_is_refused_unchanged() {
     bounded(|| {
         let store = Store::new("store-format");
-        // The tables still fit, so only the check keeps the sink from writing.
-        let db = Database::open(&store.file, SQLITE_OPEN_READWRITE);
-        db.run(c"PRAGMA user_version = 2");
-        db.close();
+        // The tables still fit, so only the check keeps an attempt from writing.
+        let db = Database::open(&store.file, SQLITE_OPEN_READWRITE).unwrap();
+        db.run(c"PRAGMA user_version = 3").unwrap();
+        assert_eq!(db.close(), SQLITE_OK);
         let read = || fs::read(store.folder.path(Store::NAME)).unwrap();
         let before = read();
-        let outcome = store.deliver(1, &[UPSERT], &[bare(r"C:\App\a.exe")]);
-        assert_eq!(outcome, (false, vec![Refusal::Format(2)]));
+        // Refused before there is anything to give to a worker.
+        let refusal = refused(Cause::Format(3));
+        assert_eq!(store.begin(false).err(), Some(refusal));
+        // Nor does it say anything of the attempt.
+        let status = session::read(&store.file, store.latest(), |_| Ok(()));
+        assert_eq!(status, Err(refused(Cause::Format(3))));
         assert!(read() == before, "changed");
         store.remove();
     });
@@ -1070,7 +700,7 @@ fn a_large_database_refuses_new_keys_and_a_full_one_keeps_its_rows() {
         let mut store = Store::new("store-limits");
         let (a, b) = (r"C:\App\a.exe", r"C:\App\b.exe");
         assert_eq!(
-            store.deliver(1, &[UPSERT], &[bare(a), bare(b)]),
+            store.deliver(1, Saver::save, &[bare(a), bare(b)]),
             (true, vec![])
         );
         let start = store.pages();
@@ -1087,7 +717,7 @@ fn a_large_database_refuses_new_keys_and_a_full_one_keeps_its_rows() {
             file_version: Some("1.0"),
             ..bare(path)
         };
-        let (mut worker, saves) = store.start(1, &[UPSERT]);
+        let (mut worker, saves, finisher) = store.start(1, Saver::save);
         // The worker is idle once it has shown the result.
         let mut save = |item: Inspected<'_>| {
             assert_eq!(worker.offer(&item), Offer::Queued);
@@ -1095,7 +725,7 @@ fn a_large_database_refuses_new_keys_and_a_full_one_keeps_its_rows() {
         };
         // At the limit, neither another case nor another route is known.
         assert_eq!(save(small(a)), (Ok(()), start));
-        let paused = || Err(Refusal::Paused);
+        let paused = || Err(refused(Cause::Paused));
         assert_eq!(save(bare(r"C:\App\A.exe")), (paused(), start));
         let startup = Inspected {
             route: Route::Startup,
@@ -1107,10 +737,12 @@ fn a_large_database_refuses_new_keys_and_a_full_one_keeps_its_rows() {
         assert_eq!(saved, Ok(()));
         assert!(full > start, "{full} pages");
         assert_eq!(save(bare(r"C:\App\c.exe")), (paused(), full));
-        // Clean, though three records were not saved.
+        // Clean, though three records were not saved, which the attempt knows.
         assert!(!worker.lost());
         assert!(reap(worker.close()));
         assert_eq!(saves.iter().count(), 0);
+        assert_eq!(finisher.finish(SURE), Err(Cause::Uncertain.into()));
+        assert_eq!(store.status(), Status::Pending { prior: false });
         // The refused ones took no number.
         let mut rows = [
             alone(4, Row::of(1, &grown(a))),
@@ -1121,16 +753,16 @@ fn a_large_database_refuses_new_keys_and_a_full_one_keeps_its_rows() {
         // Without a free page, the other key cannot grow within this size.
         assert_eq!(store.number(c"PRAGMA freelist_count"), 0);
         store.limits.max = full;
-        let (clean, refusals) = store.deliver(1, &[UPSERT], &[grown(b)]);
+        let (clean, refusals) = store.deliver(1, Saver::save, &[grown(b)]);
         assert!(!clean);
         // Whether SQLite rolls back by itself is up to it.
         assert!(
             matches!(
                 refusals[..],
-                [Refusal::Write {
-                    code: SQLITE_FULL,
-                    open_after_rollback: false,
-                    ..
+                [Refusal {
+                    cause: Cause::Sqlite(SQLITE_FULL),
+                    rollback: None | Some(SQLITE_OK),
+                    close: SQLITE_OK,
                 }]
             ),
             "{refusals:?}"
@@ -1139,7 +771,7 @@ fn a_large_database_refuses_new_keys_and_a_full_one_keeps_its_rows() {
         assert_eq!(store.pages(), full);
 
         // A new worker still saves what fits, under the next number.
-        assert_eq!(store.deliver(1, &[UPSERT], &[small(b)]), (true, vec![]));
+        assert_eq!(store.deliver(1, Saver::save, &[small(b)]), (true, vec![]));
         rows[1] = alone(5, Row::of(1, &small(b)));
         assert_eq!(store.rows(), rows);
         assert_eq!(store.pages(), full);
@@ -1193,7 +825,7 @@ fn an_unchanged_file_replaces_its_failed_check_when_it_can_be_read_again() {
         let path = file.to_str().unwrap();
         fs::write(&file, listed_fixture()).unwrap();
         let complete = listed(Route::Live, path);
-        let (mut worker, saves) = store.start(1, &[UPSERT]);
+        let (mut worker, saves, finisher) = store.start(1, Saver::save);
         assert!(sight(&mut worker, Route::Live, path).ends_with("\tnew\n"));
         assert_eq!(next(&saves), Ok(()));
         assert_eq!(store.rows(), [alone(1, complete.clone())]);
@@ -1226,6 +858,7 @@ fn an_unchanged_file_replaces_its_failed_check_when_it_can_be_read_again() {
         assert!(!worker.lost());
         assert!(reap(worker.close()));
         assert_eq!(saves.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(finisher.finish(SURE), Ok(()));
         store.remove();
     });
 }
@@ -1240,7 +873,7 @@ fn a_first_failed_check_has_no_facts_and_only_its_own_key_ends_the_wait() {
         let [upper, path] = paths.each_ref().map(|path| path.to_str().unwrap());
         let mut image = listed_fixture();
         fs::write(path, &image).unwrap();
-        let (mut worker, saves) = store.start(1, &[UPSERT]);
+        let (mut worker, saves, finisher) = store.start(1, Saver::save);
         set_attributes(&folder.0, FILE_ATTRIBUTE_OFFLINE.0);
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         assert_eq!(next(&saves), Ok(()));
@@ -1270,6 +903,7 @@ fn a_first_failed_check_has_no_facts_and_only_its_own_key_ends_the_wait() {
         }
         assert!(reap(worker.close()));
         assert_eq!(saves.iter().collect::<Vec<_>>(), [Ok(())]);
+        assert_eq!(finisher.finish(SURE), Ok(()));
         let live = alone(4, listed(Route::Live, path));
         assert_eq!(store.rows(), [startup, other_case, live]);
         store.remove();
@@ -1290,16 +924,16 @@ fn a_replacement_saves_unchanged_files_seen_again_after_a_failed_save() {
 
         // The sink holds each record until released. Every save after the first
         // fails once it has staged its row.
-        let database = store.file.clone();
+        let (mut saver, finisher) = store.begin(false).unwrap();
         let (take, taken) = channel();
         let (gate, held) = channel();
         let (show, saves) = channel();
-        let mut writes: &[&CStr] = &[UPSERT];
+        let mut save: Save = Saver::save;
         let mut old = Worker::start(move |outcome| {
             take.send(()).unwrap();
             wait(&held);
-            let saved = commit(&database, writes, &Row::new(1, &outcome));
-            writes = &[UPSERT, INSERT];
+            let saved = save(&mut saver, &Row::new(1, &outcome));
+            save = save_twice;
             let result = saved.as_ref().map(|_| ()).map_err(|_| ());
             show.send(saved).unwrap();
             result
@@ -1321,23 +955,24 @@ fn a_replacement_saves_unchanged_files_seen_again_after_a_failed_save() {
         // Both were accepted, so from here only the worker's end is a loss.
         assert!(!old.lost());
         gate.send(()).unwrap();
-        let refusal = Refusal::Write {
-            code: SQLITE_CONSTRAINT_PRIMARYKEY,
-            open: true,
-            open_after_rollback: false,
-        };
-        assert_eq!(next(&saves), Err(refusal));
+        assert_eq!(next(&saves), Err(repeated()));
         until(|| old.lost());
         assert!(sight(&mut old, Route::Live, unsent).ends_with("\tnew\n"));
         assert!(!reap(old.close()));
         // The sink never got the queued file.
         assert_eq!(taken.iter().count(), 0);
         assert_eq!(saves.iter().count(), 0);
-        assert_eq!(store.rows(), [first]);
+        let failed = Handoff {
+            drained: false,
+            ..SURE
+        };
+        assert_eq!(finisher.finish(failed), Err(Cause::Uncertain.into()));
+        let uncertain = Status::Pending { prior: false };
+        assert_eq!(store.read(store.latest()), (uncertain, vec![first]));
 
         // Each route and spelling is due once, though the inspector tracks both
         // spellings as one file that has not changed.
-        let (worker, saves) = store.start(1, &[UPSERT]);
+        let (worker, saves, finisher) = store.start(1, Saver::save);
         let mut worker = worker.recovering();
         let due = [
             (Route::Startup, path),
@@ -1357,12 +992,14 @@ fn a_replacement_saves_unchanged_files_seen_again_after_a_failed_save() {
         // This says nothing of the old worker, whose loss stands.
         assert!(reap(worker.close()));
         assert_eq!(saves.iter().count(), 0);
+        assert_eq!(finisher.finish(SURE), Ok(()));
         // The order goes on from the only earlier save, whose row was replaced.
         let rows: Vec<_> = (2..)
             .zip(due)
             .map(|(saved, (route, path))| alone(saved, listed(route, path)))
             .collect();
-        assert_eq!(store.rows(), rows);
+        let recovered = Status::Finished { prior: true };
+        assert_eq!(store.read(store.latest()), (recovered, rows));
         store.remove();
     });
 }
@@ -1380,14 +1017,14 @@ fn a_failure_without_room_is_lost_but_the_file_is_read_again_with_room() {
         // The sink holds each filler until released, and saves only the file.
         let filler = bare("C:\\a.exe");
         let held_path = filler.path;
-        let database = store.file.clone();
+        let (mut saver, finisher) = store.begin(false).unwrap();
         let (gate, held) = channel();
         let (show, sunk) = channel();
         let mut worker = Worker::start(move |outcome| {
             let row = Row::new(1, &outcome);
             let is_filler = row.path == held_path;
             if !is_filler {
-                commit(&database, &[UPSERT], &row).map_err(|_| ())?;
+                saver.save(&row).map_err(|_| ())?;
             }
             show.send(row.path).unwrap();
             if is_filler {
@@ -1424,7 +1061,153 @@ fn a_failure_without_room_is_lost_but_the_file_is_read_again_with_room() {
         assert!(worker.lost());
         assert!(!reap(worker.close()));
         assert!(sunk.iter().eq([path]));
-        assert_eq!(store.rows(), [alone(2, complete)]);
+        // Every save went well, so only the worker's end tells.
+        let lossy = Handoff {
+            drained: false,
+            ..SURE
+        };
+        assert_eq!(finisher.finish(lossy), Err(Cause::Uncertain.into()));
+        let uncertain = Status::Pending { prior: false };
+        let rows = vec![alone(2, complete)];
+        assert_eq!(store.read(store.latest()), (uncertain, rows));
+        store.remove();
+    });
+}
+
+#[test]
+fn only_a_covered_attempt_whose_saver_is_gone_finishes() {
+    bounded(|| {
+        let store = Store::new("store-doubt");
+        let clean = [bare(r"C:\App\a.exe")];
+        assert_eq!(store.deliver(1, Saver::save, &clean), (true, vec![]));
+        assert_eq!(store.status(), Status::Finished { prior: false });
+        // One that never began has nothing of the finished one before it.
+        let unknown = Attempt::new(9).unwrap();
+        assert_eq!(store.read(unknown).0, Status::Unknown);
+        assert_eq!([0, -1, i64::MIN].map(Attempt::new), [None; 3]);
+
+        // Abandoned without a record.
+        drop(store.begin(false).unwrap());
+        assert_eq!(store.status(), Status::Pending { prior: false });
+        // The next one has no record either, and still shows it.
+        assert_eq!(store.deliver(1, Saver::save, &[]), (true, vec![]));
+        assert_eq!(store.status(), Status::Finished { prior: true });
+
+        // The worker lost nothing, but its caller knows better.
+        let (mut worker, saves, finisher) = store.start(1, Saver::save);
+        let offer = worker.offer(&bare(r"C:\App\b.exe"));
+        assert!(reap(worker.close()));
+        assert_eq!(offer, Offer::Queued);
+        assert_eq!(saves.iter().collect::<Vec<_>>(), [Ok(())]);
+        let missed = Handoff {
+            covered: false,
+            ..SURE
+        };
+        assert_eq!(finisher.finish(missed), Err(Cause::Uncertain.into()));
+        assert_eq!(store.status(), Status::Pending { prior: true });
+
+        // More could still be saved, whatever the caller says.
+        let (saver, finisher) = store.begin(false).unwrap();
+        assert_eq!(finisher.finish(SURE), Err(Cause::Uncertain.into()));
+        drop(saver);
+        assert_eq!(store.status(), Status::Pending { prior: true });
+        store.remove();
+    });
+}
+
+#[test]
+fn an_attempt_that_is_not_the_latest_changes_nothing() {
+    bounded(|| {
+        let mut store = Store::new("store-stale");
+        let known = Row::of(1, &bare(r"C:\App\a.exe"));
+        let new = Row::of(1, &bare(r"C:\App\b.exe"));
+        let (idle, finisher) = store.begin(false).unwrap();
+        drop(idle);
+        // At its limit from the start, so that a new key would only be a pause.
+        store.limits.pause = 1;
+        let (mut stale, _abandoned) = store.begin(false).unwrap();
+        let old = store.latest();
+        store.limits.pause = LIMITS.pause;
+        let (mut saver, latest) = store.begin(false).unwrap();
+        assert_eq!(saver.save(&known), Ok(()));
+
+        let kept = (
+            Status::Pending { prior: true },
+            vec![alone(1, known.clone())],
+        );
+        for row in [&new, &known] {
+            assert_eq!(stale.save(row), Err(refused(Cause::Stale)));
+        }
+        assert_eq!(finisher.finish(SURE), Err(refused(Cause::Stale)));
+        // Nor does the latest one begin again.
+        let again = session::begin(&store.file, store.limits, store.latest(), true);
+        assert_eq!(again.err(), Some(refused(Cause::Reused)));
+        assert_eq!(store.read(store.latest()), kept);
+        assert_eq!(store.read(old).0, Status::Unknown);
+
+        // None of that is a loss of the latest one, which goes on in order.
+        assert_eq!(saver.save(&new), Ok(()));
+        drop(saver);
+        assert_eq!(latest.finish(SURE), Ok(()));
+        let rows = vec![alone(1, known), alone(2, new)];
+        let finished = Status::Finished { prior: true };
+        assert_eq!(store.read(store.latest()), (finished, rows));
+        store.remove();
+    });
+}
+
+#[test]
+fn a_commit_that_a_reader_blocks_neither_begins_nor_finishes_an_attempt() {
+    bounded(|| {
+        let store = Store::new("store-busy");
+        let [a, b] = [r"C:\App\a.exe", r"C:\App\b.exe"].map(|path| Row::of(1, &bare(path)));
+        // Reads within a transaction until closed. A writer can still stage its
+        // changes, and fails at once when it has to replace what is read.
+        let reader = || {
+            let db = Database::open(&store.file, SQLITE_OPEN_READONLY).unwrap();
+            db.run(c"BEGIN").unwrap();
+            assert_eq!(db.number(c"SELECT count(*) FROM counter"), Ok(1));
+            db
+        };
+        let blocked = || refused(Cause::Commit(SQLITE_BUSY));
+
+        let (mut saver, finisher) = store.begin(false).unwrap();
+        assert_eq!(saver.save(&a), Ok(()));
+        drop(saver);
+        assert_eq!(finisher.finish(SURE), Ok(()));
+        let earlier = store.latest();
+
+        // The caller notes what it saw without a saver until one attempt begins.
+        let mut known_gap = false;
+        let held = reader();
+        for _ in 0..2 {
+            assert_eq!(store.begin(known_gap).err(), Some(blocked()));
+            known_gap = true;
+        }
+        assert_eq!(held.close(), SQLITE_OK);
+        // The earlier end is still there, but not for the one that failed.
+        assert_eq!(store.status(), Status::Unknown);
+        let rows = vec![alone(1, a.clone())];
+        let finished = Status::Finished { prior: false };
+        assert_eq!(store.read(earlier), (finished, rows));
+
+        // Only the caller could tell this one of the gap.
+        let (mut saver, finisher) = store.begin(known_gap).unwrap();
+        assert_eq!(saver.save(&b), Ok(()));
+        drop(saver);
+        assert_eq!(finisher.finish(SURE), Ok(()));
+        let rows = vec![alone(1, a), alone(2, b)];
+        let finished = Status::Finished { prior: true };
+        assert_eq!(store.read(store.latest()), (finished, rows.clone()));
+
+        // Without any loss, a failed end still leaves the attempt pending.
+        let (saver, finisher) = store.begin(false).unwrap();
+        drop(saver);
+        let held = reader();
+        assert_eq!(finisher.finish(SURE), Err(blocked()));
+        assert_eq!(held.close(), SQLITE_OK);
+        let uncertain = Status::Pending { prior: true };
+        assert_eq!(store.read(store.latest()), (uncertain, rows));
         store.remove();
     });
 }
