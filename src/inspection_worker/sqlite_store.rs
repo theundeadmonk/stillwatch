@@ -4,6 +4,11 @@
 //! ends it with the earlier rows intact. The table is a small fixture, not the
 //! format of any real inventory, and every path and value here is made up.
 //!
+//! Each row also keeps its place in the order of successful saves. Workers run
+//! one after another here, so that is the order in which records were offered.
+//! It is not when anything launched, nor a sign that no record is missing. The
+//! tests reopen a database that was closed cleanly, never one left by a crash.
+//!
 //! The sink opens the database anew for each record, so a handle never leaves
 //! the thread that opened it. Nothing here changes SQLite's process-wide
 //! settings, which tests/sqlite_build.rs checks in a process of its own.
@@ -27,8 +32,9 @@ use std::{
 };
 
 /// The only `user_version` the sink writes to.
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 /// `size_bits` holds an unsigned size as the signed integer of the same bits.
+/// `saved` is the value `counter` had when the row was last written.
 const CREATE: &CStr = c"BEGIN;
     CREATE TABLE file (
         scope INTEGER NOT NULL,
@@ -36,17 +42,26 @@ const CREATE: &CStr = c"BEGIN;
         path TEXT NOT NULL,
         size_bits INTEGER NOT NULL,
         version TEXT,
+        saved INTEGER NOT NULL CHECK (saved > 0),
         PRIMARY KEY (scope, live, path)
     ) STRICT, WITHOUT ROWID;
-    PRAGMA user_version = 1;
+    CREATE TABLE counter (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last INTEGER NOT NULL CHECK (last >= 0)
+    ) STRICT;
+    INSERT INTO counter (id, last) VALUES (1, 0);
+    PRAGMA user_version = 2;
     COMMIT";
-const INSERT: &CStr = c"INSERT INTO file (scope, live, path, size_bits, version)
-    VALUES (?1, ?2, ?3, ?4, ?5)";
-const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, size_bits, version)
-    VALUES (?1, ?2, ?3, ?4, ?5)
+/// Past the largest integer this fails, as the column takes no other number.
+const ADVANCE: &CStr = c"UPDATE counter SET last = last + 1";
+const INSERT: &CStr = c"INSERT INTO file (scope, live, path, size_bits, version, saved)
+    VALUES (?1, ?2, ?3, ?4, ?5, (SELECT last FROM counter))";
+const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, size_bits, version, saved)
+    VALUES (?1, ?2, ?3, ?4, ?5, (SELECT last FROM counter))
     ON CONFLICT (scope, live, path)
-    DO UPDATE SET size_bits = excluded.size_bits, version = excluded.version";
-const SELECT: &CStr = c"SELECT scope, live, path, size_bits, version FROM file
+    DO UPDATE SET size_bits = excluded.size_bits, version = excluded.version,
+        saved = excluded.saved";
+const SELECT: &CStr = c"SELECT scope, live, path, size_bits, version, saved FROM file
     ORDER BY scope, live, path";
 
 /// An open handle, or the handle that a failed open still has to close.
@@ -111,22 +126,26 @@ impl Database {
         code
     }
 
-    /// Every row, by scope, then route, then the bytes of the path.
-    fn rows(&self) -> Vec<Row> {
+    /// Every row after its save order, sorted by scope, then route, then the
+    /// bytes of the path.
+    fn rows(&self) -> Vec<(i64, Row)> {
         let mut statement = self.prepare(SELECT);
         let mut rows = Vec::new();
         loop {
             match statement.step() {
-                SQLITE_ROW => rows.push(Row {
-                    scope: statement.integer(0),
-                    route: match statement.integer(1) {
-                        0 => Route::Startup,
-                        _ => Route::Live,
-                    },
-                    path: statement.text(2).unwrap(),
-                    size: statement.integer(3).cast_unsigned(),
-                    version: statement.text(4),
-                }),
+                SQLITE_ROW => {
+                    let row = Row {
+                        scope: statement.integer(0),
+                        route: match statement.integer(1) {
+                            0 => Route::Startup,
+                            _ => Route::Live,
+                        },
+                        path: statement.text(2).unwrap(),
+                        size: statement.integer(3).cast_unsigned(),
+                        version: statement.text(4),
+                    };
+                    rows.push((statement.integer(5), row));
+                }
                 code => {
                     assert_eq!(code, SQLITE_DONE);
                     break;
@@ -261,6 +280,14 @@ impl Row {
     }
 }
 
+/// The row saved last for exactly this scope and path, whatever its route.
+fn last_known<'a>(rows: &'a [(i64, Row)], scope: i64, path: &str) -> Option<&'a Row> {
+    rows.iter()
+        .filter(|(_, row)| row.scope == scope && row.path == path)
+        .max_by_key(|(saved, _)| saved)
+        .map(|(_, row)| row)
+}
+
 /// Why the sink refused a record. Only made once its database is closed.
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
@@ -274,7 +301,8 @@ enum Refusal {
     },
 }
 
-/// Commits `row` with each of `writes` in one transaction, or changes nothing.
+/// Commits `row` with each of `writes` in one transaction, under one new save
+/// order, or changes nothing.
 /// Any other failure panics, so that it cannot pass for a refusal.
 fn commit(file: &CStr, writes: &[&'static CStr], row: &Row) -> Result<(), Refusal> {
     let db = Database::open(file, SQLITE_OPEN_READWRITE);
@@ -284,6 +312,7 @@ fn commit(file: &CStr, writes: &[&'static CStr], row: &Row) -> Result<(), Refusa
         return Err(Refusal::Format(format));
     }
     db.run(c"BEGIN IMMEDIATE");
+    db.run(ADVANCE);
     for sql in writes {
         let code = db.write(sql, row);
         if code != SQLITE_DONE {
@@ -298,7 +327,8 @@ fn commit(file: &CStr, writes: &[&'static CStr], row: &Row) -> Result<(), Refusa
             });
         }
         // The key is unique, so this row has replaced any earlier one.
-        assert!(db.in_transaction() && db.rows().contains(row), "not staged");
+        let staged = db.rows().iter().any(|(_, kept)| kept == row);
+        assert!(db.in_transaction() && staged, "not staged");
     }
     db.run(c"COMMIT");
     assert!(!db.in_transaction());
@@ -349,8 +379,9 @@ impl Store {
         (clean, refused.iter().collect())
     }
 
-    /// Every row, read through a new connection that cannot write.
-    fn rows(&self) -> Vec<Row> {
+    /// Every row after its save order, read through a new connection that
+    /// cannot write.
+    fn rows(&self) -> Vec<(i64, Row)> {
         let db = Database::open(&self.file, SQLITE_OPEN_READONLY);
         assert_eq!(db.format(), FORMAT);
         let rows = db.rows();
@@ -417,26 +448,81 @@ fn a_clean_drain_leaves_the_last_values_of_each_scope_route_and_path() {
         };
         let (startup, live) = (Route::Startup, Route::Live);
         let mut rows = [
-            row(1, startup, r"C:\App\Tool.exe", 7, Some("1.0")),
-            row(1, live, r"C:\App\Tool.exe", 7, Some("2.0 \u{1f600}")),
-            row(1, live, r"C:\App\tool.exe", 0, None),
-            row(1, live, "C:\\e\u{301}\\\u{1f600}.exe", u64::MAX, None),
-            row(1, live, "C:\\\u{e9}\\\u{1f600}.exe", u64::MAX, None),
-            row(2, live, r"C:\App\Tool.exe", 0, Some("3.0")),
+            (1, row(1, startup, r"C:\App\Tool.exe", 7, Some("1.0"))),
+            (
+                2,
+                row(1, live, r"C:\App\Tool.exe", 7, Some("2.0 \u{1f600}")),
+            ),
+            (3, row(1, live, r"C:\App\tool.exe", 0, None)),
+            (
+                4,
+                row(1, live, "C:\\e\u{301}\\\u{1f600}.exe", u64::MAX, None),
+            ),
+            (5, row(1, live, "C:\\\u{e9}\\\u{1f600}.exe", u64::MAX, None)),
+            (6, row(2, live, r"C:\App\Tool.exe", 0, Some("3.0"))),
         ];
         assert_eq!(store.rows(), rows);
 
         // Another size and no version, for one key among similar ones.
         let last = [bare(r"C:\App\Tool.exe")];
         assert_eq!(store.deliver(1, &[UPSERT], &last), (true, vec![]));
-        rows[1] = row(1, live, r"C:\App\Tool.exe", u64::MAX, None);
+        rows[1] = (7, row(1, live, r"C:\App\Tool.exe", u64::MAX, None));
         assert_eq!(store.rows(), rows);
         store.remove();
     });
 }
 
 #[test]
-fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows() {
+fn the_last_save_of_a_path_is_known_across_routes_after_a_clean_reopen() {
+    bounded(|| {
+        let store = Store::new("store-order");
+        let path = r"C:\App\Tool.exe";
+        // The startup record, then the live one.
+        let seen = [
+            Inspected {
+                route: Route::Startup,
+                file_version: Some("1.0"),
+                ..bare(path)
+            },
+            Inspected {
+                file_version: Some("2.0"),
+                ..bare(path)
+            },
+        ];
+        assert_eq!(store.deliver(1, &[UPSERT], &seen), (true, vec![]));
+        let rows = store.rows();
+        let expected = [(1, Row::of(1, &seen[0])), (2, Row::of(1, &seen[1]))];
+        assert_eq!(rows, expected);
+        assert_eq!(last_known(&rows, 1, path), Some(&Row::of(1, &seen[1])));
+
+        // The same startup record again, which only its order can put last.
+        assert_eq!(store.deliver(1, &[UPSERT], &seen[..1]), (true, vec![]));
+        // Later saves of a path that differs in case, and in another scope.
+        let case = [Inspected {
+            file_version: Some("8.0"),
+            ..bare(r"C:\App\tool.exe")
+        }];
+        let other = [Inspected {
+            file_version: Some("9.0"),
+            ..bare(path)
+        }];
+        assert_eq!(store.deliver(1, &[UPSERT], &case), (true, vec![]));
+        assert_eq!(store.deliver(2, &[UPSERT], &other), (true, vec![]));
+        let rows = store.rows();
+        let expected = [
+            (3, Row::of(1, &seen[0])),
+            (2, Row::of(1, &seen[1])),
+            (4, Row::of(1, &case[0])),
+            (5, Row::of(2, &other[0])),
+        ];
+        assert_eq!(rows, expected);
+        assert_eq!(last_known(&rows, 1, path), Some(&Row::of(1, &seen[0])));
+        store.remove();
+    });
+}
+
+#[test]
+fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows_and_order() {
     bounded(|| {
         let store = Store::new("store-failed");
         let small = sized(7);
@@ -447,7 +533,8 @@ fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows() {
         };
         let earlier = [old, bare(r"C:\App\b.exe")];
         assert_eq!(store.deliver(1, &[UPSERT], &earlier), (true, vec![]));
-        let rows = earlier.each_ref().map(|seen| Row::of(1, seen));
+        let [a, b] = earlier.each_ref().map(|seen| Row::of(1, seen));
+        let mut rows = [(1, a), (2, b)];
         assert_eq!(store.rows(), rows);
 
         // The first write replaces the row, and the second repeats its key.
@@ -463,6 +550,11 @@ fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows() {
         let outcome = store.deliver(1, &[UPSERT, INSERT], &new);
         assert_eq!(outcome, (false, vec![refusal]));
         assert_eq!(store.rows(), rows);
+
+        // The next save takes the number that the failed one gave back.
+        assert_eq!(store.deliver(1, &[UPSERT], &new), (true, vec![]));
+        rows[0] = (3, Row::of(1, &new[0]));
+        assert_eq!(store.rows(), rows);
         store.remove();
     });
 }
@@ -471,14 +563,14 @@ fn a_write_that_fails_after_a_staged_one_leaves_the_earlier_rows() {
 fn a_database_of_another_format_is_refused_unchanged() {
     bounded(|| {
         let store = Store::new("store-format");
-        // The table still fits, so only the check keeps the sink from writing.
+        // The tables still fit, so only the check keeps the sink from writing.
         let db = Database::open(&store.file, SQLITE_OPEN_READWRITE);
-        db.run(c"PRAGMA user_version = 2");
+        db.run(c"PRAGMA user_version = 1");
         db.close();
         let read = || fs::read(store.folder.path(Store::NAME)).unwrap();
         let before = read();
         let outcome = store.deliver(1, &[UPSERT], &[bare(r"C:\App\a.exe")]);
-        assert_eq!(outcome, (false, vec![Refusal::Format(2)]));
+        assert_eq!(outcome, (false, vec![Refusal::Format(1)]));
         assert!(read() == before, "changed");
         store.remove();
     });
