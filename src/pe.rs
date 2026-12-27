@@ -15,9 +15,10 @@ use std::{
 #[cfg(test)]
 pub(crate) mod classifier;
 
-/// The generated control the test-only listed-file reader inspects.
+/// The generated control the test-only listed-file reader inspects, and the
+/// numbers that the build script embeds.
 #[cfg(test)]
-pub(crate) use tests::listed_fixture;
+pub(crate) use tests::{listed_fixture, package_numbers};
 
 /// Largest accepted offset of the PE header. It permits a seek, not a read.
 const MAX_PE_OFFSET: u32 = 1 << 20;
@@ -46,7 +47,7 @@ const LANG_EN_US: u32 = 1033;
 const HIGH_BIT: u32 = 1 << 31;
 const FIXED_SIZE: usize = 52;
 const FIXED_SIGNATURE: u32 = 0xfeef_04bd;
-/// The four text fields, in the order of `Version`.
+/// The four text fields, in the order `parse` returns them.
 const FIELDS: [&str; 4] = [
     "ProductName",
     "CompanyName",
@@ -68,6 +69,14 @@ pub enum Fault {
     Ended,
 }
 
+/// The version numbers of a fixed file info, each in dotted order. All zero is
+/// a value like any other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedVersions {
+    pub file: [u16; 4],
+    pub product: [u16; 4],
+}
+
 /// Embedded version details; `None` where absent.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Version {
@@ -75,6 +84,9 @@ pub struct Version {
     pub company: Option<String>,
     pub product_version: Option<String>,
     pub file_version: Option<String>,
+    /// Kept beside the version texts, which can differ from it. Each of them
+    /// falls back to it when the file has no such text.
+    pub fixed: Option<FixedVersions>,
 }
 
 /// What was read of an image.
@@ -551,12 +563,14 @@ fn parse(block: &[u8]) -> Step<Version> {
     let fixed = match need(block.get(root.value))? {
         // Only a declared empty value is absent, not a length the node lacks.
         [] if root.declared == 0 => None,
-        fixed
-            if root.binary
-                && fixed.len() == FIXED_SIZE
-                && le32(fixed, 0) == Some(FIXED_SIGNATURE) =>
+        info if root.binary
+            && info.len() == FIXED_SIZE
+            && le32(info, 0) == Some(FIXED_SIGNATURE) =>
         {
-            Some(fixed)
+            Some(FixedVersions {
+                file: need(components(info, 8))?,
+                product: need(components(info, 16))?,
+            })
         }
         _ => return incomplete(),
     };
@@ -644,13 +658,12 @@ fn parse(block: &[u8]) -> Step<Version> {
         *found = lookup(block, &chosen, field)?;
     }
     let [product, company, product_version, file_version] = text;
-    let fixed_version =
-        |at| fixed.and_then(|fixed| Some(dotted(le32(fixed, at)?, le32(fixed, at + 4)?)));
     Ok(Version {
         product,
         company,
-        product_version: product_version.or_else(|| fixed_version(16)),
-        file_version: file_version.or_else(|| fixed_version(8)),
+        product_version: product_version.or_else(|| fixed.map(|fixed| dotted(fixed.product))),
+        file_version: file_version.or_else(|| fixed.map(|fixed| dotted(fixed.file))),
+        fixed,
     })
 }
 
@@ -696,14 +709,20 @@ fn lookup(block: &[u8], tables: &[&Table], field: usize) -> Step<Option<String>>
     Ok(None)
 }
 
-fn dotted(high: u32, low: u32) -> String {
-    format!(
-        "{}.{}.{}.{}",
-        high >> 16,
-        high & 0xffff,
-        low >> 16,
-        low & 0xffff
-    )
+/// Reads a version number stored as its more significant DWORD, then the other,
+/// each with the earlier component in its high word.
+fn components(info: &[u8], at: usize) -> Option<[u16; 4]> {
+    let (high, low) = (le32(info, at)?, le32(info, at.checked_add(4)?)?);
+    Some([
+        (high >> 16) as u16,
+        high as u16,
+        (low >> 16) as u16,
+        low as u16,
+    ])
+}
+
+fn dotted([a, b, c, d]: [u16; 4]) -> String {
+    format!("{a}.{b}.{c}.{d}")
 }
 
 /// Trims, removes control characters and bounds untrusted resource text.
@@ -883,13 +902,41 @@ mod tests {
         )
     }
 
-    /// A fixed file info with file version 1.2.3.4 and product version 5.6.7.8.
-    fn fixed() -> Vec<u8> {
-        [FIXED_SIGNATURE, 0x10000, 0x10002, 0x30004, 0x50006, 0x70008]
+    /// A fixed file info with the file, then the product version, as the two
+    /// DWORDs each is stored in.
+    fn fixed_of([file_high, file_low, product_high, product_low]: [u32; 4]) -> Vec<u8> {
+        [FIXED_SIGNATURE, 0x10000]
             .into_iter()
+            .chain([file_high, file_low, product_high, product_low])
             .chain([0; 7])
             .flat_map(u32::to_le_bytes)
             .collect()
+    }
+
+    /// A fixed file info with file version 1.2.3.4 and product version 5.6.7.8.
+    fn fixed() -> Vec<u8> {
+        fixed_of([0x10002, 0x30004, 0x50006, 0x70008])
+    }
+
+    /// What `fixed` holds.
+    const FIXED: FixedVersions = FixedVersions {
+        file: [1, 2, 3, 4],
+        product: [5, 6, 7, 8],
+    };
+
+    /// The fixed versions that the build script gives the package's binary.
+    pub(crate) fn package_numbers() -> FixedVersions {
+        let part = |text: &str| text.parse().unwrap();
+        let version = [
+            part(env!("CARGO_PKG_VERSION_MAJOR")),
+            part(env!("CARGO_PKG_VERSION_MINOR")),
+            part(env!("CARGO_PKG_VERSION_PATCH")),
+            0,
+        ];
+        FixedVersions {
+            file: version,
+            product: version,
+        }
     }
 
     fn info(fixed: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
@@ -946,6 +993,7 @@ mod tests {
             .version
     }
 
+    /// A version with the given texts, blank where absent, and no fixed info.
     fn details(fields: [&str; 4]) -> Version {
         let text = |s: &str| (!s.is_empty()).then(|| s.to_owned());
         Version {
@@ -953,12 +1001,17 @@ mod tests {
             company: text(fields[1]),
             product_version: text(fields[2]),
             file_version: text(fields[3]),
+            fixed: None,
         }
     }
 
     #[test]
     fn reads_versioned_pe32_pe32_plus_and_arm64_images() {
-        let expected = details(["Contoso Tool", "Contoso", "1.2", "1.2.3.4 (release)"]);
+        // The fixed versions are kept although both have text that differs.
+        let expected = Version {
+            fixed: Some(FIXED),
+            ..details(["Contoso Tool", "Contoso", "1.2", "1.2.3.4 (release)"])
+        };
         let rsrc = versions(&[(1033, typical())]);
         for (machine, wide) in [
             (0x14c, false),
@@ -998,9 +1051,36 @@ mod tests {
 
     #[test]
     fn falls_back_to_fixed_versions() {
+        let expect = |fixed, texts| {
+            Some(Version {
+                fixed: Some(fixed),
+                ..details(texts)
+            })
+        };
         assert_eq!(
             version_of(info(&fixed(), &[])),
-            Some(details(["", "", "5.6.7.8", "1.2.3.4"]))
+            expect(FIXED, ["", "", "5.6.7.8", "1.2.3.4"])
+        );
+        // Components use all their bits, the high word of each DWORD first.
+        let high = fixed_of([0x8001_0002, 0x0003_ffff, 0xfffe_8000, 0x7fff_0000]);
+        assert_eq!(
+            version_of(info(&high, &[])),
+            expect(
+                FixedVersions {
+                    file: [32769, 2, 3, 65535],
+                    product: [65534, 32768, 32767, 0],
+                },
+                ["", "", "65534.32768.32767.0", "32769.2.3.65535"]
+            )
+        );
+        // Zeros are a version, unlike a missing fixed value.
+        let zero = FixedVersions {
+            file: [0; 4],
+            product: [0; 4],
+        };
+        assert_eq!(
+            version_of(info(&fixed_of([0; 4]), &[])),
+            expect(zero, ["", "", "0.0.0.0", "0.0.0.0"])
         );
         // Text wins over the fixed numbers, and blank text falls back to them.
         let block = info(
@@ -1010,7 +1090,7 @@ mod tests {
                 &[("FileVersion", " \t "), ("ProductVersion", "9")],
             )])],
         );
-        assert_eq!(version_of(block), Some(details(["", "", "9", "1.2.3.4"])));
+        assert_eq!(version_of(block), expect(FIXED, ["", "", "9", "1.2.3.4"]));
         // A fixed value with a wrong signature or size is malformed.
         let mut wrong = fixed();
         wrong[0] ^= 1;
@@ -1711,7 +1791,10 @@ mod tests {
         let version = env!("CARGO_PKG_VERSION");
         assert_eq!(
             image.version,
-            Some(details(["Stillwatch", "", version, version]))
+            Some(Version {
+                fixed: Some(package_numbers()),
+                ..details(["Stillwatch", "", version, version])
+            })
         );
     }
 

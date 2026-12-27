@@ -529,7 +529,8 @@ fn status_reason(status: NTSTATUS, op: Op) -> Reason {
     }
 }
 
-/// Image details printed for a process start. `None` means missing or unreadable.
+/// Image details for a process start, all but `fixed` printed. `None` means
+/// missing or unreadable.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Metadata {
     pub arch: Option<String>,
@@ -537,6 +538,7 @@ pub struct Metadata {
     pub company: Option<String>,
     pub product_version: Option<String>,
     pub file_version: Option<String>,
+    pub fixed: Option<pe::FixedVersions>,
 }
 
 fn machine_name(machine: u16) -> String {
@@ -678,6 +680,7 @@ fn observe<F: Read + Seek>(
         company,
         product_version,
         file_version,
+        fixed,
     } = image.version.unwrap_or_default();
     Ok(Observation {
         stamp: before,
@@ -687,6 +690,7 @@ fn observe<F: Read + Seek>(
             company,
             product_version,
             file_version,
+            fixed,
         },
         incomplete,
     })
@@ -2182,6 +2186,7 @@ mod tests {
         let version = Some(env!("CARGO_PKG_VERSION"));
         assert_eq!(metadata.product_version.as_deref(), version);
         assert_eq!(metadata.file_version.as_deref(), version);
+        assert_eq!(metadata.fixed, Some(pe::package_numbers()));
     }
 
     /// A path in a temp folder this test process created and alone owns, so

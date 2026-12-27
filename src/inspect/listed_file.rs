@@ -388,6 +388,10 @@ mod tests {
             company: Some("Contoso".into()),
             product_version: Some("1.2".into()),
             file_version: Some("1.2.3.4 (release)".into()),
+            fixed: Some(pe::FixedVersions {
+                file: [1, 2, 3, 4],
+                product: [5, 6, 7, 8],
+            }),
         })
     }
 

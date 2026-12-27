@@ -54,6 +54,7 @@ use inspect::{
     Change, Failure, FileFacts, Found, Inspector, Launch, Metadata, Mode, Reason, Scope, Sighting,
 };
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
+use pe::FixedVersions;
 use permissions::{Permissions, Replacement};
 use std::{
     borrow::Cow,
@@ -252,13 +253,16 @@ struct Inspected<'a> {
     path: &'a str,
     facts: &'a FileFacts,
     arch: Option<&'a str>,
-    /// The version details could not be read completely, so both names and both
-    /// versions are `None`. If false, one that is `None` is missing from the file.
+    /// The version details could not be read completely, so both names, both
+    /// versions and `fixed` are `None`. If false, one that is `None` is missing
+    /// from the file.
     incomplete: bool,
     product: Option<&'a str>,
     company: Option<&'a str>,
     file_version: Option<&'a str>,
     product_version: Option<&'a str>,
+    /// The numeric versions, whatever the two texts say.
+    fixed: Option<FixedVersions>,
 }
 
 /// Prints a process if its executable is new or changed, or in paths-only
@@ -367,6 +371,7 @@ fn deliver_observed<C: Cleanup>(
             company: metadata.company.as_deref(),
             file_version: metadata.file_version.as_deref(),
             product_version: metadata.product_version.as_deref(),
+            fixed: metadata.fixed,
         });
         if missed != was_missed {
             INSPECTOR.with_borrow_mut(|slot| {
@@ -417,6 +422,8 @@ fn row(pid: u32, sighting: &Sighting) -> String {
                 company,
                 product_version,
                 file_version,
+                // Not printed.
+                fixed: _,
             },
         change,
         permissions,
@@ -1361,14 +1368,22 @@ mod tests {
         Some("1.2"),
     ];
 
-    /// Reports `path`, a new or changed x64 file with the given completeness
-    /// and texts, in the order of `LISTED`. Returns the facts offered, which must
-    /// match the file on disk, and the row.
+    /// The fixed versions that `listed_fixture` claims, which its texts differ
+    /// from.
+    const LISTED_FIXED: FixedVersions = FixedVersions {
+        file: [1, 2, 3, 4],
+        product: [5, 6, 7, 8],
+    };
+
+    /// Reports `path`, a new or changed x64 file with the given completeness,
+    /// texts, in the order of `LISTED`, and fixed versions. Returns the facts
+    /// offered, which must match the file on disk, and the row.
     fn offered(
         route: Route,
         path: &str,
         incomplete: bool,
         [product, company, file_version, product_version]: [Option<&str>; 4],
+        fixed: Option<FixedVersions>,
     ) -> (FileFacts, String) {
         let lifecycle = Lifecycle::new(NoEtw);
         let mut out = Vec::new();
@@ -1384,6 +1399,7 @@ mod tests {
                 company,
                 file_version,
                 product_version,
+                fixed,
             };
             assert_eq!(seen, expected);
             offer = Some(*seen.facts);
@@ -1419,7 +1435,7 @@ mod tests {
             let path = file.to_str().unwrap();
             let checks = CHECKS.get();
             std::fs::write(&file, incomplete(0)).unwrap();
-            let (listed, _) = offered(Route::Startup, path, true, [None; 4]);
+            let (listed, _) = offered(Route::Startup, path, true, [None; 4], None);
             // The same file started again adds nothing.
             let mut out = Vec::new();
             assert!(!unoffered(&Lifecycle::new(NoEtw), &mut out, path));
@@ -1427,7 +1443,7 @@ mod tests {
             // Rewritten in place, it is the same file with new evidence.
             let image = listed_fixture();
             std::fs::write(&file, &image).unwrap();
-            let (started, _) = offered(Route::Live, path, false, LISTED);
+            let (started, _) = offered(Route::Live, path, false, LISTED, Some(LISTED_FIXED));
             assert_ne!(started.size, listed.size);
             assert_eq!(started.size, image.len() as u64);
             assert_eq!(started.file, listed.file);
@@ -1445,7 +1461,7 @@ mod tests {
             let file = folder.path("TOOL\u{2028}\u{202e}A.Exe");
             std::fs::write(&file, listed_fixture()).unwrap();
             let asked = file.to_str().unwrap();
-            let (_, row) = offered(Route::Live, asked, false, LISTED);
+            let (_, row) = offered(Route::Live, asked, false, LISTED, Some(LISTED_FIXED));
             assert!(row.contains(asked));
 
             // Without its resource directory, an image has no names or
@@ -1456,7 +1472,7 @@ mod tests {
             let file = folder.path("none.exe");
             std::fs::write(&file, unversioned).unwrap();
             let path = file.to_str().unwrap();
-            offered(Route::Startup, path, false, [None; 4]);
+            offered(Route::Startup, path, false, [None; 4], None);
         });
     }
 
@@ -1637,7 +1653,8 @@ mod tests {
             // Whether that is one row for a changed file.
             let changed = |out: String| out.contains("\tchanged ") && out.lines().count() == 1;
             // What the sink must get for the file as it is now, which a new
-            // inspector reads independently. Complete ones claim both names.
+            // inspector reads independently. Complete ones claim both names and
+            // the fixed versions.
             let expect = |route, path: &str| {
                 let found = Inspector::new(Mode::Full).lookup_with_facts(path, false);
                 let Ok(Some(Found::Report {
@@ -1658,6 +1675,7 @@ mod tests {
                     company,
                     file_version: launch.metadata.file_version.as_deref(),
                     product_version: launch.metadata.product_version.as_deref(),
+                    fixed: (!launch.incomplete).then_some(LISTED_FIXED),
                 })
             };
             let (mut worker, gate, sunk) = gated(|| Ok(()));
@@ -1721,8 +1739,8 @@ mod tests {
             assert_eq!(sight(&mut worker, Route::Live, &path), "");
             assert!(worker.has_room());
 
-            // A complete one that stays as it was is offered with both names,
-            // again silently and only once.
+            // A complete one that stays as it was is offered with both names and
+            // the fixed versions, again silently and only once.
             assert_eq!(worker.offer(&filler), Offer::Queued);
             image.push(0);
             std::fs::write(&path, &image).unwrap();
@@ -2079,6 +2097,7 @@ mod tests {
                     company: None,
                     product_version: Some("1".into()),
                     file_version: Some("1.0".into()),
+                    fixed: Some(LISTED_FIXED),
                 },
                 change,
                 incomplete: false,
@@ -2124,6 +2143,7 @@ mod tests {
                 company: None,
                 product_version: Some(version.into()),
                 file_version: Some(version.into()),
+                fixed: Some(LISTED_FIXED),
             },
             change,
             incomplete: false,
@@ -2173,6 +2193,7 @@ mod tests {
                 company: None,
                 product_version: None,
                 file_version: None,
+                fixed: None,
             },
             change: Change::New,
             incomplete: true,

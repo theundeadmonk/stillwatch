@@ -25,7 +25,7 @@
 //! and what is still queued is lost if the process ends first, as it can when
 //! its console is closed.
 
-use crate::{Inspected, Route, inspect::FileFacts};
+use crate::{Inspected, Route, inspect::FileFacts, pe::FixedVersions};
 use std::{
     io,
     sync::{
@@ -61,6 +61,7 @@ struct Record {
     company: Option<Box<str>>,
     file_version: Option<Box<str>>,
     product_version: Option<Box<str>>,
+    fixed: Option<FixedVersions>,
 }
 
 impl Record {
@@ -86,7 +87,9 @@ impl Record {
                 && (1..=4 * TEXT_CHARS).contains(&text.len())
                 && text.chars().count() <= TEXT_CHARS
         });
-        (path && arch && texts).then(|| Self {
+        // Any numbers are valid, but only of a complete inspection.
+        let fixed = !seen.incomplete || seen.fixed.is_none();
+        (path && arch && texts && fixed).then(|| Self {
             route: seen.route,
             path: seen.path.into(),
             facts: *seen.facts,
@@ -96,6 +99,7 @@ impl Record {
             company: seen.company.map(Into::into),
             file_version: seen.file_version.map(Into::into),
             product_version: seen.product_version.map(Into::into),
+            fixed: seen.fixed,
         })
     }
 
@@ -110,6 +114,7 @@ impl Record {
             company: self.company.as_deref(),
             file_version: self.file_version.as_deref(),
             product_version: self.product_version.as_deref(),
+            fixed: self.fixed,
         }
     }
 }
@@ -240,6 +245,11 @@ pub mod tests {
         file: None,
     };
 
+    const ZERO: FixedVersions = FixedVersions {
+        file: [0; 4],
+        product: [0; 4],
+    };
+
     /// A valid inspection of `path` without anything optional.
     pub fn bare(path: &str) -> Inspected<'_> {
         Inspected {
@@ -252,6 +262,7 @@ pub mod tests {
             company: None,
             file_version: None,
             product_version: None,
+            fixed: None,
         }
     }
 
@@ -323,6 +334,10 @@ pub mod tests {
                     company: Some("Contoso"),
                     file_version: Some(&text),
                     product_version: Some("1.2 (b)"),
+                    fixed: Some(FixedVersions {
+                        file: [32769, 2, 3, 65535],
+                        product: [65534, 32768, 32767, 0],
+                    }),
                     ..bare(&pairs)
                 },
                 bare("c"),
@@ -340,6 +355,7 @@ pub mod tests {
                 Inspected {
                     product: Some("Contoso Tool"),
                     file_version: Some("1"),
+                    fixed: Some(ZERO),
                     ..bare("C:\\a.EXE")
                 },
             ];
@@ -415,6 +431,12 @@ pub mod tests {
                     ..good
                 });
             }
+            // Even zeros are a claim that an incomplete inspection cannot make.
+            refuse(Inspected {
+                incomplete: true,
+                fixed: Some(ZERO),
+                ..good
+            });
 
             // Nothing was offered after them, and the sink took all it got.
             assert!(worker.lost());
