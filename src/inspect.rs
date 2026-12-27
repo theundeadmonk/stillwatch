@@ -901,8 +901,8 @@ fn record_usn(bytes: &[u8]) -> Option<i64> {
 struct Seen {
     stamp: Stamp,
     file_version: Option<String>,
-    /// An offer of this version was refused for lack of room, so a later
-    /// sighting may read the file again. Never set without a worker.
+    /// An offer of this version was refused for lack of room, which is a reason
+    /// to read the file again at a later sighting. Never set without a worker.
     missed: bool,
 }
 
@@ -918,7 +918,7 @@ impl Inventory {
     /// an unchanged repeat. The `probe` stamp decides whether to inspect;
     /// what is compared and recorded is the stamp of the file inspected.
     /// `check`'s inspection fails unless that stamp equals `probe`, which
-    /// missed, so the silent match below is only a defensive check of
+    /// missed, so the silent match on it is only a defensive check of
     /// whatever `inspect` returns. When the file cannot be inspected,
     /// returns why without recording anything, so a passing failure never
     /// resets the path and a later sighting tries again. Once full, tracked
@@ -930,11 +930,31 @@ impl Inventory {
         probe: Stamp,
         inspect: impl FnOnce() -> Result<Observation, Reason>,
     ) -> Result<Option<(Observation, Change)>, Reason> {
+        let found = self.record_or_retry(path, probe, |_| false, inspect)?;
+        // Without a retry there is always a change.
+        Ok(found.and_then(|(found, change)| Some((found, change?))))
+    }
+
+    /// Like `record`, but also inspects an unchanged repeat if `retry`, given
+    /// whether its version was missed, asks for it. That has no `Change`,
+    /// records nothing and leaves the version as missed as it was. If its
+    /// inspection fails, it is a silent repeat.
+    fn record_or_retry(
+        &mut self,
+        path: &str,
+        probe: Stamp,
+        retry: impl FnOnce(bool) -> bool,
+        inspect: impl FnOnce() -> Result<Observation, Reason>,
+    ) -> Result<Option<(Observation, Option<Change>)>, Reason> {
         let key = key(path);
-        let known = self.seen.get(&key).map(|seen| seen.stamp);
-        if known == Some(probe) {
-            return Ok(None);
+        let known = self.seen.get(&key);
+        if let Some(seen) = known.filter(|seen| seen.stamp == probe) {
+            if !retry(seen.missed) {
+                return Ok(None);
+            }
+            return Ok(inspect().ok().map(|found| (found, None)));
         }
+        let known = known.map(|seen| seen.stamp);
         let found = inspect()?;
         let tracked = match known {
             // Defensive: not reached through `check`.
@@ -943,7 +963,7 @@ impl Inventory {
             None => self.seen.len() < MAX_INVENTORY,
         };
         if !tracked {
-            return Ok(Some((found, Change::Uncached)));
+            return Ok(Some((found, Some(Change::Uncached))));
         }
         let seen = Seen {
             stamp: found.stamp,
@@ -957,25 +977,7 @@ impl Inventory {
             },
             None => Change::New,
         };
-        Ok(Some((found, change)))
-    }
-
-    /// Like `record`, but if `retry` also inspects an unchanged repeat whose
-    /// version was missed. That has no `Change`, records nothing and leaves the
-    /// version missed. If its inspection fails, it is a silent repeat.
-    fn record_or_retry(
-        &mut self,
-        path: &str,
-        probe: Stamp,
-        retry: bool,
-        inspect: impl FnOnce() -> Result<Observation, Reason>,
-    ) -> Result<Option<(Observation, Option<Change>)>, Reason> {
-        let missed = |seen: &Seen| seen.missed && seen.stamp == probe;
-        if retry && self.seen.get(&key(path)).is_some_and(missed) {
-            return Ok(inspect().ok().map(|found| (found, None)));
-        }
-        let found = self.record(path, probe, inspect)?;
-        Ok(found.map(|(found, change)| (found, Some(change))))
+        Ok(Some((found, Some(change))))
     }
 
     /// Notes whether the version recorded at `path` was missed. Does nothing
@@ -1044,6 +1046,10 @@ fn warn_full() {
 pub struct Failure {
     pub path: String,
     pub reason: Reason,
+    /// A full-mode inspection of the file at `path` was tried, even if it got no
+    /// further than a folder on the way. Never set for a name or drive mapping
+    /// that was refused, or in another mode.
+    pub attempted: bool,
 }
 
 /// How a session handles local image names, chosen once at startup.
@@ -1100,7 +1106,7 @@ pub enum Found {
         facts: Option<FileFacts>,
     },
     /// An unchanged file, already reported, that was read again only because
-    /// the offer of this version was refused. Only in full mode, if asked for.
+    /// the caller asked for it. Only in full mode.
     Retry {
         path: String,
         metadata: Metadata,
@@ -1144,12 +1150,13 @@ impl Inspector {
     /// image name could not be checked. Every mode applies the same name and
     /// drive checks; only paths-only mode then opens nothing on the path.
     ///
-    /// If `retry`, full mode also reads an unchanged repeat again if it was
-    /// noted as missed.
+    /// Full mode also reads an unchanged repeat again if `retry` asks for it,
+    /// given its resolved path and whether it was noted as missed. Nothing else
+    /// is put to `retry`, which must not use this inspector.
     pub fn lookup_with_facts(
         &mut self,
         native: &str,
-        retry: bool,
+        retry: impl FnOnce(&str, bool) -> bool,
     ) -> Result<Option<Found>, Failure> {
         let mut resolved = self.devices.resolve(native);
         // A newly mounted volume is picked up on a miss, and a moved one on a
@@ -1168,6 +1175,7 @@ impl Inspector {
                 return Err(Failure {
                     path,
                     reason: Reason::UnsafePath,
+                    attempted: false,
                 });
             }
             Resolved::Local(target) => target,
@@ -1179,6 +1187,7 @@ impl Inspector {
             return Err(Failure {
                 path: target.path,
                 reason: Reason::UnsafePath,
+                attempted: false,
             });
         }
         let (inventory, assess) = match &mut self.tracking {
@@ -1208,7 +1217,13 @@ impl Inspector {
         ) = match checked {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
-            Err(reason) => return Err(Failure { path, reason }),
+            Err(reason) => {
+                return Err(Failure {
+                    path,
+                    reason,
+                    attempted: assess == Assess::Off,
+                });
+            }
         };
         let Some(change) = change else {
             return Ok(Some(Found::Retry {
@@ -1235,8 +1250,8 @@ impl Inspector {
     }
 
     /// Notes whether the version recorded at `path`, as a lookup returned it,
-    /// was missed, so that a lookup with `retry` reads it again. A newer
-    /// version starts out not missed.
+    /// was missed, which a later lookup tells its `retry`. A newer version
+    /// starts out not missed.
     pub fn set_missed(&mut self, path: &str, missed: bool) {
         if let Tracking::Full { inventory, .. } = &mut self.tracking {
             inventory.set_missed(path, missed);
@@ -1246,7 +1261,7 @@ impl Inspector {
     /// `lookup_with_facts` for tests that only need the sighting.
     #[cfg(test)]
     pub fn lookup(&mut self, native: &str) -> Result<Option<Sighting>, Failure> {
-        let found = self.lookup_with_facts(native, false)?;
+        let found = self.lookup_with_facts(native, |_, _| false)?;
         Ok(found.map(|found| match found {
             Found::Report { sighting, .. } => sighting,
             Found::Retry { .. } => unreachable!("not asked for"),
@@ -1276,13 +1291,13 @@ type Checked = (
 /// to the last stamp, happens with cloud placeholders exposed, and the
 /// thread's mode is restored before returning.
 ///
-/// If `retry` and no permissions are assessed, an unchanged file whose version
-/// was missed is inspected again in the same way, recording nothing.
+/// If no permissions are assessed, an unchanged file that `retry` asks for is
+/// inspected again in the same way, recording nothing.
 fn check(
     target: &Target,
     inventory: &mut Inventory,
     assess: Assess,
-    retry: bool,
+    retry: impl FnOnce(&str, bool) -> bool,
 ) -> Result<Option<Checked>, Reason> {
     #[cfg(test)]
     CHECKS.set(CHECKS.get() + 1);
@@ -1291,8 +1306,10 @@ fn check(
     let name = target.file_name();
     if assess == Assess::Off {
         let probe = parent.probe(name)?;
-        let found = inventory
-            .record_or_retry(&target.path, probe, retry, || parent.inspect(name, probe))?;
+        let path = &target.path;
+        let retry = |missed| retry(path, missed);
+        let found =
+            inventory.record_or_retry(path, probe, retry, || parent.inspect(name, probe))?;
         return Ok(found.map(|(found, change)| (found, change, None, None)));
     }
     // The probe handle stays open until its stamp misses the inventory, so
@@ -1684,6 +1701,7 @@ mod tests {
         let refused = Err(Failure {
             path: name.into(),
             reason: Reason::UnsafePath,
+            attempted: true,
         });
         assert_eq!(inspector.lookup(name), refused);
         assert_eq!(probe(name), Err(Reason::UnsafePath));
@@ -1719,6 +1737,7 @@ mod tests {
                         Err(Failure {
                             path: name.into(),
                             reason: Reason::UnsafePath,
+                            attempted: true,
                         })
                     );
                     std::fs::remove_dir(&link).unwrap();
@@ -1784,6 +1803,7 @@ mod tests {
             Err(Failure {
                 path: path.into(),
                 reason: Reason::UnsafePath,
+                attempted: false,
             })
         };
         assert_eq!(inspector.lookup(&path), refused(&path));
@@ -1834,6 +1854,7 @@ mod tests {
                 Err(Failure {
                     path: moved.clone(),
                     reason: Reason::UnsafePath,
+                    attempted: false,
                 })
             );
             assert!(inspector.stale);
@@ -2694,6 +2715,7 @@ mod tests {
             panic!("read")
         }
         let [v1, v2, v3] = [1, 2, 3].map(stamp);
+        let if_missed = |missed| missed;
         let mut inventory = Inventory::default();
         // A path that is not tracked has nothing to note.
         inventory.set_missed("a", true);
@@ -2702,35 +2724,58 @@ mod tests {
             .record("a", v1, || checked(v1, version("1")))
             .unwrap();
         // Room alone is no reason to read, and neither is a miss alone.
-        assert_eq!(inventory.record_or_retry("a", v1, true, never), Ok(None));
+        assert_eq!(
+            inventory.record_or_retry("a", v1, if_missed, never),
+            Ok(None)
+        );
         inventory.set_missed("A", true);
-        assert_eq!(inventory.record_or_retry("a", v1, false, never), Ok(None));
+        assert_eq!(
+            inventory.record_or_retry("a", v1, |_| false, never),
+            Ok(None)
+        );
         // Both are, in any case and after a failure, until this is noted.
         let failed = || Err(Reason::InUse);
-        assert_eq!(inventory.record_or_retry("a", v1, true, failed), Ok(None));
+        assert_eq!(
+            inventory.record_or_retry("a", v1, if_missed, failed),
+            Ok(None)
+        );
         for path in ["a", "A"] {
-            let found = inventory.record_or_retry(path, v1, true, || checked(v1, version("again")));
+            let found =
+                inventory.record_or_retry(path, v1, if_missed, || checked(v1, version("again")));
             let again = checked(v1, version("again")).unwrap();
             assert_eq!(found, Ok(Some((again, None))));
         }
         inventory.set_missed("a", false);
-        assert_eq!(inventory.record_or_retry("a", v1, true, never), Ok(None));
+        assert_eq!(
+            inventory.record_or_retry("a", v1, if_missed, never),
+            Ok(None)
+        );
+
+        // The caller may also ask for one that was not missed, but is not asked
+        // about any other. Reading it does not make it missed.
+        let again = checked(v1, version("again")).unwrap();
+        let found = inventory.record_or_retry("a", v1, |missed| !missed, || Ok(again));
+        assert!(matches!(found, Ok(Some((_, None)))));
+        assert!(!inventory.seen["a"].missed);
 
         // A newer version is an ordinary change from the version recorded, and
         // was not missed itself. Failing to read it stays an error.
         inventory.set_missed("a", true);
         assert_eq!(
-            inventory.record_or_retry("a", v2, true, failed),
+            inventory.record_or_retry("a", v2, |_| unreachable!(), failed),
             Err(Reason::InUse)
         );
         assert!(inventory.seen["a"].missed);
         for (retry, stamp, old, new) in [(true, v2, "1", "2"), (false, v3, "2", "3")] {
             let (_, change) = inventory
-                .record_or_retry("a", stamp, retry, || checked(stamp, version(new)))
+                .record_or_retry("a", stamp, |_| retry, || checked(stamp, version(new)))
                 .unwrap()
                 .unwrap();
             assert_eq!(change, Some(changed(old, new)));
-            assert_eq!(inventory.record_or_retry("a", stamp, true, never), Ok(None));
+            assert_eq!(
+                inventory.record_or_retry("a", stamp, if_missed, never),
+                Ok(None)
+            );
             inventory.set_missed("a", true);
         }
         assert_eq!(inventory.seen.len(), 1);
@@ -3192,7 +3237,8 @@ mod tests {
         let mut inspector = Inspector::new(Mode::Full);
         // Looks up the file, whose launch must carry the facts now on disk.
         let check = |inspector: &mut Inspector| {
-            let found = inspector.lookup_with_facts(name, false).unwrap().unwrap();
+            let found = inspector.lookup_with_facts(name, |_, _| false);
+            let found = found.unwrap().unwrap();
             let Found::Report { sighting, facts } = found else {
                 panic!("not reported");
             };
@@ -3201,7 +3247,7 @@ mod tests {
         };
         std::fs::write(&path, pe(0x8664, 0x80)).unwrap();
         assert_eq!(check(&mut inspector), (0x86, Change::New));
-        assert_eq!(inspector.lookup_with_facts(name, false), Ok(None));
+        assert_eq!(inspector.lookup_with_facts(name, |_, _| false), Ok(None));
         // A changed file has its own facts, not those recorded before.
         std::fs::write(&path, pe(0x8664, 0x100)).unwrap();
         let (size, change) = check(&mut inspector);
@@ -3241,6 +3287,7 @@ mod tests {
             Err(Failure {
                 path: win32.into(),
                 reason,
+                attempted: true,
             })
         };
         // A failed check names the resolved path and is retried next time.
@@ -3312,6 +3359,7 @@ mod tests {
             Err(Failure {
                 path: refused.clone(),
                 reason: Reason::UnsafePath,
+                attempted: false,
             })
         );
         assert_eq!(
@@ -3354,6 +3402,7 @@ mod tests {
             Err(Failure {
                 path: path.into(),
                 reason: Reason::UnsafePath,
+                attempted: false,
             })
         };
         assert_eq!(inspector.lookup(&path), refused(&path));

@@ -1,21 +1,30 @@
-//! Handing copies of inspected files to one other thread, within a bound.
+//! Handing the outcomes of inspections to one other thread, within a bound.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`. The
 //! monitor still inspects and prints as usual, and its observer does nothing.
 //! What takes the files here is a supplied sink. Only the one in `sqlite_store`
 //! stores anything, and that in a temporary database.
 //!
-//! The reporting thread copies each `Inspected` it is lent and never waits for
-//! the sink. The inspector suppresses a file it tracks while that is unchanged,
-//! so it is told of an offer refused for lack of room. A later sighting of the
+//! The reporting thread copies each `Outcome` it is lent and never waits for the
+//! sink. The inspector suppresses a file it tracks while that is unchanged, so it
+//! is told of an inspected file refused for lack of room. A later sighting of the
 //! same version reads the file again if there is room by then, and offers what
-//! that sighting showed. Nothing refused is kept or replayed. Files left uncached
-//! by a full inventory are offered at every sighting anyway. Another sighting may
-//! never come, so one refusal marks the whole session as having a gap, apart from
-//! the queue and for good, and no later success clears it. An offer that is
-//! queued is only pending, and is not made again if the sink then fails. Neither
-//! it nor the absence of a gap says that anything was stored, or that every
-//! process start was seen or inspected.
+//! that sighting showed. Nothing refused is kept or replayed.
+//!
+//! A failed inspection leaves the inspector's record as it was, so a file that
+//! can be read again may look unchanged and be suppressed, with the failure as
+//! the last thing the sink was told. The worker therefore remembers the route and
+//! exact path of each failure, queued or refused for lack of room, and asks for
+//! the file again until an inspection by that route and path is queued. One by
+//! another route or in another case does not count. At most `PENDING` are
+//! remembered, and further ones are refused rather than queued.
+//!
+//! Files left uncached by a full inventory are offered at every sighting anyway.
+//! Another sighting may never come, so one refusal marks the whole session as
+//! having a gap, apart from the queue and for good, and no later success clears
+//! it. An offer that is queued is only pending, and is not made again if the sink
+//! then fails. Neither it nor the absence of a gap says that anything was stored,
+//! or that every process start was seen or inspected.
 //!
 //! To end in order, stop the reports, `close` the worker, then call `finish`
 //! until it gives an answer. None of these waits for the sink, and nothing here
@@ -25,8 +34,9 @@
 //! and what is still queued is lost if the process ends first, as it can when
 //! its console is closed.
 
-use crate::{Inspected, Route, inspect::FileFacts, pe::FixedVersions};
+use crate::{Inspected, Observer, Outcome, Route, inspect::FileFacts, pe::FixedVersions};
 use std::{
+    collections::HashSet,
     io,
     sync::{
         Arc,
@@ -41,6 +51,8 @@ mod sqlite_store;
 
 /// Most records waiting for the sink, besides the one it has.
 const WAITING: usize = 256;
+/// Most failures remembered until their file is inspected, over both routes.
+const PENDING: usize = 256;
 /// Longest path the inspector resolves, in UTF-16 units.
 const PATH_UNITS: usize = 1024;
 /// Longest architecture name, in ASCII bytes.
@@ -48,6 +60,13 @@ const ARCH_BYTES: usize = 7;
 /// Longest cleaned name or version, in Unicode scalar values. The same limit as
 /// `MAX_TEXT` in `pe`.
 const TEXT_CHARS: usize = 256;
+
+/// Whether `path` is one the inspector could have resolved.
+fn valid_path(path: &str) -> bool {
+    // The byte limit follows from the other. Checked first, it bounds the
+    // counting.
+    (1..=3 * PATH_UNITS).contains(&path.len()) && path.encode_utf16().count() <= PATH_UNITS
+}
 
 /// An owned copy of one `Inspected`, each text in an allocation of its exact
 /// length. Not `Debug`, as the text is untrusted.
@@ -67,10 +86,6 @@ struct Record {
 impl Record {
     /// Copies `seen`, or nothing if any part breaks the inspector's limits.
     fn copy(seen: &Inspected<'_>) -> Option<Self> {
-        // The byte limits follow from the others. Checked first, they bound
-        // the counting.
-        let path = (1..=3 * PATH_UNITS).contains(&seen.path.len())
-            && seen.path.encode_utf16().count() <= PATH_UNITS;
         let arch = seen
             .arch
             .is_none_or(|arch| (1..=ARCH_BYTES).contains(&arch.len()) && arch.is_ascii());
@@ -83,13 +98,14 @@ impl Record {
         .into_iter()
         .flatten()
         .all(|text| {
+            // The byte limit is checked first here too.
             !seen.incomplete
                 && (1..=4 * TEXT_CHARS).contains(&text.len())
                 && text.chars().count() <= TEXT_CHARS
         });
         // Any numbers are valid, but only of a complete inspection.
         let fixed = !seen.incomplete || seen.fixed.is_none();
-        (path && arch && texts && fixed).then(|| Self {
+        (valid_path(seen.path) && arch && texts && fixed).then(|| Self {
             route: seen.route,
             path: seen.path.into(),
             facts: *seen.facts,
@@ -119,6 +135,24 @@ impl Record {
     }
 }
 
+/// An owned copy of one `Outcome`.
+enum Item {
+    Inspected(Record),
+    Failed { route: Route, path: Box<str> },
+}
+
+impl Item {
+    fn view(&self) -> Outcome<'_> {
+        match self {
+            Self::Inspected(record) => Outcome::Inspected(record.view()),
+            Self::Failed { route, path } => Outcome::Failed {
+                route: *route,
+                path,
+            },
+        }
+    }
+}
+
 /// What became of one offer. All but `Queued` leave a gap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offer {
@@ -127,16 +161,22 @@ pub enum Offer {
     /// Outside the inspector's limits, and not copied.
     Invalid,
     Full,
+    /// A failure that would be one more than are remembered. Not queued, even if
+    /// there was room, as nothing would ask for the file again.
+    Untracked,
     /// The worker has ended.
     Disconnected,
 }
 
-/// The only way to offer files to one worker thread.
+/// The only way to offer outcomes to one worker thread.
 pub struct Worker {
-    sender: SyncSender<Record>,
+    sender: SyncSender<Item>,
     /// Records queued so far, and those the thread has taken since. Both wrap.
     queued: usize,
     taken: Arc<AtomicUsize>,
+    /// The exact paths whose last inspection by a route failed and was offered,
+    /// with none queued since. Indexed by route, and `PENDING` at most together.
+    pending: [HashSet<Box<str>>; 2],
     draining: Draining,
 }
 
@@ -147,22 +187,23 @@ impl Worker {
     ///
     /// If this fails there is no delivery, and monitoring must go on without.
     pub fn start(
-        mut sink: impl FnMut(Inspected<'_>) -> Result<(), ()> + Send + 'static,
+        mut sink: impl FnMut(Outcome<'_>) -> Result<(), ()> + Send + 'static,
     ) -> io::Result<Self> {
-        let (sender, records) = sync_channel::<Record>(WAITING);
+        let (sender, records) = sync_channel::<Item>(WAITING);
         let taken = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&taken);
         let thread = Builder::new().spawn(move || {
-            records.iter().try_for_each(|record| {
+            records.iter().try_for_each(|item| {
                 // Its place is free before the sink has it.
                 count.fetch_add(1, Ordering::Release);
-                sink(record.view())
+                sink(item.view())
             })
         })?;
         Ok(Self {
             sender,
             queued: 0,
             taken,
+            pending: Default::default(),
             draining: Draining { thread, gap: false },
         })
     }
@@ -179,17 +220,46 @@ impl Worker {
     pub fn offer(&mut self, seen: &Inspected<'_>) -> Offer {
         let offer = match Record::copy(seen) {
             None => Offer::Invalid,
-            Some(record) => match self.sender.try_send(record) {
-                Ok(()) => {
-                    self.queued = self.queued.wrapping_add(1);
-                    Offer::Queued
-                }
-                Err(TrySendError::Full(_)) => Offer::Full,
-                Err(TrySendError::Disconnected(_)) => Offer::Disconnected,
-            },
+            Some(record) => self.send(Item::Inspected(record)),
         };
+        if offer == Offer::Queued {
+            self.pending[seen.route as usize].remove(seen.path);
+        }
         self.draining.gap |= offer != Offer::Queued;
         offer
+    }
+
+    /// Like `offer`, but for a file at `path` that could not be inspected. If it
+    /// is queued or there was no room, `retry` asks for the file from then on.
+    pub fn offer_failed(&mut self, route: Route, path: &str) -> Offer {
+        // Checked first, this bounds the hashing.
+        if !valid_path(path) {
+            self.draining.gap = true;
+            return Offer::Invalid;
+        }
+        let known = self.pending[route as usize].contains(path);
+        let offer = if !known && self.pending.iter().map(HashSet::len).sum::<usize>() >= PENDING {
+            Offer::Untracked
+        } else {
+            let path = path.into();
+            self.send(Item::Failed { route, path })
+        };
+        if !known && matches!(offer, Offer::Queued | Offer::Full) {
+            self.pending[route as usize].insert(path.into());
+        }
+        self.draining.gap |= offer != Offer::Queued;
+        offer
+    }
+
+    fn send(&mut self, item: Item) -> Offer {
+        match self.sender.try_send(item) {
+            Ok(()) => {
+                self.queued = self.queued.wrapping_add(1);
+                Offer::Queued
+            }
+            Err(TrySendError::Full(_)) => Offer::Full,
+            Err(TrySendError::Disconnected(_)) => Offer::Disconnected,
+        }
     }
 
     /// Whether an offer was refused or the worker has ended, which it never
@@ -203,6 +273,21 @@ impl Worker {
     pub fn close(self) -> Draining {
         drop(self.sender);
         self.draining
+    }
+}
+
+/// All of a session's reports must go to the same worker.
+impl Observer for Worker {
+    fn retry(&self, route: Route, path: &str, missed: bool) -> bool {
+        self.has_room() && (missed || self.pending[route as usize].contains(path))
+    }
+
+    fn observe(&mut self, outcome: Outcome<'_>) -> bool {
+        let offer = match outcome {
+            Outcome::Inspected(seen) => self.offer(&seen),
+            Outcome::Failed { route, path } => self.offer_failed(route, path),
+        };
+        offer == Offer::Full
     }
 }
 
@@ -279,15 +364,19 @@ pub mod tests {
         let (gate, held) = channel();
         let (show, sunk) = channel();
         let worker = Worker::start(move |seen| {
-            show.send(snapshot(&seen)).unwrap();
+            let shown = match &seen {
+                Outcome::Inspected(seen) => snapshot(seen),
+                Outcome::Failed { .. } => format!("{seen:?}"),
+            };
+            show.send(shown).unwrap();
             wait(&held);
             end()
         });
         (worker.unwrap(), gate, sunk)
     }
 
-    /// The next record the sink was given.
-    pub fn next(sunk: &Receiver<String>) -> String {
+    /// The next thing the sink showed.
+    pub fn next<T>(sunk: &Receiver<T>) -> T {
         sunk.recv_timeout(PATIENCE).unwrap()
     }
 
@@ -438,6 +527,12 @@ pub mod tests {
                 ..good
             });
 
+            // The paths are no better for a failure, which is not remembered.
+            for path in ["", &"a".repeat(1025)] {
+                assert_eq!(worker.offer_failed(Route::Live, path), Offer::Invalid);
+                assert!(!worker.retry(Route::Live, path, false));
+            }
+
             // Nothing was offered after them, and the sink took all it got.
             assert!(worker.lost());
             assert!(!reap(worker.close()));
@@ -485,6 +580,49 @@ pub mod tests {
     }
 
     #[test]
+    fn a_failure_beyond_those_remembered_is_refused_without_using_room() {
+        bounded(|| {
+            let (mut worker, gate, sunk) = gated(|| Ok(()));
+            // As many failures as are remembered, over both routes.
+            let paths: Vec<_> = (0..=128).map(|n| format!(r"C:\{n}.exe")).collect();
+            for path in &paths[..128] {
+                for route in [Route::Startup, Route::Live] {
+                    assert_eq!(worker.offer_failed(route, path), Offer::Queued);
+                }
+            }
+            // The sink has the first, which leaves one place.
+            next(&sunk);
+            assert!(worker.has_room() && !worker.lost());
+            assert_eq!(
+                worker.offer_failed(Route::Live, &paths[128]),
+                Offer::Untracked
+            );
+            assert!(worker.has_room() && worker.lost());
+            assert!(!worker.retry(Route::Live, &paths[128], false));
+
+            // One that is remembered still gets that place, and stays so without.
+            assert!(worker.retry(Route::Live, &paths[0], false));
+            assert_eq!(worker.offer_failed(Route::Live, &paths[0]), Offer::Queued);
+            assert!(!worker.retry(Route::Live, &paths[0], false));
+            assert_eq!(worker.offer_failed(Route::Live, &paths[0]), Offer::Full);
+
+            // Its inspection makes way for the other, by that route only.
+            gate.send(()).unwrap();
+            next(&sunk);
+            assert_eq!(worker.offer(&bare(&paths[0])), Offer::Queued);
+            assert_eq!(worker.offer_failed(Route::Live, &paths[128]), Offer::Full);
+            drop(gate);
+            until(|| worker.has_room());
+            assert!(worker.retry(Route::Startup, &paths[0], false));
+            assert!(!worker.retry(Route::Live, &paths[0], false));
+            assert!(worker.retry(Route::Live, &paths[128], false));
+            assert!(!reap(worker.close()));
+            // The other 254 failures, the repeated one and the inspection.
+            assert_eq!(sunk.iter().count(), 256);
+        });
+    }
+
+    #[test]
     fn a_failed_or_panicked_sink_gets_nothing_more_and_is_never_clean() {
         bounded(|| {
             let ends: [fn() -> Result<(), ()>; 2] = [|| Err(()), || resume_unwind(Box::new(()))];
@@ -503,6 +641,9 @@ pub mod tests {
                         until(|| worker.lost());
                         assert!(!worker.has_room());
                         assert_eq!(worker.offer(&item), Offer::Disconnected);
+                        let failed = worker.offer_failed(item.route, item.path);
+                        assert_eq!(failed, Offer::Disconnected);
+                        assert!(worker.pending.iter().all(HashSet::is_empty));
                         worker.close()
                     } else {
                         // Every offer was queued, so only the end tells.
