@@ -17,6 +17,13 @@
 //! at that path, not proof that the same file is still there. The worker is told
 //! of a failed check only by its route and path, so its row has no other facts.
 //!
+//! A database has two limits in pages. From the lower one on, the sink refuses
+//! a record whose key has no row yet and goes on, so that the known rows can
+//! still be refreshed. SQLite itself keeps the file from growing past the upper
+//! one, where a write that needs more room fails and ends the worker. As the
+//! worker takes a refused record as handled, its clean end does not say that
+//! every record was saved. Only what the sink shows for each one does.
+//!
 //! The sink opens the database anew for each record, so a handle never leaves
 //! the thread that opened it. Nothing here changes SQLite's process-wide
 //! settings, which tests/sqlite_build.rs checks in a process of its own.
@@ -48,6 +55,10 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_
 
 /// The only `user_version` the sink writes to.
 const FORMAT: i64 = 3;
+/// The page size of every database here, in bytes. SQLite may choose a larger
+/// one by itself, and it is fixed once the first table is made.
+const PAGE: u32 = 4096;
+const SET_PAGE: &CStr = c"PRAGMA page_size = 4096";
 /// Each `_bits` column holds an unsigned value as the signed integer of the same
 /// bits, so none of them sorts by value.
 /// `saved` is the value `counter` had when the row was last written, and
@@ -108,6 +119,24 @@ const SELECT: &CStr = c"SELECT scope, live, path, outcome, size_bits, created_bi
         file_version, product_version, fixed_file_bits, fixed_product_bits
     FROM file ORDER BY scope, live, path";
 
+/// Finds a row by its whole primary key.
+const KNOWN: &CStr = c"SELECT 1 FROM file WHERE scope = ?1 AND live = ?2 AND path = ?3";
+
+/// How large a database may get, in pages of `PAGE` bytes.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// From this size on, only keys that have a row are saved.
+    pause: u32,
+    /// The size that no write may exceed.
+    max: u32,
+}
+
+/// 64 and 128 MiB.
+const LIMITS: Limits = Limits {
+    pause: (64 << 20) / PAGE,
+    max: (128 << 20) / PAGE,
+};
+
 /// An open handle, or the handle that a failed open still has to close.
 struct Database(*mut sqlite3);
 
@@ -131,7 +160,7 @@ impl Database {
         assert_eq!(status, SQLITE_OK, "{sql:?}");
     }
 
-    fn prepare(&self, sql: &'static CStr) -> Statement<'_> {
+    fn prepare(&self, sql: &CStr) -> Statement<'_> {
         let mut statement = null_mut();
         // SAFETY: the connection is open, `sql` is a valid C string, read up
         // to its end, `statement` is a valid out pointer, and SQLite accepts
@@ -143,21 +172,46 @@ impl Database {
         statement
     }
 
-    fn format(&self) -> i64 {
-        let mut statement = self.prepare(c"PRAGMA user_version");
-        assert_eq!(statement.step(), SQLITE_ROW);
-        let format = statement.integer(0);
+    /// The integer in the first row that `sql` gives.
+    fn number(&self, sql: &CStr) -> i64 {
+        let mut statement = self.prepare(sql);
+        assert_eq!(statement.step(), SQLITE_ROW, "{sql:?}");
+        let number = statement.integer(0);
         assert_eq!(statement.finish(), SQLITE_OK);
-        format
+        number
+    }
+
+    fn format(&self) -> i64 {
+        self.number(c"PRAGMA user_version")
+    }
+
+    fn pages(&self) -> i64 {
+        self.number(c"PRAGMA page_count")
+    }
+
+    /// Keeps this connection from growing the file past `max` pages. Fails if
+    /// it is larger already, as SQLite then answers with its size instead.
+    fn limit(&self, max: u32) {
+        assert_eq!(self.number(c"PRAGMA page_size"), i64::from(PAGE));
+        let sql = CString::new(format!("PRAGMA max_page_count = {max}")).unwrap();
+        assert_eq!(self.number(&sql), i64::from(max), "page limit");
+    }
+
+    /// Whether exactly the scope, route and path of `row` have a row.
+    fn knows(&self, row: &Row) -> bool {
+        let mut statement = self.prepare(KNOWN);
+        statement.bind_key(row);
+        let code = statement.step();
+        assert!(matches!(code, SQLITE_ROW | SQLITE_DONE), "find: {code}");
+        assert_eq!(statement.finish(), SQLITE_OK);
+        code == SQLITE_ROW
     }
 
     /// Runs `sql` with the values of `row` and returns the extended result
     /// code, `SQLITE_DONE` if it succeeded.
     fn write(&self, sql: &'static CStr, row: &Row) -> c_int {
         let mut statement = self.prepare(sql);
-        statement.bind_integer(1, row.scope);
-        statement.bind_integer(2, i64::from(row.route == Route::Live));
-        statement.bind_text(3, &row.path);
+        statement.bind_key(row);
         let (outcome, facts, versions) = match &row.check {
             Check::Complete { facts, versions } => ("complete", Some(facts), Some(versions)),
             Check::Partial { facts } => ("partial", Some(facts), None),
@@ -251,6 +305,13 @@ impl Statement<'_> {
             )
         };
         assert_eq!(status, SQLITE_OK, "bind {index}");
+    }
+
+    /// Binds the primary key of `row` to the first three parameters.
+    fn bind_key(&mut self, row: &Row) {
+        self.bind_integer(1, row.scope);
+        self.bind_integer(2, i64::from(row.route == Route::Live));
+        self.bind_text(3, &row.path);
     }
 
     fn step(&mut self) -> c_int {
@@ -484,8 +545,11 @@ fn latest_check<'a>(rows: &'a [Saved], scope: i64, path: &str) -> Option<(Route,
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     Format(i64),
+    /// The key has no row, and the database is too large to take new ones.
+    Paused,
     /// The extended result code of the failed write, and whether a transaction
-    /// was open after it and after the rollback.
+    /// was open after it and after the rollback, which is left out if SQLite
+    /// has already rolled back by itself.
     Write {
         code: c_int,
         open: bool,
@@ -497,19 +561,40 @@ enum Refusal {
 /// order, or changes nothing.
 /// Any other failure panics, so that it cannot pass for a refusal.
 fn commit(file: &CStr, writes: &[&'static CStr], row: &Row) -> Result<(), Refusal> {
+    commit_within(file, LIMITS, writes, row)
+}
+
+/// Like `commit`, for a database with other limits.
+fn commit_within(
+    file: &CStr,
+    limits: Limits,
+    writes: &[&'static CStr],
+    row: &Row,
+) -> Result<(), Refusal> {
     let db = Database::open(file, SQLITE_OPEN_READWRITE);
     let format = db.format();
     if format != FORMAT {
         db.close();
         return Err(Refusal::Format(format));
     }
+    // Not kept in the file, so every connection that writes needs it.
+    db.limit(limits.max);
     db.run(c"BEGIN IMMEDIATE");
+    if db.pages() >= i64::from(limits.pause) && !db.knows(row) {
+        db.run(c"ROLLBACK");
+        assert!(!db.in_transaction());
+        db.close();
+        return Err(Refusal::Paused);
+    }
     db.run(ADVANCE);
     for sql in writes {
         let code = db.write(sql, row);
         if code != SQLITE_DONE {
             let open = db.in_transaction();
-            db.run(c"ROLLBACK");
+            // SQLite may have rolled back already, and fails if told to again.
+            if open {
+                db.run(c"ROLLBACK");
+            }
             let open_after_rollback = db.in_transaction();
             db.close();
             return Err(Refusal::Write {
@@ -532,6 +617,8 @@ fn commit(file: &CStr, writes: &[&'static CStr], row: &Row) -> Result<(), Refusa
 struct Store {
     folder: Fixture,
     file: CString,
+    /// What the workers started here keep to.
+    limits: Limits,
 }
 
 impl Store {
@@ -544,25 +631,34 @@ impl Store {
         File::create_new(&path).unwrap();
         let file = CString::new(path.to_str().unwrap()).unwrap();
         let db = Database::open(&file, SQLITE_OPEN_READWRITE);
+        db.run(SET_PAGE);
         db.run(CREATE);
         db.close();
-        Self { folder, file }
+        Self {
+            folder,
+            file,
+            limits: LIMITS,
+        }
     }
 
     /// Starts a worker for `scope` that shows how each save went once its
-    /// database is closed.
+    /// database is closed. It goes on after a pause, but no other refusal.
     fn start(
         &self,
         scope: i64,
         writes: &'static [&'static CStr],
     ) -> (Worker, Receiver<Result<(), Refusal>>) {
-        let file = self.file.clone();
+        let (file, limits) = (self.file.clone(), self.limits);
         let (show, saves) = channel();
         let worker = Worker::start(move |outcome| {
-            let saved = commit(&file, writes, &Row::new(scope, &outcome));
-            let result = saved.as_ref().map(|_| ()).map_err(|_| ());
+            let saved = commit_within(&file, limits, writes, &Row::new(scope, &outcome));
+            // To the worker this means handled, which is not always saved.
+            let handled = match &saved {
+                Ok(()) | Err(Refusal::Paused) => Ok(()),
+                Err(_) => Err(()),
+            };
             show.send(saved).unwrap();
-            result
+            handled
         });
         (worker.unwrap(), saves)
     }
@@ -590,6 +686,18 @@ impl Store {
         let rows = db.rows();
         db.close();
         rows
+    }
+
+    /// What `sql` gives through a new connection that cannot write.
+    fn number(&self, sql: &CStr) -> i64 {
+        let db = Database::open(&self.file, SQLITE_OPEN_READONLY);
+        let number = db.number(sql);
+        db.close();
+        number
+    }
+
+    fn pages(&self) -> u32 {
+        self.number(c"PRAGMA page_count").try_into().unwrap()
     }
 
     /// Removes the folder, which fails while anything has the file open.
@@ -952,6 +1060,89 @@ fn a_database_of_another_format_is_refused_unchanged() {
         let outcome = store.deliver(1, &[UPSERT], &[bare(r"C:\App\a.exe")]);
         assert_eq!(outcome, (false, vec![Refusal::Format(2)]));
         assert!(read() == before, "changed");
+        store.remove();
+    });
+}
+
+#[test]
+fn a_large_database_refuses_new_keys_and_a_full_one_keeps_its_rows() {
+    bounded(|| {
+        let mut store = Store::new("store-limits");
+        let (a, b) = (r"C:\App\a.exe", r"C:\App\b.exe");
+        assert_eq!(
+            store.deliver(1, &[UPSERT], &[bare(a), bare(b)]),
+            (true, vec![])
+        );
+        let start = store.pages();
+        store.limits.pause = start;
+
+        // The longest versions there can be, which need a page of their own.
+        let text = "\u{1f600}".repeat(256);
+        let grown = |path| Inspected {
+            file_version: Some(&text),
+            product_version: Some(&text),
+            ..bare(path)
+        };
+        let small = |path| Inspected {
+            file_version: Some("1.0"),
+            ..bare(path)
+        };
+        let (mut worker, saves) = store.start(1, &[UPSERT]);
+        // The worker is idle once it has shown the result.
+        let mut save = |item: Inspected<'_>| {
+            assert_eq!(worker.offer(&item), Offer::Queued);
+            (next(&saves), store.pages())
+        };
+        // At the limit, neither another case nor another route is known.
+        assert_eq!(save(small(a)), (Ok(()), start));
+        let paused = || Err(Refusal::Paused);
+        assert_eq!(save(bare(r"C:\App\A.exe")), (paused(), start));
+        let startup = Inspected {
+            route: Route::Startup,
+            ..bare(a)
+        };
+        assert_eq!(save(startup), (paused(), start));
+        // A known one may still grow past the limit.
+        let (saved, full) = save(grown(a));
+        assert_eq!(saved, Ok(()));
+        assert!(full > start, "{full} pages");
+        assert_eq!(save(bare(r"C:\App\c.exe")), (paused(), full));
+        // Clean, though three records were not saved.
+        assert!(!worker.lost());
+        assert!(reap(worker.close()));
+        assert_eq!(saves.iter().count(), 0);
+        // The refused ones took no number.
+        let mut rows = [
+            alone(4, Row::of(1, &grown(a))),
+            alone(2, Row::of(1, &bare(b))),
+        ];
+        assert_eq!(store.rows(), rows);
+
+        // Without a free page, the other key cannot grow within this size.
+        assert_eq!(store.number(c"PRAGMA freelist_count"), 0);
+        store.limits.max = full;
+        let (clean, refusals) = store.deliver(1, &[UPSERT], &[grown(b)]);
+        assert!(!clean);
+        // Whether SQLite rolls back by itself is up to it.
+        assert!(
+            matches!(
+                refusals[..],
+                [Refusal::Write {
+                    code: SQLITE_FULL,
+                    open_after_rollback: false,
+                    ..
+                }]
+            ),
+            "{refusals:?}"
+        );
+        assert_eq!(store.rows(), rows);
+        assert_eq!(store.pages(), full);
+
+        // A new worker still saves what fits, under the next number.
+        assert_eq!(store.deliver(1, &[UPSERT], &[small(b)]), (true, vec![]));
+        rows[1] = alone(5, Row::of(1, &small(b)));
+        assert_eq!(store.rows(), rows);
+        assert_eq!(store.pages(), full);
         store.remove();
     });
 }
