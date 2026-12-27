@@ -2,7 +2,8 @@
 //!
 //! This shows that a worker can store what it takes and that a failed write
 //! ends it with the earlier rows intact. The table is a small fixture, not the
-//! format of any real inventory, and every path and value here is made up.
+//! format of any real inventory, and every value here is made up. The paths are
+//! too, or those of generated files.
 //!
 //! Each row also keeps its place in the order of successful saves. Workers run
 //! one after another here, so that is the order in which records were offered.
@@ -12,8 +13,8 @@
 //! A row holds the last check of its file and, apart from it, the versions of
 //! the last complete one. An incomplete or failed check leaves those as they
 //! were, under the order of the save they came from. They are what was once read
-//! at that path, not proof that the same file is still there. The worker is only
-//! given files that were inspected, so the tests save a failed check themselves.
+//! at that path, not proof that the same file is still there. The worker is told
+//! of a failed check only by its route and path, so its row has no other facts.
 //!
 //! The sink opens the database anew for each record, so a handle never leaves
 //! the thread that opened it. Nothing here changes SQLite's process-wide
@@ -21,20 +22,33 @@
 
 use super::{
     Offer, Worker,
-    tests::{bare, reap},
+    tests::{bare, next, reap},
 };
 use crate::{
-    Inspected, Route, candidates::tests::Fixture, delivery::worker::tests::bounded,
-    inspect::FileFacts, pe::FixedVersions,
+    Inspected, Outcome, Route,
+    candidates::tests::Fixture,
+    delivery::worker::tests::{bounded, wait},
+    inspect::{FileFacts, Inspector, Mode},
+    install,
+    pe::{FixedVersions, listed_fixture},
+    tests::{LISTED, LISTED_FIXED, sight, summary},
 };
 use libsqlite3_sys::*;
 use std::{
     ffi::{CStr, CString, c_int},
     fs::{self, File},
     marker::PhantomData,
+    os::windows::fs::MetadataExt,
+    path::Path,
     ptr::{null, null_mut},
     slice,
-    sync::mpsc::channel,
+    sync::mpsc::{Receiver, TryRecvError, channel},
+};
+use windows::{
+    Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW,
+    },
+    core::HSTRING,
 };
 
 /// The only `user_version` the sink writes to.
@@ -415,6 +429,18 @@ struct Row {
 }
 
 impl Row {
+    fn new(scope: i64, outcome: &Outcome<'_>) -> Self {
+        match outcome {
+            Outcome::Inspected(seen) => Self::of(scope, seen),
+            Outcome::Failed { route, path } => Self {
+                scope,
+                route: *route,
+                path: (*path).into(),
+                check: Check::Failed,
+            },
+        }
+    }
+
     fn of(scope: i64, seen: &Inspected<'_>) -> Self {
         let facts = Facts {
             size: seen.facts.size,
@@ -528,6 +554,24 @@ impl Store {
         Self { folder, file }
     }
 
+    /// Starts a worker for `scope` that shows how each save went once its
+    /// database is closed.
+    fn start(
+        &self,
+        scope: i64,
+        writes: &'static [&'static CStr],
+    ) -> (Worker, Receiver<Result<(), Refusal>>) {
+        let file = self.file.clone();
+        let (show, saves) = channel();
+        let worker = Worker::start(move |outcome| {
+            let saved = commit(&file, writes, &Row::new(scope, &outcome));
+            let result = saved.as_ref().map(|_| ()).map_err(|_| ());
+            show.send(saved).unwrap();
+            result
+        });
+        (worker.unwrap(), saves)
+    }
+
     /// Offers `items` to a new worker for `scope`, which ends before this
     /// returns. Gives whether it ended clean, and what its sink refused.
     fn deliver(
@@ -536,18 +580,12 @@ impl Store {
         writes: &'static [&'static CStr],
         items: &[Inspected<'_>],
     ) -> (bool, Vec<Refusal>) {
-        let file = self.file.clone();
-        let (show, refused) = channel();
-        let mut worker = Worker::start(move |seen| {
-            commit(&file, writes, &Row::of(scope, &seen))
-                .map_err(|refusal| show.send(refusal).unwrap())
-        })
-        .unwrap();
+        let (mut worker, saves) = self.start(scope, writes);
         let offers: Vec<_> = items.iter().map(|item| worker.offer(item)).collect();
         let clean = reap(worker.close());
         // Checked only now, so that no failure leaves the file in use.
         assert!(offers.iter().all(|offer| *offer == Offer::Queued));
-        (clean, refused.iter().collect())
+        (clean, saves.iter().filter_map(Result::err).collect())
     }
 
     /// Every row, read through a new connection that cannot write.
@@ -919,6 +957,213 @@ fn a_database_of_another_format_is_refused_unchanged() {
         let outcome = store.deliver(1, &[UPSERT], &[bare(r"C:\App\a.exe")]);
         assert_eq!(outcome, (false, vec![Refusal::Format(2)]));
         assert!(read() == before, "changed");
+        store.remove();
+    });
+}
+
+/// Marks `folder` as offline, so that nothing in it is inspected, or as usual
+/// again. The files in it stay as they are.
+fn mark_offline(folder: &Path, offline: bool) {
+    let attributes = if offline {
+        FILE_ATTRIBUTE_OFFLINE
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    let folder = HSTRING::from(folder);
+    // SAFETY: the name is a valid string that outlives the call.
+    unsafe { SetFileAttributesW(&folder, attributes) }.unwrap();
+}
+
+/// What a complete check by `route` of the generated file at `path` must save.
+fn listed(route: Route, path: &str) -> Row {
+    let disk = fs::metadata(path).unwrap();
+    let [_, _, file, product] = LISTED.map(|text| text.map(Into::into));
+    Row {
+        scope: 1,
+        route,
+        path: path.into(),
+        check: Check::Complete {
+            facts: Facts {
+                size: disk.file_size(),
+                created: disk.creation_time(),
+            },
+            versions: Versions {
+                file,
+                product,
+                fixed: Some(LISTED_FIXED),
+            },
+        },
+    }
+}
+
+fn failed(route: Route, path: &str) -> Row {
+    Row {
+        scope: 1,
+        route,
+        path: path.into(),
+        check: Check::Failed,
+    }
+}
+
+/// The versions of a complete check.
+fn versions(row: &Row) -> Versions {
+    match &row.check {
+        Check::Complete { versions, .. } => versions.clone(),
+        other => panic!("not complete: {other:?}"),
+    }
+}
+
+#[test]
+fn an_unchanged_file_replaces_its_failed_check_when_it_can_be_read_again() {
+    bounded(|| {
+        assert!(install(Inspector::new(Mode::Full)));
+        let store = Store::new("store-recovered");
+        let folder = Fixture::new("recovered");
+        let file = folder.path("a.exe");
+        let path = file.to_str().unwrap();
+        fs::write(&file, listed_fixture()).unwrap();
+        let complete = listed(Route::Live, path);
+        let (mut worker, saves) = store.start(1, &[UPSERT]);
+        assert!(sight(&mut worker, Route::Live, path).ends_with("\tnew\n"));
+        assert_eq!(next(&saves), Ok(()));
+        assert_eq!(store.rows(), [alone(1, complete.clone())]);
+
+        mark_offline(&folder.0, true);
+        assert_eq!(sight(&mut worker, Route::Live, path), "");
+        assert_eq!(next(&saves), Ok(()));
+        let unread = Saved {
+            saved: 2,
+            row: failed(Route::Live, path),
+            previous: Some((1, versions(&complete))),
+        };
+        assert_eq!(store.rows(), [unread]);
+        let warned = summary().unwrap();
+        assert!(warned.contains("checked safely = 1"), "{warned}");
+
+        // A retry that fails too is silent, and does not use up the next one.
+        mark_offline(&folder.0, false);
+        let writer = File::options().write(true).open(&file).unwrap();
+        assert_eq!(sight(&mut worker, Route::Live, path), "");
+        drop(writer);
+        // Had the file's stamp changed, this would print a row for the change.
+        assert_eq!(sight(&mut worker, Route::Live, path), "");
+        assert_eq!(next(&saves), Ok(()));
+        assert_eq!(store.rows(), [alone(3, complete)]);
+
+        // That was the only retry due, and nothing was refused.
+        assert_eq!(sight(&mut worker, Route::Live, path), "");
+        assert_eq!(summary().unwrap(), warned);
+        assert!(!worker.lost());
+        assert!(reap(worker.close()));
+        assert_eq!(saves.try_recv(), Err(TryRecvError::Disconnected));
+        store.remove();
+    });
+}
+
+#[test]
+fn a_first_failed_check_has_no_facts_and_only_its_own_key_ends_the_wait() {
+    bounded(|| {
+        assert!(install(Inspector::new(Mode::Full)));
+        let store = Store::new("store-first");
+        let folder = Fixture::new("first");
+        let paths = ["A.EXE", "a.exe"].map(|name| folder.path(name));
+        let [upper, path] = paths.each_ref().map(|path| path.to_str().unwrap());
+        let mut image = listed_fixture();
+        fs::write(path, &image).unwrap();
+        let (mut worker, saves) = store.start(1, &[UPSERT]);
+        mark_offline(&folder.0, true);
+        assert_eq!(sight(&mut worker, Route::Live, path), "");
+        assert_eq!(next(&saves), Ok(()));
+        let unread = alone(1, failed(Route::Live, path));
+        assert_eq!(store.rows(), slice::from_ref(&unread));
+
+        // The same file is inspected in another case, then by another route.
+        mark_offline(&folder.0, false);
+        assert!(sight(&mut worker, Route::Live, upper).ends_with("\tnew\n"));
+        assert_eq!(next(&saves), Ok(()));
+        let other_case = alone(2, listed(Route::Live, upper));
+        image.push(0);
+        fs::write(path, &image).unwrap();
+        assert!(sight(&mut worker, Route::Startup, path).contains("\tchanged "));
+        assert_eq!(next(&saves), Ok(()));
+        let startup = alone(3, listed(Route::Startup, path));
+        assert_eq!(store.rows(), [startup.clone(), other_case.clone(), unread]);
+
+        // Neither of them is due again, but the failed one still is, once.
+        for (route, path) in [
+            (Route::Live, upper),
+            (Route::Startup, path),
+            (Route::Live, path),
+            (Route::Live, path),
+        ] {
+            assert_eq!(sight(&mut worker, route, path), "");
+        }
+        assert!(reap(worker.close()));
+        assert_eq!(saves.iter().collect::<Vec<_>>(), [Ok(())]);
+        let live = alone(4, listed(Route::Live, path));
+        assert_eq!(store.rows(), [startup, other_case, live]);
+        store.remove();
+    });
+}
+
+#[test]
+fn a_failure_without_room_is_lost_but_the_file_is_read_again_with_room() {
+    bounded(|| {
+        assert!(install(Inspector::new(Mode::Full)));
+        let store = Store::new("store-full");
+        let folder = Fixture::new("full");
+        let file = folder.path("a.exe");
+        let path = file.to_str().unwrap();
+        fs::write(&file, listed_fixture()).unwrap();
+        let complete = listed(Route::Live, path);
+        // The sink holds each filler until released, and saves only the file.
+        let filler = bare("C:\\a.exe");
+        let held_path = filler.path;
+        let database = store.file.clone();
+        let (gate, held) = channel();
+        let (show, sunk) = channel();
+        let mut worker = Worker::start(move |outcome| {
+            let row = Row::new(1, &outcome);
+            let is_filler = row.path == held_path;
+            if !is_filler {
+                commit(&database, &[UPSERT], &row).map_err(|_| ())?;
+            }
+            show.send(row.path).unwrap();
+            if is_filler {
+                wait(&held);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(sight(&mut worker, Route::Live, path).ends_with("\tnew\n"));
+        assert!(next(&sunk) == path);
+        assert_eq!(worker.offer(&filler), Offer::Queued);
+        assert_eq!(next(&sunk), filler.path);
+        for _ in 0..256 {
+            assert_eq!(worker.offer(&filler), Offer::Queued);
+        }
+        assert!(!worker.has_room() && !worker.lost());
+
+        mark_offline(&folder.0, true);
+        assert_eq!(sight(&mut worker, Route::Live, path), "");
+        assert!(worker.lost());
+        // Still without room, the file is a silent repeat.
+        mark_offline(&folder.0, false);
+        assert_eq!(sight(&mut worker, Route::Live, path), "");
+        assert_eq!(store.rows(), [alone(1, complete.clone())]);
+
+        drop(gate);
+        for _ in 0..256 {
+            assert_eq!(next(&sunk), filler.path);
+        }
+        for _ in 0..2 {
+            assert_eq!(sight(&mut worker, Route::Live, path), "");
+        }
+        // Saved again once, which does not undo the loss.
+        assert!(worker.lost());
+        assert!(!reap(worker.close()));
+        assert!(sunk.iter().eq([path]));
+        assert_eq!(store.rows(), [alone(2, complete)]);
         store.remove();
     });
 }

@@ -243,8 +243,8 @@ enum Route {
 }
 
 /// An executable inspected in full mode, borrowed from the report under way. It
-/// is new or changed, or was refused when last offered. Text is untrusted and not
-/// made safe to print. The names and versions are only what the file claims.
+/// is new or changed, or its observer asked for it again. Text is untrusted and
+/// not made safe to print. The names and versions are only what the file claims.
 #[derive(Debug, PartialEq, Eq)]
 struct Inspected<'a> {
     route: Route,
@@ -265,19 +265,59 @@ struct Inspected<'a> {
     fixed: Option<FixedVersions>,
 }
 
+/// How a full-mode inspection went, borrowed like `Inspected`.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome<'a> {
+    Inspected(Inspected<'a>),
+    /// It was tried and failed, so nothing is known but where, in the same form
+    /// as for a file inspected.
+    Failed {
+        route: Route,
+        path: &'a str,
+    },
+}
+
+/// What takes the outcomes of a session's full-mode inspections.
+///
+/// It runs on the reporting thread, inside the ETW callback for live events. It
+/// must not panic, as that would cross the native callback, and must not block,
+/// do I/O or log what it is given. It cannot keep the borrowed views, only copy
+/// from them, and must not report or look up anything itself.
+trait Observer {
+    /// Whether to inspect again the unchanged file seen now by `route` at `path`.
+    /// `missed` if there was no room for this version, by any route or case.
+    fn retry(&self, route: Route, path: &str, missed: bool) -> bool;
+
+    /// Takes one outcome. Returns whether there was no room for it.
+    fn observe(&mut self, outcome: Outcome<'_>) -> bool;
+}
+
+/// Takes nothing, so that nothing is ever missed or read again.
+struct Unobserved;
+
+impl Observer for Unobserved {
+    fn retry(&self, _: Route, _: &str, _: bool) -> bool {
+        false
+    }
+    fn observe(&mut self, _: Outcome<'_>) -> bool {
+        false
+    }
+}
+
 /// Prints a process if its executable is new or changed, or in paths-only
 /// mode if its path is new, or a sampled warning to stderr if it could not be
 /// checked. A printed process whose version details are incomplete is
 /// followed by a sampled diagnostic. Stops listening if stdout is closed.
 fn report(route: Route, pid: u32, native: &str) {
-    // Nothing takes the inspected files yet, so none is ever missed.
     let out = &mut io::stdout();
-    deliver_observed(&LIFECYCLE, out, route, pid, native, false, |_| false);
+    deliver_observed(&LIFECYCLE, out, route, pid, native, &mut Unobserved);
 }
 
-/// Reports like `report`, but to `out`, and offers `worker` the files inspected.
-/// One that it has no room for is offered again when next seen, if there is room
-/// then. All of a session's reports must go to the same worker.
+/// Reports like `report`, but to `out`, and offers `worker` the files inspected
+/// and those that could not be. While it has room, an unchanged file is offered
+/// again when next seen if there was no room for it, or if its last inspection
+/// by the same route and spelling failed. All of a session's reports must go to
+/// the same worker.
 #[cfg(test)]
 fn deliver_to_worker<C: Cleanup>(
     lifecycle: &Lifecycle<C>,
@@ -287,10 +327,7 @@ fn deliver_to_worker<C: Cleanup>(
     native: &str,
     worker: &mut inspection_worker::Worker,
 ) -> bool {
-    let retry = worker.has_room();
-    deliver_observed(lifecycle, out, route, pid, native, retry, |seen| {
-        worker.offer(&seen) == inspection_worker::Offer::Full
-    })
+    deliver_observed(lifecycle, out, route, pid, native, worker)
 }
 
 /// Reports through this thread's inspector to `out`, cancelling `lifecycle`
@@ -300,30 +337,27 @@ fn deliver_to_worker<C: Cleanup>(
 /// Returns whether `out` accepted a whole launch row, even if shutdown was
 /// requested meanwhile. Nothing is flushed, and a paths-only row never counts.
 ///
-/// In full mode, `observe` is offered each new or changed file inspected, once
+/// In full mode, `observer` is offered each new or changed file inspected, once
 /// and before its row is formatted or written, unless shutdown was requested
 /// during the lookup. A failed write or later shutdown does not take the offer
-/// back, so an offer does not mean the row was written.
+/// back, so an offer does not mean the row was written. Each failed inspection
+/// is offered in the same way, before its warning. A name or drive mapping that
+/// was refused is not, as nothing was inspected.
 ///
-/// `observe` returns whether it had no room for the file, which the inspector
-/// then remembers for a file it tracks. If `retry`, such a file is inspected
-/// again when seen unchanged, and only offered, with this route and spelling: it
-/// was reported before, so nothing is written or warned about, and the result is
-/// false. Without `retry` it stays a silent repeat.
-///
-/// `observe` runs on the reporting thread, inside the ETW callback for live
-/// events. It must not panic, as that would cross the native callback, and must
-/// not block, do I/O or log what it is given. It cannot keep the borrowed view,
-/// only copy from it.
+/// If `observer` had no room for a file inspected, the inspector remembers that
+/// if it tracks the file. An unchanged file that `observer` asks for is inspected
+/// again and only offered, with this route and spelling: it was reported before,
+/// so nothing is written or warned about, and the result is false. Otherwise it
+/// stays a silent repeat, as it does if it cannot be read this time.
 fn deliver_observed<C: Cleanup>(
     lifecycle: &Lifecycle<C>,
     out: &mut impl Write,
     route: Route,
     pid: u32,
     native: &str,
-    retry: bool,
-    observe: impl FnOnce(Inspected<'_>) -> bool,
+    observer: &mut impl Observer,
 ) -> bool {
+    let retry = |path: &str, missed| observer.retry(route, path, missed);
     let found = INSPECTOR.with_borrow_mut(|slot| {
         slot.as_mut()
             .map(|inspector| inspector.lookup_with_facts(native, retry))
@@ -339,12 +373,21 @@ fn deliver_observed<C: Cleanup>(
     let found = match found {
         Ok(Some(found)) => found,
         Ok(None) => return false,
-        Err(Failure { path, reason }) => {
+        Err(Failure {
+            path,
+            reason,
+            attempted,
+        }) => {
+            if attempted {
+                // Whether there was room is up to the observer to remember, as
+                // no version was read that the inspector could note as missed.
+                observer.observe(Outcome::Failed { route, path: &path });
+            }
             warn(pid, &path, reason);
             return false;
         }
     };
-    let (inspected, was_missed) = match &found {
+    let (inspected, again) = match &found {
         Found::Report {
             sighting: Sighting::Launch(launch),
             facts: Some(facts),
@@ -361,7 +404,7 @@ fn deliver_observed<C: Cleanup>(
         } => (Some((path, metadata, *incomplete, facts)), true),
     };
     if let Some((path, metadata, incomplete, facts)) = inspected {
-        let missed = observe(Inspected {
+        let missed = observer.observe(Outcome::Inspected(Inspected {
             route,
             path,
             facts,
@@ -372,8 +415,9 @@ fn deliver_observed<C: Cleanup>(
             file_version: metadata.file_version.as_deref(),
             product_version: metadata.product_version.as_deref(),
             fixed: metadata.fixed,
-        });
-        if missed != was_missed {
+        }));
+        // A version reported for the first time starts out not missed.
+        if missed || again {
             INSPECTOR.with_borrow_mut(|slot| {
                 if let Some(inspector) = slot {
                     inspector.set_missed(path, missed);
@@ -781,6 +825,18 @@ mod tests {
         std::thread::scope(|scope| scope.spawn(test).join().unwrap())
     }
 
+    /// Gives each outcome to a closure, and never asks for a file again.
+    struct Taking<F: FnMut(Outcome<'_>) -> bool>(F);
+
+    impl<F: FnMut(Outcome<'_>) -> bool> Observer for Taking<F> {
+        fn retry(&self, _: Route, _: &str, _: bool) -> bool {
+            false
+        }
+        fn observe(&mut self, outcome: Outcome<'_>) -> bool {
+            self.0(outcome)
+        }
+    }
+
     /// `deliver_observed` for tests that need neither the route nor the offer.
     fn deliver<C: Cleanup>(
         lifecycle: &Lifecycle<C>,
@@ -788,7 +844,7 @@ mod tests {
         pid: u32,
         native: &str,
     ) -> bool {
-        deliver_observed(lifecycle, out, Route::Live, pid, native, false, |_| false)
+        deliver_observed(lifecycle, out, Route::Live, pid, native, &mut Unobserved)
     }
 
     /// Output that is always closed, with the number of writes attempted.
@@ -804,7 +860,7 @@ mod tests {
         }
     }
 
-    fn summary() -> Option<String> {
+    pub fn summary() -> Option<String> {
         FAILURES.with_borrow(Failures::summary)
     }
 
@@ -1361,7 +1417,7 @@ mod tests {
 
     /// The product, company, file version and product version that
     /// `listed_fixture` claims.
-    const LISTED: [Option<&str>; 4] = [
+    pub const LISTED: [Option<&str>; 4] = [
         Some("Contoso Tool"),
         Some("Contoso"),
         Some("1.2.3.4 (release)"),
@@ -1370,7 +1426,7 @@ mod tests {
 
     /// The fixed versions that `listed_fixture` claims, which its texts differ
     /// from.
-    const LISTED_FIXED: FixedVersions = FixedVersions {
+    pub const LISTED_FIXED: FixedVersions = FixedVersions {
         file: [1, 2, 3, 4],
         product: [5, 6, 7, 8],
     };
@@ -1388,7 +1444,10 @@ mod tests {
         let lifecycle = Lifecycle::new(NoEtw);
         let mut out = Vec::new();
         let mut offer = None;
-        let written = deliver_observed(&lifecycle, &mut out, route, 3, path, false, |seen| {
+        let mut observer = Taking(|outcome| {
+            let Outcome::Inspected(seen) = outcome else {
+                panic!("not inspected");
+            };
             let expected = Inspected {
                 route,
                 path,
@@ -1405,6 +1464,7 @@ mod tests {
             offer = Some(*seen.facts);
             false
         });
+        let written = deliver_observed(&lifecycle, &mut out, route, 3, path, &mut observer);
         assert!(written && !lifecycle.cancelled());
         let facts = offer.unwrap();
         let disk = std::fs::metadata(path).unwrap();
@@ -1421,9 +1481,8 @@ mod tests {
 
     /// Reports `native`, which must not be offered.
     fn unoffered(lifecycle: &Lifecycle<NoEtw>, out: &mut Vec<u8>, native: &str) -> bool {
-        deliver_observed(lifecycle, out, Route::Live, 3, native, false, |_| {
-            panic!("offered")
-        })
+        let mut observer = Taking(|_| panic!("offered"));
+        deliver_observed(lifecycle, out, Route::Live, 3, native, &mut observer)
     }
 
     #[test]
@@ -1480,16 +1539,6 @@ mod tests {
     fn only_full_mode_launches_are_offered() {
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap();
-        fresh(|| {
-            assert!(install(Inspector::new(Mode::Full)));
-            let lifecycle = Lifecycle::new(NoEtw);
-            let mut out = Vec::new();
-            // A failed inspection and a refused name.
-            for native in [&missing().0, "C:\\a.exe:stream"] {
-                assert!(!unoffered(&lifecycle, &mut out, native));
-            }
-            assert!(out.is_empty() && !lifecycle.cancelled());
-        });
         // The other modes still write their row.
         for (mode, launch) in [
             (Mode::PathsOnly, false),
@@ -1502,6 +1551,53 @@ mod tests {
                 let written = unoffered(&Lifecycle::new(NoEtw), &mut out, exe);
                 assert_eq!(written, launch, "{mode:?}");
                 assert!(out.ends_with(b"\n"), "{mode:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn only_a_full_mode_inspection_that_fails_is_offered_as_failed() {
+        let (path, native) = missing();
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let lifecycle = Lifecycle::new(NoEtw);
+            let mut out = Vec::new();
+            // Offered at every sighting, by the path the name resolved to, and
+            // before the warning.
+            for route in [Route::Startup, Route::Live] {
+                let mut offers = 0;
+                let warned = summary();
+                let mut observer = Taking(|outcome| {
+                    assert_eq!(outcome, Outcome::Failed { route, path: &path });
+                    assert_eq!(summary(), warned);
+                    offers += 1;
+                    true
+                });
+                let written =
+                    deliver_observed(&lifecycle, &mut out, route, 3, &native, &mut observer);
+                assert!(!written);
+                assert_eq!(offers, 1);
+            }
+            // A refused name and one on no known volume, which only warn.
+            for native in ["C:\\a.exe:stream", "\\Device\\HarddiskVolume999999\\a.exe"] {
+                assert!(!unoffered(&lifecycle, &mut out, native));
+            }
+            assert!(out.is_empty() && !lifecycle.cancelled());
+            let warned = summary().unwrap();
+            assert!(warned.contains("File or path not found = 2"), "{warned}");
+            assert!(warned.contains("checked safely = 2"), "{warned}");
+            // Neither is anything once shutdown was requested.
+            lifecycle.cancel();
+            assert!(!unoffered(&lifecycle, &mut out, &native));
+            assert_eq!(summary().unwrap(), warned);
+        });
+        for mode in [Mode::FilePermissions, Mode::Permissions] {
+            fresh(|| {
+                assert!(install(Inspector::new(mode)));
+                let mut out = Vec::new();
+                assert!(!unoffered(&Lifecycle::new(NoEtw), &mut out, &native));
+                assert!(out.is_empty());
+                assert!(summary().unwrap().contains("not found = 1"), "{mode:?}");
             });
         }
     }
@@ -1535,10 +1631,11 @@ mod tests {
                 offers: &offers,
                 out,
             };
-            let written = deliver_observed(lifecycle, &mut out, Route::Live, 3, exe, false, |_| {
+            let mut observer = Taking(|_| {
                 offers.set(offers.get() + 1);
                 false
             });
+            let written = deliver_observed(lifecycle, &mut out, Route::Live, 3, exe, &mut observer);
             assert_eq!(offers.get(), 1);
             (written, lifecycle.cancelled())
         }
@@ -1584,19 +1681,17 @@ mod tests {
                 let checks = CHECKS.get();
                 let mut offer = None;
                 let lifecycle = Lifecycle::new(NoEtw);
-                let written = deliver_observed(
-                    &lifecycle,
-                    &mut out,
-                    Route::Startup,
-                    3,
-                    &path,
-                    false,
-                    |seen| {
-                        let offered = worker.offer(&seen);
-                        offer = Some((snapshot(&seen), offered));
-                        offered == Offer::Full
-                    },
-                );
+                let mut observer = Taking(|outcome| {
+                    let Outcome::Inspected(seen) = outcome else {
+                        panic!("not inspected");
+                    };
+                    let offered = worker.offer(&seen);
+                    offer = Some((snapshot(&seen), offered));
+                    offered == Offer::Full
+                });
+                let route = Route::Startup;
+                let written =
+                    deliver_observed(&lifecycle, &mut out, route, 3, &path, &mut observer);
                 assert_eq!(CHECKS.get(), checks + 1);
                 let (seen, offer) = offer.unwrap();
                 (written, seen, offer)
@@ -1633,6 +1728,17 @@ mod tests {
         });
     }
 
+    /// Reports one sighting to `worker`, checked once, and returns what it printed.
+    pub fn sight(worker: &mut Worker, route: Route, path: &str) -> String {
+        let checks = CHECKS.get();
+        let mut out = Vec::new();
+        let lifecycle = Lifecycle::new(NoEtw);
+        let written = deliver_to_worker(&lifecycle, &mut out, route, 3, path, worker);
+        assert_eq!(written, !out.is_empty());
+        assert_eq!(CHECKS.get(), checks + 1);
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
     fn a_refused_version_reaches_the_worker_when_seen_again_with_room() {
         bounded(|| {
@@ -1640,23 +1746,13 @@ mod tests {
             let folder = Fixture::new("refused");
             let [path, respelled] =
                 ["a.exe", "A.Exe"].map(|name| folder.path(name).to_str().unwrap().to_owned());
-            // Reports one sighting, checked once, and returns what it printed.
-            let sight = |worker: &mut Worker, route, path: &str| {
-                let checks = CHECKS.get();
-                let mut out = Vec::new();
-                let lifecycle = Lifecycle::new(NoEtw);
-                let written = deliver_to_worker(&lifecycle, &mut out, route, 3, path, worker);
-                assert_eq!(written, !out.is_empty());
-                assert_eq!(CHECKS.get(), checks + 1);
-                String::from_utf8(out).unwrap()
-            };
             // Whether that is one row for a changed file.
             let changed = |out: String| out.contains("\tchanged ") && out.lines().count() == 1;
             // What the sink must get for the file as it is now, which a new
             // inspector reads independently. Complete ones claim both names and
             // the fixed versions.
             let expect = |route, path: &str| {
-                let found = Inspector::new(Mode::Full).lookup_with_facts(path, false);
+                let found = Inspector::new(Mode::Full).lookup_with_facts(path, |_, _| false);
                 let Ok(Some(Found::Report {
                     sighting: Sighting::Launch(launch),
                     facts: Some(facts),
