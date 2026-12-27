@@ -241,8 +241,9 @@ enum Route {
     Live,
 }
 
-/// A new or changed executable inspected in full mode, borrowed from the
-/// report under way. Text is untrusted, and `path` is not made safe to print.
+/// An executable inspected in full mode, borrowed from the report under way. It
+/// is new or changed, or was refused when last offered. Text is untrusted, and
+/// `path` is not made safe to print.
 #[derive(Debug, PartialEq, Eq)]
 struct Inspected<'a> {
     route: Route,
@@ -263,8 +264,27 @@ struct Inspected<'a> {
 /// checked. A printed process whose version details are incomplete is
 /// followed by a sampled diagnostic. Stops listening if stdout is closed.
 fn report(route: Route, pid: u32, native: &str) {
-    // Nothing takes the inspected files yet.
-    deliver_observed(&LIFECYCLE, &mut io::stdout(), route, pid, native, |_| {});
+    // Nothing takes the inspected files yet, so none is ever missed.
+    let out = &mut io::stdout();
+    deliver_observed(&LIFECYCLE, out, route, pid, native, false, |_| false);
+}
+
+/// Reports like `report`, but to `out`, and offers `worker` the files inspected.
+/// One that it has no room for is offered again when next seen, if there is room
+/// then. All of a session's reports must go to the same worker.
+#[cfg(test)]
+fn deliver_to_worker<C: Cleanup>(
+    lifecycle: &Lifecycle<C>,
+    out: &mut impl Write,
+    route: Route,
+    pid: u32,
+    native: &str,
+    worker: &mut inspection_worker::Worker,
+) -> bool {
+    let retry = worker.has_room();
+    deliver_observed(lifecycle, out, route, pid, native, retry, |seen| {
+        worker.offer(&seen) == inspection_worker::Offer::Full
+    })
 }
 
 /// Reports through this thread's inspector to `out`, cancelling `lifecycle`
@@ -279,6 +299,12 @@ fn report(route: Route, pid: u32, native: &str) {
 /// during the lookup. A failed write or later shutdown does not take the offer
 /// back, so an offer does not mean the row was written.
 ///
+/// `observe` returns whether it had no room for the file, which the inspector
+/// then remembers for a file it tracks. If `retry`, such a file is inspected
+/// again when seen unchanged, and only offered, with this route and spelling: it
+/// was reported before, so nothing is written or warned about, and the result is
+/// false. Without `retry` it stays a silent repeat.
+///
 /// `observe` runs on the reporting thread, inside the ETW callback for live
 /// events. It must not panic, as that would cross the native callback, and must
 /// not block, do I/O or log what it is given. It cannot keep the borrowed view,
@@ -289,11 +315,12 @@ fn deliver_observed<C: Cleanup>(
     route: Route,
     pid: u32,
     native: &str,
-    observe: impl FnOnce(Inspected<'_>),
+    retry: bool,
+    observe: impl FnOnce(Inspected<'_>) -> bool,
 ) -> bool {
     let found = INSPECTOR.with_borrow_mut(|slot| {
         slot.as_mut()
-            .map(|inspector| inspector.lookup_with_facts(native))
+            .map(|inspector| inspector.lookup_with_facts(native, retry))
     });
     let Some(found) = found else {
         lifecycle.cancel();
@@ -303,7 +330,7 @@ fn deliver_observed<C: Cleanup>(
     if lifecycle.cancelled() {
         return false;
     }
-    let Found { sighting, facts } = match found {
+    let found = match found {
         Ok(Some(found)) => found,
         Ok(None) => return false,
         Err(Failure { path, reason }) => {
@@ -311,17 +338,43 @@ fn deliver_observed<C: Cleanup>(
             return false;
         }
     };
-    if let (Sighting::Launch(launch), Some(facts)) = (&sighting, &facts) {
-        observe(Inspected {
-            route,
-            path: &launch.path,
+    let (inspected, was_missed) = match &found {
+        Found::Report {
+            sighting: Sighting::Launch(launch),
+            facts: Some(facts),
+        } => (
+            Some((&launch.path, &launch.metadata, launch.incomplete, facts)),
+            false,
+        ),
+        Found::Report { .. } => (None, false),
+        Found::Retry {
+            path,
+            metadata,
+            incomplete,
             facts,
-            arch: launch.metadata.arch.as_deref(),
-            incomplete: launch.incomplete,
-            file_version: launch.metadata.file_version.as_deref(),
-            product_version: launch.metadata.product_version.as_deref(),
+        } => (Some((path, metadata, *incomplete, facts)), true),
+    };
+    if let Some((path, metadata, incomplete, facts)) = inspected {
+        let missed = observe(Inspected {
+            route,
+            path,
+            facts,
+            arch: metadata.arch.as_deref(),
+            incomplete,
+            file_version: metadata.file_version.as_deref(),
+            product_version: metadata.product_version.as_deref(),
         });
+        if missed != was_missed {
+            INSPECTOR.with_borrow_mut(|slot| {
+                if let Some(inspector) = slot {
+                    inspector.set_missed(path, missed);
+                }
+            });
+        }
     }
+    let Found::Report { sighting, .. } = found else {
+        return false;
+    };
     // Never panic across the native callback if stdout is closed.
     if writeln!(out, "{}", row(pid, &sighting)).is_err() {
         lifecycle.cancel();
@@ -724,7 +777,7 @@ mod tests {
         pid: u32,
         native: &str,
     ) -> bool {
-        deliver_observed(lifecycle, out, Route::Live, pid, native, |_| {})
+        deliver_observed(lifecycle, out, Route::Live, pid, native, false, |_| false)
     }
 
     /// Output that is always closed, with the number of writes attempted.
@@ -1306,7 +1359,7 @@ mod tests {
         let lifecycle = Lifecycle::new(NoEtw);
         let mut out = Vec::new();
         let mut offer = None;
-        let written = deliver_observed(&lifecycle, &mut out, route, 3, path, |seen| {
+        let written = deliver_observed(&lifecycle, &mut out, route, 3, path, false, |seen| {
             let expected = Inspected {
                 route,
                 path,
@@ -1318,6 +1371,7 @@ mod tests {
             };
             assert_eq!(seen, expected);
             offer = Some(*seen.facts);
+            false
         });
         assert!(written && !lifecycle.cancelled());
         let facts = offer.unwrap();
@@ -1335,7 +1389,7 @@ mod tests {
 
     /// Reports `native`, which must not be offered.
     fn unoffered(lifecycle: &Lifecycle<NoEtw>, out: &mut Vec<u8>, native: &str) -> bool {
-        deliver_observed(lifecycle, out, Route::Live, 3, native, |_| {
+        deliver_observed(lifecycle, out, Route::Live, 3, native, false, |_| {
             panic!("offered")
         })
     }
@@ -1451,8 +1505,9 @@ mod tests {
                 offers: &offers,
                 out,
             };
-            let written = deliver_observed(lifecycle, &mut out, Route::Live, 3, exe, |_| {
+            let written = deliver_observed(lifecycle, &mut out, Route::Live, 3, exe, false, |_| {
                 offers.set(offers.get() + 1);
+                false
             });
             assert_eq!(offers.get(), 1);
             (written, lifecycle.cancelled())
@@ -1499,10 +1554,19 @@ mod tests {
                 let checks = CHECKS.get();
                 let mut offer = None;
                 let lifecycle = Lifecycle::new(NoEtw);
-                let written =
-                    deliver_observed(&lifecycle, &mut out, Route::Startup, 3, &path, |seen| {
-                        offer = Some((snapshot(&seen), worker.offer(&seen)));
-                    });
+                let written = deliver_observed(
+                    &lifecycle,
+                    &mut out,
+                    Route::Startup,
+                    3,
+                    &path,
+                    false,
+                    |seen| {
+                        let offered = worker.offer(&seen);
+                        offer = Some((snapshot(&seen), offered));
+                        offered == Offer::Full
+                    },
+                );
                 assert_eq!(CHECKS.get(), checks + 1);
                 let (seen, offer) = offer.unwrap();
                 (written, seen, offer)
@@ -1525,8 +1589,8 @@ mod tests {
             assert!(written && offer == Offer::Full);
             assert!(row.ends_with(b"\tnew\n"));
 
-            // Now there is room, but the unchanged file is not offered again,
-            // so only the gap tells that it is missing.
+            // Now there is room, but unless asked for, the unchanged file is not
+            // offered again, so only the gap tells that it is missing.
             gate.send(()).unwrap();
             assert!(next(&sunk) == second);
             let mut out = Vec::new();
@@ -1536,6 +1600,118 @@ mod tests {
             drop(gate);
             assert!(!reap(worker.close()));
             assert!(sunk.iter().eq(vec![snapshot(&filler); 255]));
+        });
+    }
+
+    #[test]
+    fn a_refused_version_reaches_the_worker_when_seen_again_with_room() {
+        bounded(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let folder = Fixture::new("refused");
+            let [path, respelled] =
+                ["a.exe", "A.Exe"].map(|name| folder.path(name).to_str().unwrap().to_owned());
+            // Reports one sighting, checked once, and returns what it printed.
+            let sight = |worker: &mut Worker, route, path: &str| {
+                let checks = CHECKS.get();
+                let mut out = Vec::new();
+                let lifecycle = Lifecycle::new(NoEtw);
+                let written = deliver_to_worker(&lifecycle, &mut out, route, 3, path, worker);
+                assert_eq!(written, !out.is_empty());
+                assert_eq!(CHECKS.get(), checks + 1);
+                String::from_utf8(out).unwrap()
+            };
+            // Whether that is one row for a changed file.
+            let changed = |out: String| out.contains("\tchanged ") && out.lines().count() == 1;
+            // What the sink must get for the file as it is now, which a new
+            // inspector reads independently.
+            let expect = |route, path: &str| {
+                let found = Inspector::new(Mode::Full).lookup_with_facts(path, false);
+                let Ok(Some(Found::Report {
+                    sighting: Sighting::Launch(launch),
+                    facts: Some(facts),
+                })) = found
+                else {
+                    panic!("not inspected");
+                };
+                snapshot(&Inspected {
+                    route,
+                    path,
+                    facts: &facts,
+                    arch: Some("x64"),
+                    incomplete: launch.incomplete,
+                    file_version: launch.metadata.file_version.as_deref(),
+                    product_version: launch.metadata.product_version.as_deref(),
+                })
+            };
+            let (mut worker, gate, sunk) = gated(|| Ok(()));
+            // Lets the sink take one more filler, which makes room for one.
+            let filler = bare("C:\\a.exe");
+            let make_room = |worker: &Worker| {
+                assert!(!worker.has_room());
+                gate.send(()).unwrap();
+                assert!(next(&sunk) == snapshot(&filler));
+                assert!(worker.has_room());
+            };
+
+            // The sink holds the first version and the queue is full.
+            std::fs::write(&path, listed_fixture()).unwrap();
+            assert!(sight(&mut worker, Route::Startup, &path).ends_with("\tnew\n"));
+            assert!(next(&sunk) == expect(Route::Startup, &path));
+            for _ in 0..256 {
+                assert_eq!(worker.offer(&filler), Offer::Queued);
+            }
+            assert!(!worker.lost());
+
+            // The second is printed, with its diagnostic, but refused.
+            std::fs::write(&path, incomplete(0)).unwrap();
+            assert!(changed(sight(&mut worker, Route::Startup, &path)));
+            assert!(worker.lost());
+            let warned = summary();
+            assert!(warned.is_some());
+            assert_eq!(sight(&mut worker, Route::Live, &path), "");
+
+            // With room, neither a file that cannot be read now nor shutdown
+            // uses up the retry.
+            make_room(&worker);
+            let writer = std::fs::OpenOptions::new().write(true).open(&path);
+            assert_eq!(sight(&mut worker, Route::Live, &path), "");
+            drop(writer.unwrap());
+            let stopped = Lifecycle::new(NoEtw);
+            stopped.cancel();
+            let mut out = Vec::new();
+            let written = deliver_to_worker(&stopped, &mut out, Route::Live, 3, &path, &mut worker);
+            assert!(!written && out.is_empty() && worker.has_room());
+
+            // It is then offered as it is seen now, silently and only once.
+            let second = expect(Route::Live, &respelled);
+            assert_eq!(sight(&mut worker, Route::Live, &respelled), "");
+            make_room(&worker);
+            assert_eq!(sight(&mut worker, Route::Live, &path), "");
+            assert!(worker.has_room());
+            assert_eq!(summary(), warned);
+
+            // A refused version that was replaced is never offered.
+            assert_eq!(worker.offer(&filler), Offer::Queued);
+            let mut image = listed_fixture();
+            std::fs::write(&path, &image).unwrap();
+            assert!(changed(sight(&mut worker, Route::Live, &path)));
+            make_room(&worker);
+            image.push(0);
+            std::fs::write(&path, &image).unwrap();
+            let last = expect(Route::Live, &path);
+            assert!(changed(sight(&mut worker, Route::Live, &path)));
+            make_room(&worker);
+            assert_eq!(sight(&mut worker, Route::Live, &path), "");
+            assert!(worker.has_room());
+
+            // Recovering a version does not undo the loss.
+            assert!(worker.lost());
+            drop(gate);
+            assert!(!reap(worker.close()));
+            let filler = snapshot(&filler);
+            let mut expected = vec![filler.clone(); 252];
+            expected.extend([second, filler, last]);
+            assert!(sunk.iter().eq(expected));
         });
     }
 

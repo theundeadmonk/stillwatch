@@ -6,13 +6,16 @@
 //! stores anything, and that in a temporary database.
 //!
 //! The reporting thread copies each `Inspected` it is lent and never waits for
-//! the sink. A refused offer might never come again: the inspector suppresses a
-//! file it tracks while that is unchanged. Files left uncached by a full
-//! inventory may be offered repeatedly, but nothing guarantees a retry. So one
-//! refusal marks the whole session as having a gap, apart from the queue and for
-//! good, and no later success clears it. An offer that is queued is only
-//! pending. Neither it nor the absence of a gap says that anything was stored,
-//! or that every process start was seen or inspected.
+//! the sink. The inspector suppresses a file it tracks while that is unchanged,
+//! so it is told of an offer refused for lack of room. A later sighting of the
+//! same version reads the file again if there is room by then, and offers what
+//! that sighting showed. Nothing refused is kept or replayed. Files left uncached
+//! by a full inventory are offered at every sighting anyway. Another sighting may
+//! never come, so one refusal marks the whole session as having a gap, apart from
+//! the queue and for good, and no later success clears it. An offer that is
+//! queued is only pending, and is not made again if the sink then fails. Neither
+//! it nor the absence of a gap says that anything was stored, or that every
+//! process start was seen or inspected.
 //!
 //! To end in order, stop the reports, `close` the worker, then call `finish`
 //! until it gives an answer. None of these waits for the sink, and nothing here
@@ -25,7 +28,11 @@
 use crate::{Inspected, Route, inspect::FileFacts};
 use std::{
     io,
-    sync::mpsc::{SyncSender, TrySendError, sync_channel},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{SyncSender, TrySendError, sync_channel},
+    },
     thread::{Builder, JoinHandle},
 };
 
@@ -110,6 +117,9 @@ pub enum Offer {
 /// The only way to offer files to one worker thread.
 pub struct Worker {
     sender: SyncSender<Record>,
+    /// Records queued so far, and those the thread has taken since. Both wrap.
+    queued: usize,
+    taken: Arc<AtomicUsize>,
     draining: Draining,
 }
 
@@ -123,12 +133,28 @@ impl Worker {
         mut sink: impl FnMut(Inspected<'_>) -> Result<(), ()> + Send + 'static,
     ) -> io::Result<Self> {
         let (sender, records) = sync_channel::<Record>(WAITING);
-        let thread = Builder::new()
-            .spawn(move || records.iter().try_for_each(|record| sink(record.view())))?;
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        let thread = Builder::new().spawn(move || {
+            records.iter().try_for_each(|record| {
+                // Its place is free before the sink has it.
+                count.fetch_add(1, Ordering::Release);
+                sink(record.view())
+            })
+        })?;
         Ok(Self {
             sender,
+            queued: 0,
+            taken,
             draining: Draining { thread, gap: false },
         })
+    }
+
+    /// Whether the queue seems to have room and the worker has not ended. Only a
+    /// hint: it may miss room that was just made, and `offer` decides.
+    pub fn has_room(&self) -> bool {
+        let waiting = self.queued.wrapping_sub(self.taken.load(Ordering::Acquire));
+        waiting < WAITING && !self.draining.thread.is_finished()
     }
 
     /// Copies `seen` into the queue if it is valid and there is room. Never
@@ -137,7 +163,10 @@ impl Worker {
         let offer = match Record::copy(seen) {
             None => Offer::Invalid,
             Some(record) => match self.sender.try_send(record) {
-                Ok(()) => Offer::Queued,
+                Ok(()) => {
+                    self.queued = self.queued.wrapping_add(1);
+                    Offer::Queued
+                }
                 Err(TrySendError::Full(_)) => Offer::Full,
                 Err(TrySendError::Disconnected(_)) => Offer::Disconnected,
             },
@@ -379,17 +408,19 @@ pub mod tests {
             // The sink has the first, so the queue is empty.
             let first = next(&sunk);
             for number in 1..=256 {
+                assert!(worker.has_room());
                 assert_eq!(offer(&mut worker, number), Offer::Queued);
             }
-            assert!(!worker.lost());
+            assert!(!worker.lost() && !worker.has_room());
             assert_eq!(offer(&mut worker, 257), Offer::Full);
             assert!(worker.lost());
 
             // Room is used again, but does not undo the loss.
             gate.send(()).unwrap();
             let second = next(&sunk);
+            assert!(worker.has_room());
             assert_eq!(offer(&mut worker, 258), Offer::Queued);
-            assert!(worker.lost());
+            assert!(worker.lost() && !worker.has_room());
             // Nothing follows this refusal.
             assert_eq!(offer(&mut worker, 259), Offer::Full);
 
@@ -423,6 +454,7 @@ pub mod tests {
                         drop(gate);
                         // Seen without another offer, which then fails too.
                         until(|| worker.lost());
+                        assert!(!worker.has_room());
                         assert_eq!(worker.offer(&item), Offer::Disconnected);
                         worker.close()
                     } else {
