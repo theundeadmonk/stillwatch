@@ -2,7 +2,8 @@
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`. The
 //! monitor still inspects and prints as usual, and its observer does nothing.
-//! What takes the files here is a supplied sink that stores nothing.
+//! What takes the files here is a supplied sink. Only the one in `sqlite_store`
+//! stores anything, and that in a temporary database.
 //!
 //! The reporting thread copies each `Inspected` it is lent and never waits for
 //! the sink. A refused offer might never come again: the inspector suppresses a
@@ -27,6 +28,9 @@ use std::{
     sync::mpsc::{SyncSender, TrySendError, sync_channel},
     thread::{Builder, JoinHandle},
 };
+
+#[cfg(test)]
+mod sqlite_store;
 
 /// Most records waiting for the sink, besides the one it has.
 const WAITING: usize = 256;
