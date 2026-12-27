@@ -45,8 +45,9 @@ const WAITING: usize = 256;
 const PATH_UNITS: usize = 1024;
 /// Longest architecture name, in ASCII bytes.
 const ARCH_BYTES: usize = 7;
-/// Longest cleaned version, in Unicode scalar values.
-const VERSION_CHARS: usize = 256;
+/// Longest cleaned name or version, in Unicode scalar values. The same limit as
+/// `MAX_TEXT` in `pe`.
+const TEXT_CHARS: usize = 256;
 
 /// An owned copy of one `Inspected`, each text in an allocation of its exact
 /// length. Not `Debug`, as the text is untrusted.
@@ -56,6 +57,8 @@ struct Record {
     facts: FileFacts,
     arch: Option<Box<str>>,
     incomplete: bool,
+    product: Option<Box<str>>,
+    company: Option<Box<str>>,
     file_version: Option<Box<str>>,
     product_version: Option<Box<str>>,
 }
@@ -70,20 +73,27 @@ impl Record {
         let arch = seen
             .arch
             .is_none_or(|arch| (1..=ARCH_BYTES).contains(&arch.len()) && arch.is_ascii());
-        let versions = [seen.file_version, seen.product_version]
-            .into_iter()
-            .flatten()
-            .all(|version| {
-                !seen.incomplete
-                    && (1..=4 * VERSION_CHARS).contains(&version.len())
-                    && version.chars().count() <= VERSION_CHARS
-            });
-        (path && arch && versions).then(|| Self {
+        let texts = [
+            seen.product,
+            seen.company,
+            seen.file_version,
+            seen.product_version,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|text| {
+            !seen.incomplete
+                && (1..=4 * TEXT_CHARS).contains(&text.len())
+                && text.chars().count() <= TEXT_CHARS
+        });
+        (path && arch && texts).then(|| Self {
             route: seen.route,
             path: seen.path.into(),
             facts: *seen.facts,
             arch: seen.arch.map(Into::into),
             incomplete: seen.incomplete,
+            product: seen.product.map(Into::into),
+            company: seen.company.map(Into::into),
             file_version: seen.file_version.map(Into::into),
             product_version: seen.product_version.map(Into::into),
         })
@@ -96,6 +106,8 @@ impl Record {
             facts: &self.facts,
             arch: self.arch.as_deref(),
             incomplete: self.incomplete,
+            product: self.product.as_deref(),
+            company: self.company.as_deref(),
             file_version: self.file_version.as_deref(),
             product_version: self.product_version.as_deref(),
         }
@@ -236,6 +248,8 @@ pub mod tests {
             facts: &FACTS,
             arch: None,
             incomplete: false,
+            product: None,
+            company: None,
             file_version: None,
             product_version: None,
         }
@@ -287,9 +301,9 @@ pub mod tests {
             // Mixed case and pairs of surrogates, up to the last unit.
             let pairs = format!(r"C:\Aab{}", "\u{1f600}".repeat(509));
             assert_eq!(pairs.encode_utf16().count(), 1024);
-            // The most bytes a path and a version can have.
+            // The most bytes a path and any other text can have.
             let wide = "\u{20ac}".repeat(1024);
-            let version = "\u{1f600}".repeat(256);
+            let text = "\u{1f600}".repeat(256);
             let high = FileFacts {
                 size: 0,
                 created: 1,
@@ -305,7 +319,9 @@ pub mod tests {
                     route: Route::Startup,
                     facts: &high,
                     arch: Some("ARM64EC"),
-                    file_version: Some(&version),
+                    product: Some(&text),
+                    company: Some("Contoso"),
+                    file_version: Some(&text),
                     product_version: Some("1.2 (b)"),
                     ..bare(&pairs)
                 },
@@ -317,10 +333,12 @@ pub mod tests {
                     ..bare(&wide)
                 },
                 Inspected {
-                    product_version: Some(&version),
+                    company: Some(&text),
+                    product_version: Some(&text),
                     ..bare("C:\\A.exe")
                 },
                 Inspected {
+                    product: Some("Contoso Tool"),
                     file_version: Some("1"),
                     ..bare("C:\\a.EXE")
                 },
@@ -373,20 +391,27 @@ pub mod tests {
             }
             // Too many characters, within the byte limit and beyond it.
             let long = ["1".repeat(257), "\u{1f600}".repeat(257)];
-            for (version, incomplete) in [
+            for (text, incomplete) in [
                 ("", false),
                 (&long[0], false),
                 (&long[1], false),
                 ("1", true),
             ] {
+                let (good, text) = (Inspected { incomplete, ..good }, Some(text));
                 refuse(Inspected {
-                    incomplete,
-                    file_version: Some(version),
+                    product: text,
                     ..good
                 });
                 refuse(Inspected {
-                    incomplete,
-                    product_version: Some(version),
+                    company: text,
+                    ..good
+                });
+                refuse(Inspected {
+                    file_version: text,
+                    ..good
+                });
+                refuse(Inspected {
+                    product_version: text,
                     ..good
                 });
             }

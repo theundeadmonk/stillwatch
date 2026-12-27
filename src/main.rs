@@ -242,8 +242,8 @@ enum Route {
 }
 
 /// An executable inspected in full mode, borrowed from the report under way. It
-/// is new or changed, or was refused when last offered. Text is untrusted, and
-/// `path` is not made safe to print.
+/// is new or changed, or was refused when last offered. Text is untrusted and not
+/// made safe to print. The names and versions are only what the file claims.
 #[derive(Debug, PartialEq, Eq)]
 struct Inspected<'a> {
     route: Route,
@@ -252,9 +252,11 @@ struct Inspected<'a> {
     path: &'a str,
     facts: &'a FileFacts,
     arch: Option<&'a str>,
-    /// The version details could not be read completely, so both versions are
-    /// `None`. If false, a version that is `None` is missing from the file.
+    /// The version details could not be read completely, so both names and both
+    /// versions are `None`. If false, one that is `None` is missing from the file.
     incomplete: bool,
+    product: Option<&'a str>,
+    company: Option<&'a str>,
     file_version: Option<&'a str>,
     product_version: Option<&'a str>,
 }
@@ -361,6 +363,8 @@ fn deliver_observed<C: Cleanup>(
             facts,
             arch: metadata.arch.as_deref(),
             incomplete,
+            product: metadata.product.as_deref(),
+            company: metadata.company.as_deref(),
             file_version: metadata.file_version.as_deref(),
             product_version: metadata.product_version.as_deref(),
         });
@@ -1348,13 +1352,23 @@ mod tests {
         });
     }
 
-    /// Reports `path`, a new or changed x64 file with the given completeness,
-    /// file version and product version. Returns the facts offered, which must
+    /// The product, company, file version and product version that
+    /// `listed_fixture` claims.
+    const LISTED: [Option<&str>; 4] = [
+        Some("Contoso Tool"),
+        Some("Contoso"),
+        Some("1.2.3.4 (release)"),
+        Some("1.2"),
+    ];
+
+    /// Reports `path`, a new or changed x64 file with the given completeness
+    /// and texts, in the order of `LISTED`. Returns the facts offered, which must
     /// match the file on disk, and the row.
     fn offered(
         route: Route,
         path: &str,
-        (incomplete, file_version, product_version): (bool, Option<&str>, Option<&str>),
+        incomplete: bool,
+        [product, company, file_version, product_version]: [Option<&str>; 4],
     ) -> (FileFacts, String) {
         let lifecycle = Lifecycle::new(NoEtw);
         let mut out = Vec::new();
@@ -1366,6 +1380,8 @@ mod tests {
                 facts: seen.facts,
                 arch: Some("x64"),
                 incomplete,
+                product,
+                company,
                 file_version,
                 product_version,
             };
@@ -1403,7 +1419,7 @@ mod tests {
             let path = file.to_str().unwrap();
             let checks = CHECKS.get();
             std::fs::write(&file, incomplete(0)).unwrap();
-            let (listed, _) = offered(Route::Startup, path, (true, None, None));
+            let (listed, _) = offered(Route::Startup, path, true, [None; 4]);
             // The same file started again adds nothing.
             let mut out = Vec::new();
             assert!(!unoffered(&Lifecycle::new(NoEtw), &mut out, path));
@@ -1411,8 +1427,7 @@ mod tests {
             // Rewritten in place, it is the same file with new evidence.
             let image = listed_fixture();
             std::fs::write(&file, &image).unwrap();
-            let versions = (false, Some("1.2.3.4 (release)"), Some("1.2"));
-            let (started, _) = offered(Route::Live, path, versions);
+            let (started, _) = offered(Route::Live, path, false, LISTED);
             assert_ne!(started.size, listed.size);
             assert_eq!(started.size, image.len() as u64);
             assert_eq!(started.file, listed.file);
@@ -1421,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn offered_paths_are_exact_and_missing_versions_are_not_incomplete() {
+    fn offered_paths_are_exact_and_missing_details_are_not_incomplete() {
         fresh(|| {
             assert!(install(Inspector::new(Mode::Full)));
             let folder = Fixture::new("exact");
@@ -1430,19 +1445,18 @@ mod tests {
             let file = folder.path("TOOL\u{2028}\u{202e}A.Exe");
             std::fs::write(&file, listed_fixture()).unwrap();
             let asked = file.to_str().unwrap();
-            let versions = (false, Some("1.2.3.4 (release)"), Some("1.2"));
-            let (_, row) = offered(Route::Live, asked, versions);
+            let (_, row) = offered(Route::Live, asked, false, LISTED);
             assert!(row.contains(asked));
 
-            // Without its resource directory, an image has no versions to
-            // read.
+            // Without its resource directory, an image has no names or
+            // versions to read.
             let mut unversioned = listed_fixture();
             let header = le32(&unversioned, 0x3c).unwrap() as usize;
             unversioned[header + 24 + 128..][..8].fill(0);
             let file = folder.path("none.exe");
             std::fs::write(&file, unversioned).unwrap();
             let path = file.to_str().unwrap();
-            offered(Route::Startup, path, (false, None, None));
+            offered(Route::Startup, path, false, [None; 4]);
         });
     }
 
@@ -1623,7 +1637,7 @@ mod tests {
             // Whether that is one row for a changed file.
             let changed = |out: String| out.contains("\tchanged ") && out.lines().count() == 1;
             // What the sink must get for the file as it is now, which a new
-            // inspector reads independently.
+            // inspector reads independently. Complete ones claim both names.
             let expect = |route, path: &str| {
                 let found = Inspector::new(Mode::Full).lookup_with_facts(path, false);
                 let Ok(Some(Found::Report {
@@ -1633,12 +1647,15 @@ mod tests {
                 else {
                     panic!("not inspected");
                 };
+                let [product, company, ..] = if launch.incomplete { [None; 4] } else { LISTED };
                 snapshot(&Inspected {
                     route,
                     path,
                     facts: &facts,
                     arch: Some("x64"),
                     incomplete: launch.incomplete,
+                    product,
+                    company,
                     file_version: launch.metadata.file_version.as_deref(),
                     product_version: launch.metadata.product_version.as_deref(),
                 })
@@ -1704,13 +1721,28 @@ mod tests {
             assert_eq!(sight(&mut worker, Route::Live, &path), "");
             assert!(worker.has_room());
 
+            // A complete one that stays as it was is offered with both names,
+            // again silently and only once.
+            assert_eq!(worker.offer(&filler), Offer::Queued);
+            image.push(0);
+            std::fs::write(&path, &image).unwrap();
+            assert!(changed(sight(&mut worker, Route::Startup, &path)));
+            make_room(&worker);
+            let named = expect(Route::Live, &respelled);
+            assert!(named.contains("\"Contoso Tool\"") && named.contains("\"Contoso\""));
+            assert_eq!(sight(&mut worker, Route::Live, &respelled), "");
+            make_room(&worker);
+            assert_eq!(sight(&mut worker, Route::Live, &path), "");
+            assert!(worker.has_room());
+            assert_eq!(summary(), warned);
+
             // Recovering a version does not undo the loss.
             assert!(worker.lost());
             drop(gate);
             assert!(!reap(worker.close()));
             let filler = snapshot(&filler);
-            let mut expected = vec![filler.clone(); 252];
-            expected.extend([second, filler, last]);
+            let mut expected = vec![filler.clone(); 250];
+            expected.extend([second, filler.clone(), last, filler, named]);
             assert!(sunk.iter().eq(expected));
         });
     }
