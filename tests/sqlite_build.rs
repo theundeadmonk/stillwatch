@@ -160,7 +160,7 @@ fn bundled_sqlite_has_restricted_settings() {
         SQLITE_CONSTRAINT_DATATYPE
     );
 
-    // A failed statement leaves the transaction open until the rollback.
+    // A failed CHECK leaves the transaction open until the rollback.
     assert_eq!(db.run(c"BEGIN; INSERT INTO item VALUES (2)"), SQLITE_OK);
     assert_eq!(
         db.run(c"INSERT INTO item VALUES (-1)"),
@@ -171,4 +171,46 @@ fn bundled_sqlite_has_restricted_settings() {
     assert_eq!(db.run(c"ROLLBACK"), SQLITE_OK);
     assert!(!db.in_transaction());
     assert_eq!(db.integer(count), 1);
+
+    let node_count = c"SELECT count(*) FROM node";
+    assert_eq!(
+        db.run(
+            c"CREATE TABLE node (
+                id INTEGER PRIMARY KEY,
+                parent INTEGER REFERENCES node(id) DEFERRABLE INITIALLY DEFERRED
+            ) STRICT;
+            INSERT INTO node VALUES (1, NULL)"
+        ),
+        SQLITE_OK
+    );
+
+    // OR ROLLBACK ends the transaction and undoes its earlier valid insert.
+    assert_eq!(db.run(c"BEGIN; INSERT INTO node VALUES (2, 1)"), SQLITE_OK);
+    assert!(db.in_transaction());
+    assert_eq!(db.integer(node_count), 2);
+    assert_eq!(
+        db.run(c"INSERT OR ROLLBACK INTO node VALUES (1, NULL)"),
+        SQLITE_CONSTRAINT_PRIMARYKEY
+    );
+    assert!(!db.in_transaction());
+    assert_eq!(db.integer(node_count), 1);
+
+    // A deferred foreign key fails only at COMMIT, which leaves the
+    // transaction open with its changes pending.
+    assert_eq!(db.run(c"BEGIN; INSERT INTO node VALUES (2, 1)"), SQLITE_OK);
+    assert_eq!(db.run(c"INSERT INTO node VALUES (3, 99)"), SQLITE_OK);
+    assert_eq!(db.run(c"COMMIT"), SQLITE_CONSTRAINT_FOREIGNKEY);
+    assert!(db.in_transaction());
+    assert_eq!(db.integer(node_count), 3);
+    assert_eq!(db.run(c"ROLLBACK"), SQLITE_OK);
+    assert!(!db.in_transaction());
+    assert_eq!(db.integer(node_count), 1);
+
+    // The same connection can still commit.
+    assert_eq!(
+        db.run(c"BEGIN; INSERT INTO node VALUES (2, 1); COMMIT"),
+        SQLITE_OK
+    );
+    assert!(!db.in_transaction());
+    assert_eq!(db.integer(node_count), 2);
 }
