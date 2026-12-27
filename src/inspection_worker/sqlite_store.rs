@@ -1,12 +1,13 @@
 //! A worker whose sink commits each record to a temporary SQLite database.
 //!
-//! This shows that a worker can store what it takes and that a failed write
-//! ends it with the earlier rows intact. The table is a small fixture, not the
-//! format of any real inventory, and every value here is made up. The paths are
-//! too, or those of generated files.
+//! This shows that a worker can store what it takes, that a failed write ends it
+//! with the earlier rows intact, and that a replacement can then store the files
+//! that are seen again. The table is a small fixture, not the format of any real
+//! inventory, and every value here is made up. The paths are too, or those of
+//! generated files.
 //!
 //! Each row also keeps its place in the order of successful saves. Workers run
-//! one after another here, so that is the order in which records were offered.
+//! one after another here, so that is the order in which those were offered.
 //! It is not when anything launched, nor a sign that no record is missing. The
 //! tests reopen a database that was closed cleanly, never one left by a crash.
 //!
@@ -22,7 +23,7 @@
 
 use super::{
     Offer, Worker,
-    tests::{bare, next, reap},
+    tests::{bare, next, reap, until},
 };
 use crate::{
     Inspected, Outcome, Route,
@@ -1080,6 +1081,97 @@ fn a_first_failed_check_has_no_facts_and_only_its_own_key_ends_the_wait() {
         assert_eq!(saves.iter().collect::<Vec<_>>(), [Ok(())]);
         let live = alone(4, listed(Route::Live, path));
         assert_eq!(store.rows(), [startup, other_case, live]);
+        store.remove();
+    });
+}
+
+#[test]
+fn a_replacement_saves_unchanged_files_seen_again_after_a_failed_save() {
+    bounded(|| {
+        assert!(install(Inspector::new(Mode::Full)));
+        let store = Store::new("store-replaced");
+        let folder = Fixture::new("replaced");
+        let paths = ["A.EXE", "a.exe", "b.exe", "c.exe"].map(|name| folder.path(name));
+        let [upper, path, queued, unsent] = paths.each_ref().map(|path| path.to_str().unwrap());
+        let mut image = listed_fixture();
+        fs::write(path, &image).unwrap();
+        let first = alone(1, listed(Route::Live, path));
+
+        // The sink holds each record until released. Every save after the first
+        // fails once it has staged its row.
+        let database = store.file.clone();
+        let (take, taken) = channel();
+        let (gate, held) = channel();
+        let (show, saves) = channel();
+        let mut writes: &[&CStr] = &[UPSERT];
+        let mut old = Worker::start(move |outcome| {
+            take.send(()).unwrap();
+            wait(&held);
+            let saved = commit(&database, writes, &Row::new(1, &outcome));
+            writes = &[UPSERT, INSERT];
+            let result = saved.as_ref().map(|_| ()).map_err(|_| ());
+            show.send(saved).unwrap();
+            result
+        })
+        .unwrap();
+        assert!(sight(&mut old, Route::Live, path).ends_with("\tnew\n"));
+        next(&taken);
+        gate.send(()).unwrap();
+        assert_eq!(next(&saves), Ok(()));
+
+        // The second version is held while another file is queued behind it.
+        image.push(0);
+        for path in [path, queued, unsent] {
+            fs::write(path, &image).unwrap();
+        }
+        assert!(sight(&mut old, Route::Live, path).contains("\tchanged "));
+        next(&taken);
+        assert!(sight(&mut old, Route::Live, queued).ends_with("\tnew\n"));
+        // Both were accepted, so from here only the worker's end is a loss.
+        assert!(!old.lost());
+        gate.send(()).unwrap();
+        let refusal = Refusal::Write {
+            code: SQLITE_CONSTRAINT_PRIMARYKEY,
+            open: true,
+            open_after_rollback: false,
+        };
+        assert_eq!(next(&saves), Err(refusal));
+        until(|| old.lost());
+        assert!(sight(&mut old, Route::Live, unsent).ends_with("\tnew\n"));
+        assert!(!reap(old.close()));
+        // The sink never got the queued file.
+        assert_eq!(taken.iter().count(), 0);
+        assert_eq!(saves.iter().count(), 0);
+        assert_eq!(store.rows(), [first]);
+
+        // Each route and spelling is due once, though the inspector tracks both
+        // spellings as one file that has not changed.
+        let (worker, saves) = store.start(1, &[UPSERT]);
+        let mut worker = worker.recovering();
+        let due = [
+            (Route::Startup, path),
+            (Route::Live, upper),
+            (Route::Live, path),
+            (Route::Live, queued),
+            (Route::Live, unsent),
+        ];
+        for (route, path) in due {
+            assert_eq!(sight(&mut worker, route, path), "");
+            assert_eq!(next(&saves), Ok(()));
+        }
+        for (route, path) in due {
+            assert_eq!(sight(&mut worker, route, path), "");
+        }
+        assert_eq!(summary(), None);
+        // This says nothing of the old worker, whose loss stands.
+        assert!(reap(worker.close()));
+        assert_eq!(saves.iter().count(), 0);
+        // The order goes on from the only earlier save, whose row was replaced.
+        let rows: Vec<_> = (2..)
+            .zip(due)
+            .map(|(saved, (route, path))| alone(saved, listed(route, path)))
+            .collect();
+        assert_eq!(store.rows(), rows);
         store.remove();
     });
 }
