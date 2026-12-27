@@ -22,9 +22,21 @@
 //! Files left uncached by a full inventory are offered at every sighting anyway.
 //! Another sighting may never come, so one refusal marks the whole session as
 //! having a gap, apart from the queue and for good, and no later success clears
-//! it. An offer that is queued is only pending, and is not made again if the sink
-//! then fails. Neither it nor the absence of a gap says that anything was stored,
-//! or that every process start was seen or inspected.
+//! it. An offer that is queued is only pending, and this worker never makes it
+//! again if the sink then fails. Neither it nor the absence of a gap says that
+//! anything was stored, or that every process start was seen or inspected.
+//!
+//! What a failed worker had queued, or is offered after it ended, is lost, and
+//! the inspector still suppresses those files while they are unchanged. A new
+//! worker made `recovering` may take over on the same reporting thread. It knows
+//! nothing of the old one, so it asks for every unchanged file that is seen while
+//! there is room, until an inspection by that route and exact path, complete or
+//! not, is queued to it. Nothing old is replayed, and a file that is not seen
+//! again stays missing.
+//!
+//! The caller must have closed the old worker and had its answer before the new
+//! one gets anything, which the types do not enforce. It must also keep that
+//! answer: a clean end of the new worker does not repair the gap of the old one.
 //!
 //! To end in order, stop the reports, `close` the worker, then call `finish`
 //! until it gives an answer. None of these waits for the sink, and nothing here
@@ -53,6 +65,8 @@ mod sqlite_store;
 const WAITING: usize = 256;
 /// Most failures remembered until their file is inspected, over both routes.
 const PENDING: usize = 256;
+/// Most queued inspections a replacement remembers, over both routes.
+const RECOVERED: usize = 10_000;
 /// Longest path the inspector resolves, in UTF-16 units.
 const PATH_UNITS: usize = 1024;
 /// Longest architecture name, in ASCII bytes.
@@ -177,6 +191,9 @@ pub struct Worker {
     /// The exact paths whose last inspection by a route failed and was offered,
     /// with none queued since. Indexed by route, and `PENDING` at most together.
     pending: [HashSet<Box<str>>; 2],
+    /// Only in a replacement: the exact paths of which an inspection by a route
+    /// was queued here. Indexed by route, and `RECOVERED` at most together.
+    recovered: Option<[HashSet<Box<str>>; 2]>,
     draining: Draining,
 }
 
@@ -204,8 +221,16 @@ impl Worker {
             queued: 0,
             taken,
             pending: Default::default(),
+            recovered: None,
             draining: Draining { thread, gap: false },
         })
+    }
+
+    /// Makes this new worker the replacement of one that has finished: `retry`
+    /// also asks for each file of which no inspection was queued here yet.
+    pub fn recovering(mut self) -> Self {
+        self.recovered = Some(Default::default());
+        self
     }
 
     /// Whether the queue seems to have room and the worker has not ended. Only a
@@ -224,6 +249,7 @@ impl Worker {
         };
         if offer == Offer::Queued {
             self.pending[seen.route as usize].remove(seen.path);
+            self.note_recovered(seen.route, seen.path);
         }
         self.draining.gap |= offer != Offer::Queued;
         offer
@@ -251,6 +277,19 @@ impl Worker {
         offer
     }
 
+    /// Ends the wait of a replacement for `path`, whose inspection was queued.
+    fn note_recovered(&mut self, route: Route, path: &str) {
+        if let Some(recovered) = &mut self.recovered
+            && !recovered[route as usize].contains(path)
+        {
+            // Forgetting only makes files due again, which costs a read each.
+            if recovered.iter().map(HashSet::len).sum::<usize>() >= RECOVERED {
+                *recovered = Default::default();
+            }
+            recovered[route as usize].insert(path.into());
+        }
+    }
+
     fn send(&mut self, item: Item) -> Offer {
         match self.sender.try_send(item) {
             Ok(()) => {
@@ -276,10 +315,18 @@ impl Worker {
     }
 }
 
-/// All of a session's reports must go to the same worker.
+/// All of a session's reports must go to the same worker, or from some point on
+/// to a `recovering` one once the last has finished.
 impl Observer for Worker {
     fn retry(&self, route: Route, path: &str, missed: bool) -> bool {
-        self.has_room() && (missed || self.pending[route as usize].contains(path))
+        // A path that cannot be queued would stay due for good.
+        let unrecovered = |recovered: &[HashSet<Box<str>>; 2]| {
+            valid_path(path) && !recovered[route as usize].contains(path)
+        };
+        self.has_room()
+            && (missed
+                || self.pending[route as usize].contains(path)
+                || self.recovered.as_ref().is_some_and(unrecovered))
     }
 
     fn observe(&mut self, outcome: Outcome<'_>) -> bool {
@@ -381,7 +428,7 @@ pub mod tests {
     }
 
     /// Waits until `done` holds.
-    fn until(done: impl Fn() -> bool) {
+    pub fn until(done: impl Fn() -> bool) {
         let start = Instant::now();
         while !done() {
             assert!(start.elapsed() < PATIENCE, "nothing came");
@@ -619,6 +666,33 @@ pub mod tests {
             assert!(!reap(worker.close()));
             // The other 254 failures, the repeated one and the inspection.
             assert_eq!(sunk.iter().count(), 256);
+        });
+    }
+
+    #[test]
+    fn a_replacement_that_remembers_too_many_files_only_asks_for_them_again() {
+        bounded(|| {
+            let (worker, gate, _sunk) = gated(|| Ok(()));
+            drop(gate);
+            let mut worker = worker.recovering();
+            let (old, last, new) = (r"C:\old.exe", r"C:\last.exe", r"C:\new.exe");
+            // Over both routes, one less than are remembered.
+            let [startup, live] = worker.recovered.as_mut().unwrap();
+            startup.insert(old.into());
+            live.extend((2..RECOVERED).map(|n| format!(r"C:\{n}.exe").into()));
+
+            // The last to fit, and again, which takes no other place.
+            for _ in 0..2 {
+                assert_eq!(worker.offer(&bare(last)), Offer::Queued);
+                assert!(!worker.retry(Route::Startup, old, false));
+                assert!(!worker.retry(Route::Live, last, false));
+            }
+            assert!(worker.retry(Route::Live, new, false));
+            assert_eq!(worker.offer(&bare(new)), Offer::Queued);
+            assert!(!worker.retry(Route::Live, new, false));
+            assert!(worker.retry(Route::Startup, old, false));
+            assert!(worker.retry(Route::Live, last, false));
+            assert!(reap(worker.close()));
         });
     }
 
