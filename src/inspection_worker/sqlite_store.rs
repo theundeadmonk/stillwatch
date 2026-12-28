@@ -33,10 +33,12 @@
 //! The sink opens the database anew for each record, with one exception. The
 //! worker of `exclusive` keeps one connection from before its first record until
 //! after its last, which locks out all others. It needs a database in WAL mode,
-//! which only `Store::in_wal_mode` makes, from a new one. There any refusal ends
-//! the worker, even a pause, which is a choice for this fixture and not a policy.
-//! If it is refused at the start, all that was queued by then is lost. The limits
-//! in pages are those of the database and do not bound the log beside it.
+//! which only `Store::in_wal_mode` makes, from a new one. There too a pause only
+//! skips its record, and any other refusal ends the worker. So a clean end does
+//! not say that every record was saved here either, and the attempt stays pending
+//! if one was not. If the worker is refused at the start, all that was queued by
+//! then is lost. The limits in pages are those of the database and do not bound
+//! the log beside it.
 //!
 //! The worker of `patient` does the same, but begins its attempt itself and waits
 //! if another connection is in the way before it has its lock. What is offered
@@ -50,8 +52,8 @@
 mod session;
 
 use self::session::{
-    Attempt, CREATE, Cause, Check, Database, Facts, Finisher, Handoff, LIMITS, Limits, Refusal,
-    Row, SET_PAGE, Saver, Statement, Status, Versions, token,
+    Attempt, CREATE, Cause, Check, Database, Facts, Finisher, Handled, Handoff, LIMITS, Limits,
+    Refusal, Row, SET_PAGE, Saver, Statement, Status, Versions, token,
 };
 use super::{
     Draining, Offer, Worker,
@@ -375,12 +377,13 @@ impl Store {
 }
 
 /// Starts a worker for `scope` that saves through one connection of its own. It
-/// shows each commit while that is open, and a refusal once it is closed.
-fn exclusive(saver: Saver, scope: i64) -> (Worker, Receiver<Result<(), Refusal>>) {
+/// shows each record saved or skipped while that is open, and a refusal once it is
+/// closed.
+fn exclusive(saver: Saver, scope: i64) -> (Worker, Receiver<Result<Handled, Refusal>>) {
     let (show, saves) = channel();
     let worker = Worker::run(move |items| {
         let rows = items.map(|item| Row::new(scope, &item.view()));
-        let ended = saver.save_all(rows, || show.send(Ok(())).unwrap());
+        let ended = saver.save_all(rows, |handled| show.send(Ok(handled)).unwrap());
         ended.map_err(|refusal| show.send(Err(refusal)).unwrap())
     });
     (worker.unwrap(), saves)
@@ -448,8 +451,8 @@ struct Shown {
     waiting: Receiver<()>,
     /// The attempt, once it began.
     begun: Receiver<(Attempt, Finisher)>,
-    /// Each commit, and then the refusal that ended it, if any.
-    saves: Receiver<Result<(), Refusal>>,
+    /// Each record saved or skipped, and then the refusal that ended it, if any.
+    saves: Receiver<Result<Handled, Refusal>>,
 }
 
 /// Starts a worker for `scope` that begins its own attempt, told of `known_gap`,
@@ -476,10 +479,10 @@ fn patient(store: &Store, scope: i64, known_gap: bool, delay: Duration) -> (Pati
         let ended = started.and_then(|(attempt, saver, finisher)| {
             let _ = hand.send((attempt, finisher));
             let rows = items.map(|item| Row::new(scope, &item.view()));
-            let saved = || {
-                let _ = show.send(Ok(()));
+            let handled = |handled| {
+                let _ = show.send(Ok(handled));
             };
-            saver.save_all_retrying(rows, saved, |refusal| retry.again(refusal))
+            saver.save_all_retrying(rows, handled, |refusal| retry.again(refusal))
         });
         ended.map_err(|refusal| {
             let _ = show.send(Err(refusal));
@@ -1444,7 +1447,8 @@ fn one_connection_saves_every_record_alone_or_fails_before_the_first() {
         let drained = reap(worker.close());
         let finished = finisher.finish(Handoff { drained, ..SURE });
         // Checked only now, so that no failure leaves the file in use.
-        assert_eq!([first, second], [(); 2].map(|()| (Offer::Queued, Ok(()))));
+        let saved = || (Offer::Queued, Ok(Handled::Saved));
+        assert_eq!([first, second], [saved(), saved()]);
         assert!(beside.as_ref().is_err_and(is_busy), "{beside:?}");
         assert!(drained);
         assert_eq!(saves.iter().count(), 0);
@@ -1509,7 +1513,7 @@ fn a_patient_worker_saves_what_was_queued_once_a_reader_is_gone() {
         assert_eq!(offers, [Offer::Queued; 3]);
         assert_eq!(early, Err(TryRecvError::Empty));
         assert_eq!(released, (Ok(()), SQLITE_OK));
-        assert_eq!(commits, [(); 3].map(Ok));
+        assert_eq!(commits, [Handled::Saved; 3].map(Ok));
         assert!(drained);
         assert_eq!(finished, Ok(()));
         // It warned once, however often it tried.
@@ -1597,6 +1601,52 @@ fn a_stop_gives_a_patient_worker_one_last_try_that_saves_everything() {
 }
 
 #[test]
+fn a_patient_worker_skips_a_new_key_at_the_pause_and_saves_the_known_ones() {
+    bounded(|| {
+        let mut store = Store::in_wal_mode("store-skipped");
+        let (a, b) = (r"C:\App\a.exe", r"C:\App\b.exe");
+        let seeded = store.deliver(1, Saver::save, &[bare(a), bare(b)]);
+        assert_eq!(seeded, (true, vec![]));
+        store.limits.pause = store.pages();
+        let reader = Database::open(&store.file, SQLITE_OPEN_READONLY).unwrap();
+        let mut held = reader.prepare(HOLD).unwrap();
+        let reading = held.step();
+        let (mut patient, shown) = patient(&store, 1, false, ENDLESS);
+        let (attempt, finisher) = next(&shown.begun);
+        next(&shown.waiting);
+        let updated = |path, version| Inspected {
+            file_version: Some(version),
+            ..bare(path)
+        };
+        let items = [updated(a, "2.0"), bare(r"C:\App\c.exe"), updated(b, "3.0")];
+        let offers = items.each_ref().map(|item| patient.worker.offer(item));
+        let released = (held.finish(), reader.close());
+        let drained = reap(patient.close());
+        // The caller has no doubt, so only the skipped record can tell.
+        let finished = finisher.finish(SURE);
+        assert_eq!(reading, Ok(true));
+        assert_eq!(offers, [Offer::Queued; 3]);
+        assert_eq!(released, (Ok(()), SQLITE_OK));
+        assert!(drained);
+        let saves: Vec<_> = shown.saves.iter().collect();
+        let expected = [Handled::Saved, Handled::Skipped, Handled::Saved];
+        assert_eq!(saves, expected.map(Ok));
+        assert_eq!(finished, Err(Cause::Uncertain.into()));
+        // The skipped one took no number.
+        let [a, _, b] = items.each_ref().map(|item| Row::of(1, item));
+        let rows = vec![alone(3, a), alone(4, b)];
+        let uncertain = Status::Pending { prior: false };
+        assert_eq!(store.read(attempt), (uncertain, rows));
+        assert_eq!(store.number(c"SELECT last FROM counter"), 4);
+
+        // The next attempt shows the gap, though its caller tells of none.
+        drop(store.begin(false).unwrap());
+        assert_eq!(store.status(), Status::Pending { prior: true });
+        store.remove();
+    });
+}
+
+#[test]
 fn a_patient_worker_blocked_by_a_writer_begins_only_one_attempt() {
     bounded(|| {
         let store = Store::in_wal_mode("store-unbegun");
@@ -1620,7 +1670,8 @@ fn a_patient_worker_blocked_by_a_writer_begins_only_one_attempt() {
         assert_eq!(finished, Ok(()));
         assert_eq!(shown.begun.iter().count(), 0);
         assert_eq!(shown.waiting.iter().count(), 0);
-        assert_eq!(shown.saves.iter().collect::<Vec<_>>(), [Ok(())]);
+        let saves: Vec<_> = shown.saves.iter().collect();
+        assert_eq!(saves, [Ok(Handled::Saved)]);
         assert_eq!(Some(attempt), Attempt::new(1));
         let rows = vec![alone(1, Row::of(1, &item))];
         let clean = Status::Finished { prior: false };
