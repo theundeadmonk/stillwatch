@@ -5,7 +5,8 @@
 //! which alone can take the mark away, and only if nothing went unsaved. An
 //! attempt that is abandoned, fails or lacks any assurance stays pending, and the
 //! next one turns that into a sticky mark that something earlier may be missing.
-//! Nothing here clears that mark, tries anything again or undoes a commit.
+//! Nothing here clears that mark, undoes a commit or tries anything again, but
+//! for the start of `save_all_retrying` if its caller says so.
 //!
 //! The database names only its latest attempt, and `read` answers only for the
 //! one it is asked about. A finished attempt means that its caller vouched for
@@ -781,23 +782,44 @@ impl Saver {
     pub fn save_all(
         self,
         rows: impl Iterator<Item = Row>,
+        saved: impl FnMut(),
+    ) -> Result<(), Refusal> {
+        self.save_all_retrying(rows, saved, |_| false)
+    }
+
+    /// Like `save_all`, but asks `again` about each refusal that comes before the
+    /// connection has its lock, and then starts over with a new connection if
+    /// told to. No row was asked for by then. Once it has the lock, any refusal
+    /// is final. Only the final one keeps the attempt from finishing.
+    pub fn save_all_retrying(
+        self,
+        mut rows: impl Iterator<Item = Row>,
         mut saved: impl FnMut(),
+        mut again: impl FnMut(&Refusal) -> bool,
     ) -> Result<(), Refusal> {
         let target = &self.target;
-        let ended = with(&target.file, SQLITE_OPEN_READWRITE, |db| {
-            db.run(EXCLUSIVE)?;
-            db.run(SET_FULL)?;
-            if db.number(c"PRAGMA synchronous")? != 2 {
-                return Err(Cause::Sqlite(SQLITE_MISMATCH));
+        let mut locked = false;
+        let ended = loop {
+            let ended = with(&target.file, SQLITE_OPEN_READWRITE, |db| {
+                db.run(EXCLUSIVE)?;
+                db.run(SET_FULL)?;
+                if db.number(c"PRAGMA synchronous")? != 2 {
+                    return Err(Cause::Sqlite(SQLITE_MISMATCH));
+                }
+                // Changes nothing, but gets the lock and checks the database.
+                change(db, target.limits, |_| Ok(()))?;
+                locked = true;
+                for row in rows.by_ref() {
+                    target.save(db, &row, |_| Ok(()))?;
+                    saved();
+                }
+                Ok(())
+            });
+            match ended {
+                Err(refusal) if !locked && again(&refusal) => {}
+                ended => break ended,
             }
-            // Changes nothing, but gets the lock and checks the database.
-            change(db, target.limits, |_| Ok(()))?;
-            for row in rows {
-                target.save(db, &row, |_| Ok(()))?;
-                saved();
-            }
-            Ok(())
-        });
+        };
         self.note(ended)
     }
 
