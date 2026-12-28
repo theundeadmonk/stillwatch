@@ -18,6 +18,10 @@
 //! history of one database that is trusted. A file that was replaced or restored
 //! may give a number again, and nothing here notices that.
 //!
+//! A `Completion` ties a finished attempt to its file and to the save order it
+//! started from, which tells its own saves from earlier ones. It is only held in
+//! memory, and is no more than what the finish itself means.
+//!
 //! One caller owns a database and must do what nothing here can. It remembers
 //! monitoring that nothing saved, over failed starts and between attempts, until
 //! a `begin` that is told of it succeeds. If its process ends before that, this
@@ -89,6 +93,8 @@ const BEGIN: &CStr = c"UPDATE counter
     WHERE id = 1";
 /// What `BEGIN` made the latest attempt, within the same transaction.
 const BEGUN: &CStr = c"SELECT attempt FROM counter WHERE id = 1";
+/// The order of the latest save, or 0 before the first.
+const LAST: &CStr = c"SELECT last FROM counter WHERE id = 1";
 const FINISH: &CStr = c"UPDATE counter SET pending = 0
     WHERE id = 1 AND attempt = ?1 AND pending = 1";
 const STATUS: &CStr = c"SELECT pending, prior FROM counter WHERE id = 1 AND attempt = ?1";
@@ -745,9 +751,10 @@ pub fn begin(
     known_gap: bool,
 ) -> Result<(Attempt, Saver, Finisher), Refusal> {
     let mismatch = Cause::Sqlite(SQLITE_MISMATCH);
-    let attempt = write(file, limits, |db| {
+    let (attempt, start) = write(file, limits, |db| {
         db.change_one(BEGIN, &[known_gap.into()], mismatch)?;
-        Attempt::new(db.number(BEGUN)?).ok_or(mismatch)
+        let attempt = Attempt::new(db.number(BEGUN)?).ok_or(mismatch)?;
+        Ok((attempt, db.number(LAST)?))
     })?;
     let target = Target {
         file: file.into(),
@@ -759,7 +766,12 @@ pub fn begin(
         target: target.clone(),
         unsaved: Arc::clone(&unsaved),
     };
-    Ok((attempt, saver, Finisher { target, unsaved }))
+    let finisher = Finisher {
+        target,
+        start,
+        unsaved,
+    };
+    Ok((attempt, saver, finisher))
 }
 
 /// The only way to save records in one attempt.
@@ -881,6 +893,8 @@ impl Saver {
 #[must_use = "dropping this leaves the attempt pending"]
 pub struct Finisher {
     target: Target,
+    /// The order of the latest save when the attempt began.
+    start: i64,
     unsaved: Arc<AtomicBool>,
 }
 
@@ -890,6 +904,12 @@ impl Finisher {
     /// pending. If only closing failed, the database says finished, but the caller
     /// must not rely on that.
     pub fn finish(self, handoff: Handoff) -> Result<(), Refusal> {
+        self.finish_with_receipt(handoff).map(drop)
+    }
+
+    /// Like `finish`, and gives the receipt for it. There is none after any
+    /// refusal, even if only closing failed.
+    pub fn finish_with_receipt(self, handoff: Handoff) -> Result<Completion, Refusal> {
         // Nothing while the saver exists. Taking the value also synchronizes
         // with the thread that dropped it.
         let saved = Arc::into_inner(self.unsaved).is_some_and(|unsaved| !unsaved.into_inner());
@@ -903,6 +923,37 @@ impl Finisher {
         } = self.target;
         write(&file, limits, |db| {
             db.change_one(FINISH, &[attempt.0], Cause::Stale)
+        })?;
+        Ok(Completion {
+            file,
+            attempt,
+            start: self.start,
         })
+    }
+}
+
+/// The receipt for one finished attempt, which only its `Finisher` gives.
+///
+/// It is good only while its database has an unbroken history that is trusted.
+/// Once another attempt has begun there, it reads as `Unknown` by itself. The
+/// caller must discard it if the history may have been broken, as when a later
+/// start failed or the file was restored or replaced. Nothing here notices that.
+pub struct Completion {
+    file: CString,
+    attempt: Attempt,
+    start: i64,
+}
+
+impl Completion {
+    /// Like `read`, for this attempt in its own file. Only if it still reads as
+    /// finished, this also gives the save order it started from. Exactly the rows
+    /// with a higher one in the same read were last saved by this attempt.
+    pub fn read<T>(
+        &self,
+        rest: impl FnOnce(&Database) -> Result<T, c_int>,
+    ) -> Result<(Status, Option<i64>, T), Refusal> {
+        let (status, rest) = read(&self.file, self.attempt, rest)?;
+        let finished = matches!(status, Status::Finished { .. });
+        Ok((status, finished.then_some(self.start), rest))
     }
 }
