@@ -261,7 +261,10 @@ mod tests {
             let store = Store::in_wal_mode("store-link");
             let path = "\u{20ac}".repeat(1024);
             let text = "\u{1f600}".repeat(256);
+            let company = "\u{1f601}".repeat(256);
             let longest = Inspected {
+                product: Some(&text),
+                company: Some(&company),
                 file_version: Some(&text),
                 product_version: Some(&text),
                 fixed: Some(FixedVersions {

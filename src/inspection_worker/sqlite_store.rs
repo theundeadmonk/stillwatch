@@ -11,13 +11,14 @@
 //! It is not when anything launched, nor a sign that no record is missing. The
 //! tests reopen a database that was closed cleanly, never one left by a crash.
 //!
-//! A row holds the last check of its file and, apart from it, the versions of
-//! the last complete one. An incomplete or failed check leaves those as they
-//! were, under the order of the save they came from. They are what was once read
-//! at that path, not proof that the same file is still there. The worker is told
-//! of a failed check only by its route, path and reason, so its row has no facts
-//! of the file. The reason is that of the last failure the worker was given. One
-//! that a retry then meets in a file found unchanged is silent, and changes none.
+//! A row holds the last check of its file and, apart from it, the versions and
+//! names of the last complete one. An incomplete or failed check leaves those as
+//! they were, under the order of the save they came from. They are what was once
+//! read at that path, not proof that the same file is still there. The worker is
+//! told of a failed check only by its route, path and reason, so its row has no
+//! facts of the file. The reason is that of the last failure the worker was given.
+//! One that a retry then meets in a file found unchanged is silent, and changes
+//! none.
 //!
 //! A database has two limits in pages. From the lower one on, the sink refuses
 //! a record whose key has no row yet and goes on, so that the known rows can
@@ -87,13 +88,15 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_
 /// Adds a row like a save does, but fails if its key has one.
 const INSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits, created_bits,
         saved, versions_saved,
-        file_version, product_version, fixed_file_bits, fixed_product_bits, reason)
+        file_version, product_version, fixed_file_bits, fixed_product_bits,
+        product_name, company_name, reason)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6,
         (SELECT last FROM counter), iif(?4 = 'complete', (SELECT last FROM counter), NULL),
-        ?7, ?8, ?9, ?10, ?11)";
+        ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
 const SELECT: &CStr = c"SELECT scope, live, path, outcome, size_bits, created_bits,
         saved, versions_saved,
-        file_version, product_version, fixed_file_bits, fixed_product_bits, reason
+        file_version, product_version, fixed_file_bits, fixed_product_bits,
+        product_name, company_name, reason
     FROM file ORDER BY scope, live, path";
 
 /// Every row, sorted by scope, then route, then the bytes of the path.
@@ -154,6 +157,8 @@ impl Statement<'_> {
                 file: unpack(file),
                 product: unpack(product),
             }),
+            product_name: self.text(12),
+            company_name: self.text(13),
         };
         let versions_saved = self.nullable(7);
         assert!(
@@ -161,7 +166,7 @@ impl Statement<'_> {
             "versions without an order"
         );
         let versions = versions_saved.map(|order| (order, versions));
-        let reason = self.text(12).map(|text| {
+        let reason = self.text(14).map(|text| {
             let known = Reason::ALL.into_iter();
             let mut known = known.filter(|reason| token(*reason) == Some(&text));
             known.next().expect("an unknown reason")
@@ -204,8 +209,8 @@ struct Saved {
     /// The save order of `row`.
     saved: i64,
     row: Row,
-    /// The versions of the last complete check of this key and their own save
-    /// order. `None` if there was none, or if `row` is that check.
+    /// The versions and names of the last complete check of this key and their
+    /// own save order. `None` if there was none, or if `row` is that check.
     previous: Option<(i64, Versions)>,
 }
 
@@ -878,12 +883,16 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
             file_version: Some("9.1 (live)"),
             product_version: Some("2026 R1"),
             fixed: Some(high),
+            product: Some("Tool \u{540d}"),
+            company: Some("Contoso"),
             ..bare(path)
         });
         let first = Versions {
             file: Some("9.1 (live)".into()),
             product: Some("2026 R1".into()),
             fixed: Some(high),
+            product_name: Some("Tool \u{540d}".into()),
+            company_name: Some("Contoso".into()),
         };
         let complete = Check::Complete {
             facts: facts(7, 0x8000_0000_0000_0011),
@@ -925,7 +934,8 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
         deliver(Inspected { ..partial });
         expect(7, zero.clone(), Some((3, first)));
 
-        // Lower numbers replace higher ones like any others.
+        // Lower numbers replace higher ones like any others, and a missing name
+        // clears the one before it.
         let low = FixedVersions {
             file: [0; 4],
             product: [0; 4],
@@ -935,6 +945,7 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
             file_version: Some("0.1"),
             product_version: Some("2025"),
             fixed: Some(low),
+            product: Some("Tool 2"),
             ..bare(path)
         });
         let second = Check::Complete {
@@ -943,11 +954,13 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
                 file: Some("0.1".into()),
                 product: Some("2025".into()),
                 fixed: Some(low),
+                product_name: Some("Tool 2".into()),
+                company_name: None,
             },
         };
         expect(8, second, None);
 
-        // A complete check that found no versions leaves none to keep.
+        // A complete check that found no versions or names leaves none to keep.
         deliver(Inspected {
             facts: &seen(9, 10),
             ..bare(path)
@@ -1019,17 +1032,17 @@ fn a_database_of_another_format_is_refused_unchanged() {
         let store = Store::new("store-format");
         // The tables still fit, so only the check keeps an attempt from writing.
         let db = Database::open(&store.file, SQLITE_OPEN_READWRITE).unwrap();
-        db.run(c"PRAGMA user_version = 4").unwrap();
+        db.run(c"PRAGMA user_version = 5").unwrap();
         assert_eq!(db.close(), SQLITE_OK);
         let read = || fs::read(store.folder.path(Store::NAME)).unwrap();
         let before = read();
         // Refused before there is anything to give to a worker.
-        let refusal = refused(Cause::Format(4));
+        let refusal = refused(Cause::Format(5));
         assert_eq!(store.begin(false).err(), Some(refusal));
         // Nor does it say anything of an attempt, here the first there could be.
         let first = Attempt::new(1).unwrap();
         let status = session::read(&store.file, first, |_| Ok(()));
-        assert_eq!(status, Err(refused(Cause::Format(4))));
+        assert_eq!(status, Err(refused(Cause::Format(5))));
         assert!(read() == before, "changed");
         store.remove();
     });
@@ -1120,13 +1133,16 @@ fn a_large_database_refuses_new_keys_and_a_full_one_keeps_its_rows() {
     });
 }
 
-/// The versions that `listed_fixture` claims, as a complete check saves them.
+/// The versions and names that `listed_fixture` claims, as a complete check saves
+/// them.
 fn listed_versions() -> Versions {
-    let [_, _, file, product] = LISTED.map(|text| text.map(Into::into));
+    let [product_name, company_name, file, product] = LISTED.map(|text| text.map(Into::into));
     Versions {
         file,
         product,
         fixed: Some(LISTED_FIXED),
+        product_name,
+        company_name,
     }
 }
 

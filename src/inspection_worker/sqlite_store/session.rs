@@ -51,7 +51,7 @@ use std::{
 };
 
 /// The only `user_version` that is read or written.
-pub const FORMAT: i64 = 5;
+pub const FORMAT: i64 = 6;
 /// The page size of every database here, in bytes. SQLite may choose a larger
 /// one by itself, and it is fixed once the first table is made.
 pub const PAGE: u32 = 4096;
@@ -59,7 +59,7 @@ pub const SET_PAGE: &CStr = c"PRAGMA page_size = 4096";
 /// Each `_bits` column holds an unsigned value as the signed integer of the same
 /// bits, so none of them sorts by value.
 /// `saved` is the value `last` had when the row was last written, and
-/// `versions_saved` the one it had when the four columns after it were.
+/// `versions_saved` the one it had when the six columns after it were.
 /// `reason` is the `token` of a failed check, and NULL for any other.
 /// `attempt` is the latest one, `pending` says whether it has yet to finish, and
 /// `prior` whether anything before it may be missing.
@@ -77,6 +77,8 @@ pub const CREATE: &CStr = c"BEGIN;
         product_version TEXT,
         fixed_file_bits INTEGER,
         fixed_product_bits INTEGER,
+        product_name TEXT,
+        company_name TEXT,
         reason TEXT CHECK ((outcome = 'failed') = (reason IS NOT NULL)),
         PRIMARY KEY (scope, live, path)
     ) STRICT, WITHOUT ROWID;
@@ -88,7 +90,7 @@ pub const CREATE: &CStr = c"BEGIN;
         prior INTEGER NOT NULL CHECK (prior IN (0, 1))
     ) STRICT;
     INSERT INTO counter (id, last, attempt, pending, prior) VALUES (1, 0, NULL, 0, 0);
-    PRAGMA user_version = 5;
+    PRAGMA user_version = 6;
     COMMIT";
 /// A database without any attempt has NULL for its number. Past the largest
 /// integer this fails, as the column takes no other number.
@@ -105,14 +107,15 @@ const STATUS: &CStr = c"SELECT pending, prior FROM counter WHERE id = 1 AND atte
 /// Past the largest integer this fails, as the column takes no other number.
 const ADVANCE: &CStr = c"UPDATE counter SET last = last + 1
     WHERE id = 1 AND attempt = ?1 AND pending = 1";
-/// The versions are replaced together, even by none, or not at all. The reason
-/// is always replaced, as it says nothing but how the last check went.
+/// The versions and names are replaced together, even by none, or not at all.
+/// The reason is always replaced, as it says nothing but how the last check went.
 const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits, created_bits,
         saved, versions_saved,
-        file_version, product_version, fixed_file_bits, fixed_product_bits, reason)
+        file_version, product_version, fixed_file_bits, fixed_product_bits,
+        product_name, company_name, reason)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6,
         (SELECT last FROM counter), iif(?4 = 'complete', (SELECT last FROM counter), NULL),
-        ?7, ?8, ?9, ?10, ?11)
+        ?7, ?8, ?9, ?10, ?11, ?12, ?13)
     ON CONFLICT (scope, live, path)
     DO UPDATE SET outcome = excluded.outcome, size_bits = excluded.size_bits,
         created_bits = excluded.created_bits, saved = excluded.saved,
@@ -126,6 +129,10 @@ const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits,
             excluded.fixed_file_bits, file.fixed_file_bits),
         fixed_product_bits = iif(excluded.outcome = 'complete',
             excluded.fixed_product_bits, file.fixed_product_bits),
+        product_name = iif(excluded.outcome = 'complete',
+            excluded.product_name, file.product_name),
+        company_name = iif(excluded.outcome = 'complete',
+            excluded.company_name, file.company_name),
         reason = excluded.reason";
 /// Keeps every lock that the connection gets until it is closed. If this comes
 /// before anything is read, the first access to a database in WAL mode locks out
@@ -365,9 +372,15 @@ impl Database {
                 statement.bind_integer(9, pack(fixed.file))?;
                 statement.bind_integer(10, pack(fixed.product))?;
             }
+            if let Some(text) = &versions.product_name {
+                statement.bind_text(11, text)?;
+            }
+            if let Some(text) = &versions.company_name {
+                statement.bind_text(12, text)?;
+            }
         }
         if let Some(reason) = reason {
-            statement.bind_text(11, reason)?;
+            statement.bind_text(13, reason)?;
         }
         statement.complete()
     }
@@ -515,13 +528,18 @@ pub struct Facts {
     pub created: u64,
 }
 
-/// The versions one complete inspection found, where `None` is one the file
-/// does not have. The texts say nothing about the numbers.
+/// The versions and names one complete inspection found, where `None` is one the
+/// file does not have. The version texts say nothing about the numbers.
+///
+/// All of it is only what the file claims. The names do not show who made it,
+/// and anything that displays them must treat them as untrusted text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Versions {
     pub file: Option<String>,
     pub product: Option<String>,
     pub fixed: Option<FixedVersions>,
+    pub product_name: Option<String>,
+    pub company_name: Option<String>,
 }
 
 /// How one check of a file went.
@@ -531,7 +549,7 @@ pub enum Check {
         facts: Facts,
         versions: Versions,
     },
-    /// The versions could not be read completely.
+    /// The versions and names could not be read completely.
     Partial {
         facts: Facts,
     },
@@ -579,6 +597,8 @@ impl Row {
                 file: seen.file_version.map(Into::into),
                 product: seen.product_version.map(Into::into),
                 fixed: seen.fixed,
+                product_name: seen.product.map(Into::into),
+                company_name: seen.company.map(Into::into),
             };
             Check::Complete { facts, versions }
         };
