@@ -50,6 +50,7 @@
 //! Either way a handle never leaves the thread that opened it. Nothing here changes SQLite's process-wide
 //! settings, which tests/sqlite_build.rs checks in a process of its own.
 
+mod codec;
 mod session;
 
 use self::session::{

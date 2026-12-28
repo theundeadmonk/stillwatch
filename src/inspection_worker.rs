@@ -91,6 +91,12 @@ fn valid_path(path: &str) -> bool {
     (1..=3 * PATH_UNITS).contains(&path.len()) && path.encode_utf16().count() <= PATH_UNITS
 }
 
+/// Whether `text` is a name or version the inspector could have cleaned.
+fn valid_text(text: &str) -> bool {
+    // The byte limit is checked first here too.
+    (1..=4 * TEXT_CHARS).contains(&text.len()) && text.chars().count() <= TEXT_CHARS
+}
+
 /// An owned copy of one `Inspected`, each text in an allocation of its exact
 /// length. Not `Debug`, as the text is untrusted.
 struct Record {
@@ -120,12 +126,7 @@ impl Record {
         ]
         .into_iter()
         .flatten()
-        .all(|text| {
-            // The byte limit is checked first here too.
-            !seen.incomplete
-                && (1..=4 * TEXT_CHARS).contains(&text.len())
-                && text.chars().count() <= TEXT_CHARS
-        });
+        .all(|text| !seen.incomplete && valid_text(text));
         // Any numbers are valid, but only of a complete inspection.
         let fixed = !seen.incomplete || seen.fixed.is_none();
         (valid_path(seen.path) && arch && texts && fixed).then(|| Self {
