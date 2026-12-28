@@ -33,10 +33,16 @@
 //! The sink opens the database anew for each record, with one exception. The
 //! worker of `exclusive` keeps one connection from before its first record until
 //! after its last, which locks out all others. It needs a database in WAL mode,
-//! which only its test makes, from a new one. There any refusal ends the worker,
-//! even a pause, which is a choice for this fixture and not a policy. If it is
-//! refused at the start, all that was queued by then is lost. The limits in pages
-//! are those of the database and do not bound the log beside it.
+//! which only `Store::in_wal_mode` makes, from a new one. There any refusal ends
+//! the worker, even a pause, which is a choice for this fixture and not a policy.
+//! If it is refused at the start, all that was queued by then is lost. The limits
+//! in pages are those of the database and do not bound the log beside it.
+//!
+//! The worker of `patient` does the same, but begins its attempt itself and waits
+//! if another connection is in the way before it has its lock. What is offered
+//! meanwhile stays in the queue, within its bound. Closing it ends the wait with
+//! one last try. If that fails too, all that was queued is lost. If the attempt
+//! never began, the database does not even show that, and only the caller knows.
 //!
 //! Either way a handle never leaves the thread that opened it. Nothing here changes SQLite's process-wide
 //! settings, which tests/sqlite_build.rs checks in a process of its own.
@@ -48,13 +54,13 @@ use self::session::{
     Row, SET_PAGE, Saver, Statement, Status, Versions, token,
 };
 use super::{
-    Offer, Worker,
+    Draining, Offer, Worker,
     tests::{bare, next, reap, until},
 };
 use crate::{
     Inspected, Route,
     candidates::tests::{Fixture, set_attributes},
-    delivery::worker::tests::{bounded, wait},
+    delivery::worker::tests::{PATIENCE, bounded, wait},
     inspect::{FileFacts, Inspector, Mode, Reason},
     install,
     pe::{FixedVersions, listed_fixture},
@@ -67,7 +73,8 @@ use std::{
     fs::{self, File},
     os::windows::fs::MetadataExt,
     slice,
-    sync::mpsc::{Receiver, TryRecvError, channel},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
+    time::Duration,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE};
 
@@ -268,6 +275,18 @@ impl Store {
         }
     }
 
+    /// Like `new`, but in WAL mode.
+    fn in_wal_mode(label: &str) -> Self {
+        let store = Self::new(label);
+        let db = Database::open(&store.file, SQLITE_OPEN_READWRITE).unwrap();
+        db.run(c"PRAGMA journal_mode = WAL").unwrap();
+        assert_eq!(db.close(), SQLITE_OK);
+        // The mode is kept in the file, as its versions for writing and reading.
+        let header = fs::read(store.folder.path(Self::NAME)).unwrap();
+        assert_eq!(header[18..20], [2, 2]);
+        store
+    }
+
     /// The latest attempt that began here. Fails if there is none.
     fn latest(&self) -> Attempt {
         self.latest.get().unwrap()
@@ -373,6 +392,106 @@ fn is_busy(refusal: &Refusal) -> bool {
     matches!(refusal.cause, Cause::Sqlite(code) if code & 0xff == SQLITE_BUSY)
         && matches!(refusal.rollback, None | Some(SQLITE_OK))
         && refusal.close == SQLITE_OK
+}
+
+/// The first wait of a `Patient` worker, and the longest.
+const DELAY: Duration = Duration::from_millis(50);
+const LONGEST: Duration = Duration::from_millis(400);
+
+/// When to try again to begin an attempt or to get its lock.
+struct Retry {
+    /// Disconnected once the worker is told to stop, and `None` once it saw that.
+    stop: Option<Receiver<()>>,
+    /// Gets one signal, before the first wait.
+    warn: Option<Sender<()>>,
+    delay: Duration,
+}
+
+impl Retry {
+    /// Waits and returns true if `refusal` only says that the database is busy.
+    /// A stop cuts the wait short, and from then on nothing is tried again.
+    fn again(&mut self, refusal: &Refusal) -> bool {
+        let Some(stop) = self.stop.as_ref().filter(|_| is_busy(refusal)) else {
+            return false;
+        };
+        if let Some(warn) = self.warn.take() {
+            // Nobody has to listen.
+            let _ = warn.send(());
+        }
+        if stop.recv_timeout(self.delay) != Err(RecvTimeoutError::Timeout) {
+            self.stop = None;
+        }
+        self.delay = (2 * self.delay).min(LONGEST);
+        true
+    }
+}
+
+/// A worker that waits for its database at the start. Dropping this detaches the
+/// worker like any other, but also ends its wait.
+struct Patient {
+    worker: Worker,
+    stop: Sender<()>,
+}
+
+impl Patient {
+    /// Like `Worker::close`, and lets a waiting worker try one last time.
+    fn close(self) -> Draining {
+        let draining = self.worker.close();
+        drop(self.stop);
+        draining
+    }
+}
+
+/// What the worker of a `Patient` shows. It goes on if any of these is dropped.
+struct Shown {
+    /// One signal if it has to wait at all.
+    waiting: Receiver<()>,
+    /// The attempt, once it began.
+    begun: Receiver<(Attempt, Finisher)>,
+    /// Each commit, and then the refusal that ended it, if any.
+    saves: Receiver<Result<(), Refusal>>,
+}
+
+/// Starts a worker for `scope` that begins its own attempt, told of `known_gap`,
+/// and then saves like that of `exclusive`. While another connection keeps it
+/// from either, it waits, first for `delay`.
+fn patient(store: &Store, scope: i64, known_gap: bool, delay: Duration) -> (Patient, Shown) {
+    let (file, limits) = (store.file.clone(), store.limits);
+    let (stop, stopped) = channel();
+    let (warn, waiting) = channel();
+    let (hand, begun) = channel();
+    let (show, saves) = channel();
+    let worker = Worker::run(move |items| {
+        let mut retry = Retry {
+            stop: Some(stopped),
+            warn: Some(warn),
+            delay,
+        };
+        let started = loop {
+            match session::begin(&file, limits, known_gap) {
+                Err(refusal) if retry.again(&refusal) => {}
+                started => break started,
+            }
+        };
+        let ended = started.and_then(|(attempt, saver, finisher)| {
+            let _ = hand.send((attempt, finisher));
+            let rows = items.map(|item| Row::new(scope, &item.view()));
+            let saved = || {
+                let _ = show.send(Ok(()));
+            };
+            saver.save_all_retrying(rows, saved, |refusal| retry.again(refusal))
+        });
+        ended.map_err(|refusal| {
+            let _ = show.send(Err(refusal));
+        })
+    });
+    let worker = worker.unwrap();
+    let shown = Shown {
+        waiting,
+        begun,
+        saves,
+    };
+    (Patient { worker, stop }, shown)
 }
 
 /// Facts that differ from those of `bare` only in the size.
@@ -1314,14 +1433,7 @@ fn a_commit_that_a_reader_blocks_neither_begins_nor_finishes_an_attempt() {
 #[test]
 fn one_connection_saves_every_record_alone_or_fails_before_the_first() {
     bounded(|| {
-        let store = Store::new("store-exclusive");
-        let db = Database::open(&store.file, SQLITE_OPEN_READWRITE).unwrap();
-        db.run(c"PRAGMA journal_mode = WAL").unwrap();
-        assert_eq!(db.close(), SQLITE_OK);
-        // The mode is kept in the file, as its versions for writing and reading.
-        let header = fs::read(store.folder.path(Store::NAME)).unwrap();
-        assert_eq!(header[18..20], [2, 2]);
-
+        let store = Store::in_wal_mode("store-exclusive");
         let items = [bare(r"C:\App\a.exe"), bare(r"C:\App\b.exe")];
         let (saver, finisher) = store.begin(false).unwrap();
         let (mut worker, saves) = exclusive(saver, 1);
@@ -1364,6 +1476,155 @@ fn one_connection_saves_every_record_alone_or_fails_before_the_first() {
         assert_eq!(released, (Ok(()), SQLITE_OK));
         let uncertain = Status::Pending { prior: false };
         assert_eq!(store.read(store.latest()), (uncertain, rows));
+        store.remove();
+    });
+}
+
+/// Longer than any test may take, so that only a stop can end the wait.
+const ENDLESS: Duration = PATIENCE.saturating_mul(7);
+/// Keeps a worker from its lock, but not from its attempt, while on the row.
+const HOLD: &CStr = c"SELECT last FROM counter";
+
+#[test]
+fn a_patient_worker_saves_what_was_queued_once_a_reader_is_gone() {
+    bounded(|| {
+        let store = Store::in_wal_mode("store-patient");
+        let reader = Database::open(&store.file, SQLITE_OPEN_READONLY).unwrap();
+        let mut held = reader.prepare(HOLD).unwrap();
+        let reading = held.step();
+        let (mut patient, shown) = patient(&store, 1, false, DELAY);
+        let (attempt, finisher) = next(&shown.begun);
+        next(&shown.waiting);
+        // Not in the order of the rows.
+        let items = [r"C:\App\c.exe", r"C:\App\a.exe", r"C:\App\b.exe"].map(bare);
+        let offers = items.each_ref().map(|item| patient.worker.offer(item));
+        let early = shown.saves.try_recv();
+        let released = (held.finish(), reader.close());
+        // It comes back by itself, as more could still be offered.
+        let commits = items.each_ref().map(|_| next(&shown.saves));
+        let drained = reap(patient.close());
+        let finished = finisher.finish(Handoff { drained, ..SURE });
+        // Checked only now, so that no failure leaves the file in use.
+        assert_eq!(reading, Ok(true));
+        assert_eq!(offers, [Offer::Queued; 3]);
+        assert_eq!(early, Err(TryRecvError::Empty));
+        assert_eq!(released, (Ok(()), SQLITE_OK));
+        assert_eq!(commits, [(); 3].map(Ok));
+        assert!(drained);
+        assert_eq!(finished, Ok(()));
+        // It warned once, however often it tried.
+        assert_eq!(shown.waiting.iter().count(), 0);
+        assert_eq!(shown.saves.iter().count(), 0);
+        let [c, a, b] = items.each_ref().map(|item| Row::of(1, item));
+        let rows = vec![alone(2, a), alone(3, b), alone(1, c)];
+        let clean = Status::Finished { prior: false };
+        assert_eq!(store.read(attempt), (clean, rows));
+        assert_eq!(store.number(c"SELECT last FROM counter"), 3);
+        store.remove();
+    });
+}
+
+#[test]
+fn a_patient_worker_that_is_stopped_while_blocked_leaves_its_attempt_pending() {
+    bounded(|| {
+        let store = Store::in_wal_mode("store-blocked");
+        let reader = Database::open(&store.file, SQLITE_OPEN_READONLY).unwrap();
+        let mut held = reader.prepare(HOLD).unwrap();
+        let reading = held.step();
+        let (mut closed, shown) = patient(&store, 1, false, ENDLESS);
+        let (first, finisher) = next(&shown.begun);
+        next(&shown.waiting);
+        let offer = closed.worker.offer(&bare(r"C:\App\a.exe"));
+        let drained = reap(closed.close());
+        // The caller has no doubt, so only the refusal can tell.
+        let finished = finisher.finish(SURE);
+        let pending = store.read(first);
+
+        // Dropping the next one does not leave it waiting either.
+        let (dropped, abandoned) = patient(&store, 1, false, ENDLESS);
+        let (second, _finisher) = next(&abandoned.begun);
+        next(&abandoned.waiting);
+        drop(dropped);
+        let refusal = next(&abandoned.saves);
+        let released = (held.finish(), reader.close());
+        assert_eq!(reading, Ok(true));
+        assert_eq!(offer, Offer::Queued);
+        assert!(!drained);
+        assert_eq!(finished, Err(Cause::Uncertain.into()));
+        assert_eq!(shown.waiting.iter().count(), 0);
+        let saves: Vec<_> = shown.saves.iter().collect();
+        assert!(
+            matches!(&saves[..], [Err(busy)] if is_busy(busy)),
+            "{saves:?}"
+        );
+        assert_eq!(pending, (Status::Pending { prior: false }, vec![]));
+        assert!(refusal.as_ref().is_err_and(is_busy), "{refusal:?}");
+        assert_eq!(released, (Ok(()), SQLITE_OK));
+        let uncertain = Status::Pending { prior: true };
+        assert_eq!(store.read(second), (uncertain, vec![]));
+        store.remove();
+    });
+}
+
+#[test]
+fn a_stop_gives_a_patient_worker_one_last_try_that_saves_everything() {
+    bounded(|| {
+        let store = Store::in_wal_mode("store-last-try");
+        let reader = Database::open(&store.file, SQLITE_OPEN_READONLY).unwrap();
+        let mut held = reader.prepare(HOLD).unwrap();
+        let reading = held.step();
+        let (mut patient, shown) = patient(&store, 1, false, ENDLESS);
+        let (attempt, finisher) = next(&shown.begun);
+        next(&shown.waiting);
+        // That nobody listens any more must not keep it from saving.
+        drop(shown);
+        let items = [bare(r"C:\App\a.exe"), bare(r"C:\App\b.exe")];
+        let offers = items.each_ref().map(|item| patient.worker.offer(item));
+        let released = (held.finish(), reader.close());
+        let drained = reap(patient.close());
+        let finished = finisher.finish(Handoff { drained, ..SURE });
+        assert_eq!(reading, Ok(true));
+        assert_eq!(offers, [Offer::Queued; 2]);
+        assert_eq!(released, (Ok(()), SQLITE_OK));
+        assert!(drained);
+        assert_eq!(finished, Ok(()));
+        let [a, b] = items.each_ref().map(|item| Row::of(1, item));
+        let rows = vec![alone(1, a), alone(2, b)];
+        let clean = Status::Finished { prior: false };
+        assert_eq!(store.read(attempt), (clean, rows));
+        store.remove();
+    });
+}
+
+#[test]
+fn a_patient_worker_blocked_by_a_writer_begins_only_one_attempt() {
+    bounded(|| {
+        let store = Store::in_wal_mode("store-unbegun");
+        let writer = Database::open(&store.file, SQLITE_OPEN_READWRITE).unwrap();
+        let writing = writer.run(c"BEGIN IMMEDIATE");
+        let (mut patient, shown) = patient(&store, 1, false, ENDLESS);
+        next(&shown.waiting);
+        let early = shown.begun.try_recv().err();
+        let item = bare(r"C:\App\a.exe");
+        let offer = patient.worker.offer(&item);
+        let released = (writer.run(c"ROLLBACK"), writer.close());
+        // The last try has to begin the attempt and get the lock as well.
+        let drained = reap(patient.close());
+        let (attempt, finisher) = next(&shown.begun);
+        let finished = finisher.finish(Handoff { drained, ..SURE });
+        assert_eq!(writing, Ok(()));
+        assert_eq!(early, Some(TryRecvError::Empty));
+        assert_eq!(offer, Offer::Queued);
+        assert_eq!(released, (Ok(()), SQLITE_OK));
+        assert!(drained);
+        assert_eq!(finished, Ok(()));
+        assert_eq!(shown.begun.iter().count(), 0);
+        assert_eq!(shown.waiting.iter().count(), 0);
+        assert_eq!(shown.saves.iter().collect::<Vec<_>>(), [Ok(())]);
+        assert_eq!(Some(attempt), Attempt::new(1));
+        let rows = vec![alone(1, Row::of(1, &item))];
+        let clean = Status::Finished { prior: false };
+        assert_eq!(store.read(attempt), (clean, rows));
         store.remove();
     });
 }
