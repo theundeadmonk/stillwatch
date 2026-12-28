@@ -270,10 +270,11 @@ struct Inspected<'a> {
 enum Outcome<'a> {
     Inspected(Inspected<'a>),
     /// It was tried and failed, so nothing is known but where, in the same form
-    /// as for a file inspected.
+    /// as for a file inspected, and the one reason that its warning gives.
     Failed {
         route: Route,
         path: &'a str,
+        reason: Reason,
     },
 }
 
@@ -331,7 +332,8 @@ fn report(route: Route, pid: u32, native: &str) {
 /// if it tracks the file. An unchanged file that `observer` asks for is inspected
 /// again and only offered, with this route and spelling: it was reported before,
 /// so nothing is written or warned about, and the result is false. Otherwise it
-/// stays a silent repeat, as it does if it cannot be read this time.
+/// stays a silent repeat, as it does if it is found unchanged but then cannot be
+/// inspected. A failure to find that out is offered and warned about as usual.
 fn deliver_observed<C: Cleanup>(
     lifecycle: &Lifecycle<C>,
     out: &mut impl Write,
@@ -364,7 +366,11 @@ fn deliver_observed<C: Cleanup>(
             if attempted {
                 // Whether there was room is up to the observer to remember, as
                 // no version was read that the inspector could note as missed.
-                observer.observe(Outcome::Failed { route, path: &path });
+                observer.observe(Outcome::Failed {
+                    route,
+                    path: &path,
+                    reason,
+                });
             }
             warn(pid, &path, reason);
             return false;
@@ -1551,7 +1557,12 @@ mod tests {
                 let mut offers = 0;
                 let warned = summary();
                 let mut observer = Taking(|outcome| {
-                    assert_eq!(outcome, Outcome::Failed { route, path: &path });
+                    let expected = Outcome::Failed {
+                        route,
+                        path: &path,
+                        reason: Reason::NotFound,
+                    };
+                    assert_eq!(outcome, expected);
                     assert_eq!(summary(), warned);
                     offers += 1;
                     true

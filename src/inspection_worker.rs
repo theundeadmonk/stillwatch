@@ -19,6 +19,11 @@
 //! another route or in another case does not count. At most `PENDING` are
 //! remembered, and further ones are refused rather than queued.
 //!
+//! A failure is queued with its one reason, which is not remembered here. If the
+//! file is found unchanged when asked for again, but then cannot be inspected,
+//! that is a silent repeat. So the reason the sink was last told may differ from
+//! that of a later failure.
+//!
 //! Files left uncached by a full inventory are offered at every sighting anyway.
 //! Another sighting may never come, so one refusal marks the whole session as
 //! having a gap, apart from the queue and for good, and no later success clears
@@ -46,7 +51,11 @@
 //! and what is still queued is lost if the process ends first, as it can when
 //! its console is closed.
 
-use crate::{Inspected, Observer, Outcome, Route, inspect::FileFacts, pe::FixedVersions};
+use crate::{
+    Inspected, Observer, Outcome, Route,
+    inspect::{FileFacts, Reason},
+    pe::FixedVersions,
+};
 use std::{
     collections::HashSet,
     io,
@@ -152,16 +161,25 @@ impl Record {
 /// An owned copy of one `Outcome`.
 enum Item {
     Inspected(Record),
-    Failed { route: Route, path: Box<str> },
+    Failed {
+        route: Route,
+        path: Box<str>,
+        reason: Reason,
+    },
 }
 
 impl Item {
     fn view(&self) -> Outcome<'_> {
         match self {
             Self::Inspected(record) => Outcome::Inspected(record.view()),
-            Self::Failed { route, path } => Outcome::Failed {
+            Self::Failed {
+                route,
+                path,
+                reason,
+            } => Outcome::Failed {
                 route: *route,
                 path,
+                reason: *reason,
             },
         }
     }
@@ -255,9 +273,10 @@ impl Worker {
         offer
     }
 
-    /// Like `offer`, but for a file at `path` that could not be inspected. If it
-    /// is queued or there was no room, `retry` asks for the file from then on.
-    pub fn offer_failed(&mut self, route: Route, path: &str) -> Offer {
+    /// Like `offer`, but for a file at `path` that could not be inspected for
+    /// `reason`. If it is queued or there was no room, `retry` asks for the file
+    /// from then on.
+    pub fn offer_failed(&mut self, route: Route, path: &str, reason: Reason) -> Offer {
         // Checked first, this bounds the hashing.
         if !valid_path(path) {
             self.draining.gap = true;
@@ -268,7 +287,11 @@ impl Worker {
             Offer::Untracked
         } else {
             let path = path.into();
-            self.send(Item::Failed { route, path })
+            self.send(Item::Failed {
+                route,
+                path,
+                reason,
+            })
         };
         if !known && matches!(offer, Offer::Queued | Offer::Full) {
             self.pending[route as usize].insert(path.into());
@@ -332,7 +355,11 @@ impl Observer for Worker {
     fn observe(&mut self, outcome: Outcome<'_>) -> bool {
         let offer = match outcome {
             Outcome::Inspected(seen) => self.offer(&seen),
-            Outcome::Failed { route, path } => self.offer_failed(route, path),
+            Outcome::Failed {
+                route,
+                path,
+                reason,
+            } => self.offer_failed(route, path, reason),
         };
         offer == Offer::Full
     }
@@ -381,6 +408,9 @@ pub mod tests {
         file: [0; 4],
         product: [0; 4],
     };
+
+    /// The reason of every failure here, as none of these tests depends on it.
+    const REASON: Reason = Reason::NotFound;
 
     /// A valid inspection of `path` without anything optional.
     pub fn bare(path: &str) -> Inspected<'_> {
@@ -576,7 +606,10 @@ pub mod tests {
 
             // The paths are no better for a failure, which is not remembered.
             for path in ["", &"a".repeat(1025)] {
-                assert_eq!(worker.offer_failed(Route::Live, path), Offer::Invalid);
+                assert_eq!(
+                    worker.offer_failed(Route::Live, path, REASON),
+                    Offer::Invalid
+                );
                 assert!(!worker.retry(Route::Live, path, false));
             }
 
@@ -634,14 +667,14 @@ pub mod tests {
             let paths: Vec<_> = (0..=128).map(|n| format!(r"C:\{n}.exe")).collect();
             for path in &paths[..128] {
                 for route in [Route::Startup, Route::Live] {
-                    assert_eq!(worker.offer_failed(route, path), Offer::Queued);
+                    assert_eq!(worker.offer_failed(route, path, REASON), Offer::Queued);
                 }
             }
             // The sink has the first, which leaves one place.
             next(&sunk);
             assert!(worker.has_room() && !worker.lost());
             assert_eq!(
-                worker.offer_failed(Route::Live, &paths[128]),
+                worker.offer_failed(Route::Live, &paths[128], REASON),
                 Offer::Untracked
             );
             assert!(worker.has_room() && worker.lost());
@@ -649,15 +682,24 @@ pub mod tests {
 
             // One that is remembered still gets that place, and stays so without.
             assert!(worker.retry(Route::Live, &paths[0], false));
-            assert_eq!(worker.offer_failed(Route::Live, &paths[0]), Offer::Queued);
+            assert_eq!(
+                worker.offer_failed(Route::Live, &paths[0], REASON),
+                Offer::Queued
+            );
             assert!(!worker.retry(Route::Live, &paths[0], false));
-            assert_eq!(worker.offer_failed(Route::Live, &paths[0]), Offer::Full);
+            assert_eq!(
+                worker.offer_failed(Route::Live, &paths[0], REASON),
+                Offer::Full
+            );
 
             // Its inspection makes way for the other, by that route only.
             gate.send(()).unwrap();
             next(&sunk);
             assert_eq!(worker.offer(&bare(&paths[0])), Offer::Queued);
-            assert_eq!(worker.offer_failed(Route::Live, &paths[128]), Offer::Full);
+            assert_eq!(
+                worker.offer_failed(Route::Live, &paths[128], REASON),
+                Offer::Full
+            );
             drop(gate);
             until(|| worker.has_room());
             assert!(worker.retry(Route::Startup, &paths[0], false));
@@ -715,7 +757,7 @@ pub mod tests {
                         until(|| worker.lost());
                         assert!(!worker.has_room());
                         assert_eq!(worker.offer(&item), Offer::Disconnected);
-                        let failed = worker.offer_failed(item.route, item.path);
+                        let failed = worker.offer_failed(item.route, item.path, REASON);
                         assert_eq!(failed, Offer::Disconnected);
                         assert!(worker.pending.iter().all(HashSet::is_empty));
                         worker.close()
