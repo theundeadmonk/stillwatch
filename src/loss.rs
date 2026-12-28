@@ -130,17 +130,19 @@ mod tests {
 
     #[test]
     fn warns_at_once_then_once_per_interval() {
+        // The interval the warning and README promise.
+        let interval = Duration::from_secs(60);
         let last = Cell::new(None);
         let start = Instant::now();
-        let almost = EXAMPLE_INTERVAL - Duration::from_millis(1);
+        let almost = interval - Duration::from_millis(1);
         assert!(due(&last, start));
         assert!(!due(&last, start));
         assert!(!due(&last, start + almost));
         // The interval restarts from the last warning, not the last notice.
-        let next = start + EXAMPLE_INTERVAL;
+        let next = start + interval;
         assert!(due(&last, next));
         assert!(!due(&last, next + almost));
-        assert!(due(&last, next + EXAMPLE_INTERVAL));
+        assert!(due(&last, next + interval));
     }
 
     #[test]

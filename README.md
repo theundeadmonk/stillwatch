@@ -106,8 +106,8 @@ started later. Starts that occur while the list is read are held in the ETW
 session buffers and processed afterwards; a very long startup listing during
 a burst of process starts can fill those buffers, and the excess starts are
 lost. Any [warning about lost events](#lost-events) then follows only after
-the listing. Ctrl+C stops the listing. If the list cannot be read, a warning goes to
-stderr and monitoring continues.
+the listing. Ctrl+C stops the listing. If the list cannot be read, a warning
+goes to stderr and monitoring continues.
 
 Each process is opened only with limited query access to read its image
 name, and its handle is closed at once. No command lines or other process
@@ -126,11 +126,9 @@ local executable prints one tab-separated line to stdout (see
 [Executable inventory](#executable-inventory)); other process starts print
 nothing there. Diagnostics, including sampled
 [failed checks](#failed-checks) and [lost events](#lost-events), go to
-stderr only. In
-[file-permissions mode](#file-permissions-mode), each line on stdout also
-has a tenth column, which can hold a warning, and in
-[permissions mode](#permissions-mode) also an eleventh. The nine columns
-are:
+stderr only. In [file-permissions mode](#file-permissions-mode), each line on
+stdout also has a tenth column, which can hold a warning, and in
+[permissions mode](#permissions-mode) also an eleventh. The nine columns are:
 
     PID  name  path  architecture  product  company  product-version  file-version  inventory
 
@@ -1250,8 +1248,8 @@ Limits:
   are escaped, and names are cut to 160 characters, marked with `...`.
 - Counts cover local files that reached inspection, at startup and while
   monitoring, and refused paths. They say nothing about launches Windows did
-  not deliver (see [Lost events](#lost-events)), processes whose image names could not be read, or files that
-  are skipped, such as network paths.
+  not deliver (see [Lost events](#lost-events)), processes whose image names
+  could not be read, or files that are skipped, such as network paths.
 - A launch whose stamp equals the last successful check is skipped without
   reading the file, so it cannot fail and says nothing about whether the file
   is still readable. If the version resource cannot be read completely during
@@ -1293,8 +1291,9 @@ Limits:
 - The totals are Windows' own counts of events and of buffers, two different
   units. They can include losses during shutdown, and they do not say how
   many launches were missed, or which.
-- Lost launches are not recovered. A program missed this way is printed only
-  if it is started again and that start is delivered.
+- A lost start event is not recovered. The startup listing or a later launch
+  that is delivered can still reveal the executable, which is then printed
+  only if it is new or changed, as usual.
 - No warning and no totals do not guarantee that nothing was missed.
 - The totals line can be missing after a console close or forced
   termination, if the session was stopped externally or could not be stopped
