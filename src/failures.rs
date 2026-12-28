@@ -8,7 +8,7 @@ use crate::inspect::Reason;
 use std::time::{Duration, Instant};
 
 /// Least time between two examples of the same reason.
-const EXAMPLE_INTERVAL: Duration = Duration::from_secs(60);
+pub const EXAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 /// Most ASCII bytes of an escaped file name, including the truncation mark.
 const MAX_NAME: usize = 160;
 const TRUNCATED: &str = "...";

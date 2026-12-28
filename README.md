@@ -105,8 +105,9 @@ an executable is printed once whether it is first seen running at startup or
 started later. Starts that occur while the list is read are held in the ETW
 session buffers and processed afterwards; a very long startup listing during
 a burst of process starts can fill those buffers, and the excess starts are
-lost. Ctrl+C stops the listing. If the list cannot be read, a warning goes to
-stderr and monitoring continues.
+lost. Any [warning about lost events](#lost-events) then follows only after
+the listing. Ctrl+C stops the listing. If the list cannot be read, a warning
+goes to stderr and monitoring continues.
 
 Each process is opened only with limited query access to read its image
 name, and its handle is closed at once. No command lines or other process
@@ -124,11 +125,10 @@ Each running process at startup and each process start from a new or changed
 local executable prints one tab-separated line to stdout (see
 [Executable inventory](#executable-inventory)); other process starts print
 nothing there. Diagnostics, including sampled
-[failed checks](#failed-checks), go to stderr only. In
-[file-permissions mode](#file-permissions-mode), each line on stdout also
-has a tenth column, which can hold a warning, and in
-[permissions mode](#permissions-mode) also an eleventh. The nine columns
-are:
+[failed checks](#failed-checks) and [lost events](#lost-events), go to
+stderr only. In [file-permissions mode](#file-permissions-mode), each line on
+stdout also has a tenth column, which can hold a warning, and in
+[permissions mode](#permissions-mode) also an eleventh. The nine columns are:
 
     PID  name  path  architecture  product  company  product-version  file-version  inventory
 
@@ -1248,8 +1248,8 @@ Limits:
   are escaped, and names are cut to 160 characters, marked with `...`.
 - Counts cover local files that reached inspection, at startup and while
   monitoring, and refused paths. They say nothing about launches Windows did
-  not deliver, processes whose image names could not be read, or files that
-  are skipped, such as network paths.
+  not deliver (see [Lost events](#lost-events)), processes whose image names
+  could not be read, or files that are skipped, such as network paths.
 - A launch whose stamp equals the last successful check is skipped without
   reading the file, so it cannot fail and says nothing about whether the file
   is still readable. If the version resource cannot be read completely during
@@ -1265,6 +1265,39 @@ Limits:
 - The totals line is lost if the process is ended without returning
   normally, such as by a console close or forced termination, or if stderr
   is unavailable.
+
+## Lost events
+
+Windows drops events when the ETW session's buffers are full, for example
+during a burst of process starts or while Stillwatch is held up by a slow
+check or a stalled pipe. In every monitoring mode, when Windows reports lost
+events or real-time buffers, Stillwatch prints a warning on stderr and
+continues:
+
+    Stillwatch: Windows reported lost ETW events or buffers, so process launches may be missing. Monitoring continues. This warning is limited to one per 60 seconds.
+
+The first report is shown at once; after that, one is shown only if at least
+60 seconds have passed since the last warning, whichever kind it is. When
+Stillwatch stops its session normally and Windows counted any loss, it also
+prints one line of totals to stderr, for example:
+
+    Stillwatch: Windows reported ETW losses this session, possibly from shutdown and not a count of missed launches: events lost = 12; real-time buffers lost = 0.
+
+Limits:
+
+- Windows delivers its reports among the other events, so a warning can come
+  well after the loss. Reports not yet processed when Stillwatch stops are
+  dropped, though the totals can still include those losses.
+- The totals are Windows' own counts of events and of buffers, two different
+  units. They can include losses during shutdown, and they do not say how
+  many launches were missed, or which.
+- A lost start event is not recovered. The startup listing or a later launch
+  that is delivered can still reveal the executable, which is then printed
+  only if it is new or changed, as usual.
+- No warning and no totals do not guarantee that nothing was missed.
+- The totals line can be missing after a console close or forced
+  termination, if the session was stopped externally or could not be stopped
+  completely, or if stderr is unavailable.
 
 ## Version resource
 

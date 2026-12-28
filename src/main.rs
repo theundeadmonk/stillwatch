@@ -9,6 +9,7 @@ mod inspect;
 #[cfg(test)]
 mod inspection_worker;
 mod lifecycle;
+mod loss;
 mod native;
 /// Holds one existing lock file for its owner once its folder and the file
 /// pass their checks, alone or with the data folder's parent, also test-only.
@@ -77,6 +78,9 @@ const PROCESS: u64 = 0x10;
 
 /// Shared by the main thread, the console control handler and the callback.
 static LIFECYCLE: Lifecycle<Etw> = Lifecycle::new(Etw);
+
+/// What the one session lost, recorded when it is stopped.
+static LOSSES: loss::Totals = loss::Totals::new();
 
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      Usage: stillwatch.exe [--paths-only | --file-permissions | --permissions | \
@@ -166,14 +170,16 @@ impl Cleanup for Etw {
         // dedicated properties that ETW may fill in.
         let mut buffer = SessionBuffer::new();
         let session = CONTROLTRACE_HANDLE { Value: session };
-        unsafe {
+        let status = unsafe {
             ControlTraceW(
                 session,
                 PCWSTR::null(),
                 buffer.props(),
                 EVENT_TRACE_CONTROL_STOP,
             )
-        }
+        };
+        LOSSES.record(status, &buffer.props);
+        status
     }
 }
 
@@ -204,6 +210,10 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     }
     // ETW owns the record and its payload for the duration of this callback.
     let event = unsafe { &*record };
+    if loss::is_notice(&event.EventHeader) {
+        loss::warn();
+        return;
+    }
     if event.EventHeader.ProviderId != PROVIDER || event.EventHeader.EventDescriptor.Id != 1 {
         return;
     }
@@ -742,6 +752,9 @@ fn main() -> std::process::ExitCode {
     let _ = io::stderr().write_all(notice.as_bytes());
     let result = watch();
     if let Some(summary) = FAILURES.with_borrow(Failures::summary) {
+        let _ = io::stderr().write_all(summary.as_bytes());
+    }
+    if let Some(summary) = LOSSES.summary() {
         let _ = io::stderr().write_all(summary.as_bytes());
     }
     let Err(error) = result else {
