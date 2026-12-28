@@ -41,7 +41,7 @@ const FAILED: u8 = 3;
 
 /// The longest frame, which is a complete check: its tags, path, facts, two
 /// versions and fixed versions.
-const MAX: usize = 3 + (2 + 3 * PATH_UNITS) + 2 * 8 + 2 * (2 + 4 * TEXT_CHARS) + (1 + 8 * 2);
+pub const MAX: usize = 3 + (2 + 3 * PATH_UNITS) + 2 * 8 + 2 * (2 + 4 * TEXT_CHARS) + (1 + 8 * 2);
 
 /// The frame of `message`. `None` if it is a row of another scope than `scope`
 /// or one that `decode` would refuse.

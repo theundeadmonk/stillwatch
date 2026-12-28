@@ -52,6 +52,7 @@
 
 mod codec;
 mod session;
+mod stream;
 
 use self::session::{
     Attempt, CREATE, Cause, Check, Completion, Database, Facts, Finisher, Handled, Handoff, LIMITS,
