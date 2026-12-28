@@ -25,7 +25,8 @@
 //!
 //! A `Saver` opens the file anew for each record, or for all of them at once if
 //! it is used up by `save_all`. Only the latter needs a database in WAL mode,
-//! which nothing here sets.
+//! which nothing here sets. It skips a record that meets a pause and goes on, so
+//! its success does not say that every record was saved.
 //!
 //! No SQLite error panics here, and none carries a path or other text.
 
@@ -179,6 +180,15 @@ pub struct Refusal {
     pub close: c_int,
 }
 
+/// What became of a row that `save_all` got past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handled {
+    /// It is committed.
+    Saved,
+    /// It met a pause and is not saved, and its transaction is rolled back.
+    Skipped,
+}
+
 /// A refusal for which no database was opened.
 impl From<Cause> for Refusal {
     fn from(cause: Cause) -> Self {
@@ -224,6 +234,22 @@ impl Database {
         // SAFETY: the connection is open, `sql` is a valid C string, and
         // SQLite accepts null for the callback, its context and the message.
         ok(unsafe { sqlite3_exec(self.0, sql.as_ptr(), None, null_mut(), null_mut()) })
+    }
+
+    /// Whether a transaction is open. SQLite may have ended one by itself.
+    fn in_transaction(&self) -> bool {
+        // SAFETY: the connection is open.
+        unsafe { sqlite3_get_autocommit(self.0) == 0 }
+    }
+
+    /// Rolls back the open transaction. Success means that none is open any more,
+    /// so that this connection can go on.
+    fn roll_back(&self) -> Result<(), c_int> {
+        self.run(c"ROLLBACK")?;
+        if self.in_transaction() {
+            return Err(SQLITE_INTERNAL);
+        }
+        Ok(())
     }
 
     pub fn prepare(&self, sql: &CStr) -> Result<Statement<'_>, c_int> {
@@ -619,10 +645,10 @@ fn with<T>(
 ) -> Result<T, Refusal> {
     let db = Database::open(file, access)?;
     let done = work(&db);
-    // SAFETY: the connection is open.
-    let open = unsafe { sqlite3_get_autocommit(db.0) == 0 };
     // SQLite may have rolled back already, and fails if told to again.
-    let rollback = open.then(|| db.run(c"ROLLBACK").err().unwrap_or(SQLITE_OK));
+    let rollback = db
+        .in_transaction()
+        .then(|| db.run(c"ROLLBACK").err().unwrap_or(SQLITE_OK));
     let close = db.close();
     let cause = match done {
         Ok(value) if close == SQLITE_OK => return Ok(value),
@@ -739,7 +765,7 @@ pub fn begin(
 /// The only way to save records in one attempt.
 pub struct Saver {
     target: Target,
-    /// Whether any save was refused. Never reset.
+    /// Whether any save was refused or skipped. Never reset.
     unsaved: Arc<AtomicBool>,
 }
 
@@ -770,31 +796,37 @@ impl Saver {
     /// in WAL mode already. The connection is open and has its lock before the
     /// first row is asked for, and is closed before this returns.
     ///
-    /// Calls `saved` after each commit, which says nothing of what comes later.
-    /// Unlike with `save`, any refusal ends it all, even a pause, and nothing is
-    /// tried again. The rows not asked for by then are up to the caller, which
-    /// are all of them if the start is refused. After a refused commit, the row
-    /// may or may not be there.
+    /// A row that meets a pause is skipped, which keeps the attempt from
+    /// finishing, and the same connection goes on with the next one once the
+    /// transaction is rolled back. If that fails, it is a refusal like any other.
+    /// Calls `handled` for each row in order, after its commit or that rollback,
+    /// which says nothing of what comes later.
     ///
-    /// Success means that every row was committed and the handle is closed. It
-    /// does not say that the log was copied into the database, as SQLite does not
-    /// report that, and `Limits` do not bound the size of the log.
+    /// Unlike with `save`, any refusal ends it all, and nothing is tried again.
+    /// The rows not asked for by then are up to the caller, which are all of them
+    /// if the start is refused. After a refused commit, the row may or may not be
+    /// there.
+    ///
+    /// Success means that every row was committed or skipped and the handle is
+    /// closed. Only `handled` tells which. It does not say that the log was copied
+    /// into the database either, as SQLite does not report that, and `Limits` do
+    /// not bound the size of the log.
     pub fn save_all(
         self,
         rows: impl Iterator<Item = Row>,
-        saved: impl FnMut(),
+        handled: impl FnMut(Handled),
     ) -> Result<(), Refusal> {
-        self.save_all_retrying(rows, saved, |_| false)
+        self.save_all_retrying(rows, handled, |_| false)
     }
 
     /// Like `save_all`, but asks `again` about each refusal that comes before the
     /// connection has its lock, and then starts over with a new connection if
     /// told to. No row was asked for by then. Once it has the lock, any refusal
-    /// is final. Only the final one keeps the attempt from finishing.
+    /// is final. No refusal but the final one keeps the attempt from finishing.
     pub fn save_all_retrying(
         self,
         mut rows: impl Iterator<Item = Row>,
-        mut saved: impl FnMut(),
+        mut handled: impl FnMut(Handled),
         mut again: impl FnMut(&Refusal) -> bool,
     ) -> Result<(), Refusal> {
         let target = &self.target;
@@ -810,8 +842,16 @@ impl Saver {
                 change(db, target.limits, |_| Ok(()))?;
                 locked = true;
                 for row in rows.by_ref() {
-                    target.save(db, &row, |_| Ok(()))?;
-                    saved();
+                    let done = match target.save(db, &row, |_| Ok(())) {
+                        Ok(()) => Handled::Saved,
+                        Err(Cause::Paused) => {
+                            self.mark_unsaved();
+                            db.roll_back()?;
+                            Handled::Skipped
+                        }
+                        Err(cause) => return Err(cause),
+                    };
+                    handled(done);
                 }
                 Ok(())
             });
@@ -826,9 +866,14 @@ impl Saver {
     /// Keeps the attempt from finishing if `result` is a refusal.
     fn note(&self, result: Result<(), Refusal>) -> Result<(), Refusal> {
         if result.is_err() {
-            self.unsaved.store(true, Ordering::Relaxed);
+            self.mark_unsaved();
         }
         result
+    }
+
+    /// Keeps the attempt from finishing, for good.
+    fn mark_unsaved(&self) {
+        self.unsaved.store(true, Ordering::Relaxed);
     }
 }
 
@@ -840,10 +885,10 @@ pub struct Finisher {
 }
 
 impl Finisher {
-    /// Ends the attempt as finished if its saver is gone and had no refusal, and
-    /// `handoff` leaves no doubt either. Otherwise it stays pending. If only
-    /// closing failed, the database says finished, but the caller must not
-    /// rely on that.
+    /// Ends the attempt as finished if its saver is gone, had no refusal and
+    /// skipped nothing, and `handoff` leaves no doubt either. Otherwise it stays
+    /// pending. If only closing failed, the database says finished, but the caller
+    /// must not rely on that.
     pub fn finish(self, handoff: Handoff) -> Result<(), Refusal> {
         // Nothing while the saver exists. Taking the value also synchronizes
         // with the thread that dropped it.
