@@ -1,22 +1,26 @@
 //! Saving checks of files in an SQLite database, one attempt after another.
 //!
-//! `begin` marks an attempt as pending before anything can be saved. It then
-//! gives a `Saver` for the sink and a `Finisher` for the caller, which alone can
-//! take the mark away, and only if nothing went unsaved. An attempt that is
-//! abandoned, fails or lacks any assurance stays pending, and the next one turns
-//! that into a sticky mark that something earlier may be missing. Nothing here
-//! clears that mark, tries anything again or undoes a commit.
+//! `begin` marks a new attempt as pending before anything can be saved. It then
+//! gives its number, a `Saver` for the sink and a `Finisher` for the caller,
+//! which alone can take the mark away, and only if nothing went unsaved. An
+//! attempt that is abandoned, fails or lacks any assurance stays pending, and the
+//! next one turns that into a sticky mark that something earlier may be missing.
+//! Nothing here clears that mark, tries anything again or undoes a commit.
 //!
 //! The database names only its latest attempt, and `read` answers only for the
 //! one it is asked about. A finished attempt means that its caller vouched for
 //! it and each record that its saver got was saved. It never means that the
 //! database is complete.
 //!
-//! One caller owns a database and must do two things that nothing here can. It
-//! gives every attempt a number that the database never had, of which only the
-//! latest is checked. And it remembers monitoring that nothing saved, over
-//! failed starts and between attempts, until a `begin` that is told of it
-//! succeeds. If its process ends before that, this is lost with it.
+//! The database numbers the attempts itself, each one higher than the latest that
+//! was committed. So no two that began have the same number, but only within the
+//! history of one database that is trusted. A file that was replaced or restored
+//! may give a number again, and nothing here notices that.
+//!
+//! One caller owns a database and must do what nothing here can. It remembers
+//! monitoring that nothing saved, over failed starts and between attempts, until
+//! a `begin` that is told of it succeeds. If its process ends before that, this
+//! is lost with it.
 //!
 //! No SQLite error panics here, and none carries a path or other text.
 
@@ -72,10 +76,13 @@ pub const CREATE: &CStr = c"BEGIN;
     INSERT INTO counter (id, last, attempt, pending, prior) VALUES (1, 0, NULL, 0, 0);
     PRAGMA user_version = 5;
     COMMIT";
-/// `IS NOT` also holds for the NULL of a database without any attempt.
+/// A database without any attempt has NULL for its number. Past the largest
+/// integer this fails, as the column takes no other number.
 const BEGIN: &CStr = c"UPDATE counter
-    SET prior = prior OR pending OR ?2, attempt = ?1, pending = 1
-    WHERE id = 1 AND attempt IS NOT ?1";
+    SET prior = prior OR pending OR ?1, attempt = coalesce(attempt, 0) + 1, pending = 1
+    WHERE id = 1";
+/// What `BEGIN` made the latest attempt, within the same transaction.
+const BEGUN: &CStr = c"SELECT attempt FROM counter WHERE id = 1";
 const FINISH: &CStr = c"UPDATE counter SET pending = 0
     WHERE id = 1 AND attempt = ?1 AND pending = 1";
 const STATUS: &CStr = c"SELECT pending, prior FROM counter WHERE id = 1 AND attempt = ?1";
@@ -131,13 +138,12 @@ pub enum Cause {
     Size,
     /// The key has no row, and the database is too large to take new ones.
     Paused,
-    /// The attempt to begin is the latest one already.
-    Reused,
     /// The attempt is not the latest one, or no longer pending.
     Stale,
     /// Something may be missing, so the attempt stays pending.
     Uncertain,
-    /// The extended result code of a call other than those below.
+    /// The extended result code of a call other than those below, or
+    /// `SQLITE_MISMATCH` if the database does not hold what it should.
     Sqlite(c_int),
     /// The extended result code of the commit.
     Commit(c_int),
@@ -538,8 +544,8 @@ impl Row {
     }
 }
 
-/// The number of one attempt, which the caller never gives to another one, even
-/// if this one failed to begin.
+/// The number of one attempt, unique only within the history of one trusted
+/// database. It says nothing of a file that was replaced or restored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attempt(i64);
 
@@ -623,6 +629,19 @@ pub fn read<T>(
     })
 }
 
+/// Does `work` in one transaction that can write, within the size of `limits`.
+fn write<T>(
+    file: &CStr,
+    limits: Limits,
+    work: impl FnOnce(&Database) -> Result<T, Cause>,
+) -> Result<T, Refusal> {
+    transact(file, SQLITE_OPEN_READWRITE, c"BEGIN IMMEDIATE", |db| {
+        // Not kept in the file, so every connection that writes needs it.
+        db.limit(limits.max)?;
+        work(db)
+    })
+}
+
 /// Where one attempt writes.
 #[derive(Clone)]
 struct Target {
@@ -631,45 +650,35 @@ struct Target {
     attempt: Attempt,
 }
 
-impl Target {
-    fn write(&self, work: impl FnOnce(&Database) -> Result<(), Cause>) -> Result<(), Refusal> {
-        transact(
-            &self.file,
-            SQLITE_OPEN_READWRITE,
-            c"BEGIN IMMEDIATE",
-            |db| {
-                // Not kept in the file, so every connection that writes needs it.
-                db.limit(self.limits.max)?;
-                work(db)
-            },
-        )
-    }
-}
-
-/// Makes `attempt` the latest one of the database at `file`, and pending.
+/// Makes a new attempt the latest one of the database at `file`, and pending.
 /// `known_gap` is whether the caller knows of monitoring that nothing saved.
+/// Gives the number of the attempt once it is committed and the file closed.
 ///
-/// After a refusal nothing can be saved, and the caller still has to remember
-/// the gap. The attempt may be pending nevertheless if only closing failed.
+/// After a refusal there is no number and nothing can be saved, and the caller
+/// still has to remember the gap. A later attempt may get the number of one that
+/// was rolled back, as nobody was told of it. If only closing failed, the attempt
+/// is pending nevertheless.
 pub fn begin(
     file: &CStr,
     limits: Limits,
-    attempt: Attempt,
     known_gap: bool,
-) -> Result<(Saver, Finisher), Refusal> {
+) -> Result<(Attempt, Saver, Finisher), Refusal> {
+    let mismatch = Cause::Sqlite(SQLITE_MISMATCH);
+    let attempt = write(file, limits, |db| {
+        db.change_one(BEGIN, &[known_gap.into()], mismatch)?;
+        Attempt::new(db.number(BEGUN)?).ok_or(mismatch)
+    })?;
     let target = Target {
         file: file.into(),
         limits,
         attempt,
     };
-    let values = [attempt.0, known_gap.into()];
-    target.write(|db| db.change_one(BEGIN, &values, Cause::Reused))?;
     let unsaved = Arc::new(AtomicBool::new(false));
     let saver = Saver {
         target: target.clone(),
         unsaved: Arc::clone(&unsaved),
     };
-    Ok((saver, Finisher { target, unsaved }))
+    Ok((attempt, saver, Finisher { target, unsaved }))
 }
 
 /// The only way to save records in one attempt.
@@ -694,14 +703,17 @@ impl Saver {
         row: &Row,
         then: impl FnOnce(&Database) -> Result<(), c_int>,
     ) -> Result<(), Refusal> {
-        let Limits { pause, .. } = self.target.limits;
-        let attempt = self.target.attempt;
-        let saved = self.target.write(|db| {
+        let Target {
+            ref file,
+            limits,
+            attempt,
+        } = self.target;
+        let saved = write(file, limits, |db| {
             // Checked first, as a pause would let the worker go on.
             if !matches!(db.status(attempt)?, Status::Pending { .. }) {
                 return Err(Cause::Stale);
             }
-            if db.number(c"PRAGMA page_count")? >= i64::from(pause) && !db.knows(row)? {
+            if db.number(c"PRAGMA page_count")? >= i64::from(limits.pause) && !db.knows(row)? {
                 return Err(Cause::Paused);
             }
             db.change_one(ADVANCE, &[attempt.0], Cause::Stale)?;
@@ -734,8 +746,13 @@ impl Finisher {
         if !(saved && handoff.drained && handoff.covered) {
             return Err(Cause::Uncertain.into());
         }
-        let attempt = self.target.attempt.0;
-        self.target
-            .write(|db| db.change_one(FINISH, &[attempt], Cause::Stale))
+        let Target {
+            file,
+            limits,
+            attempt,
+        } = self.target;
+        write(&file, limits, |db| {
+            db.change_one(FINISH, &[attempt.0], Cause::Stale)
+        })
     }
 }

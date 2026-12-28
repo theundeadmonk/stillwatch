@@ -27,8 +27,8 @@
 //! every record was saved. Only what the sink shows for each one does.
 //!
 //! Each worker here saves under an attempt of its own, as `session` describes.
-//! The tests stand in for its caller: they number the attempts, vouch for what
-//! was monitored and remember what was not.
+//! The tests stand in for its caller: they vouch for what was monitored and
+//! remember what was not. The database numbers the attempts.
 //!
 //! The sink opens the database anew for each record, so a handle never leaves
 //! the thread that opened it. Nothing here changes SQLite's process-wide
@@ -236,8 +236,8 @@ struct Store {
     file: CString,
     /// What the workers started here keep to.
     limits: Limits,
-    /// The number of the latest attempt to begin, whether it did or not.
-    attempts: Cell<i64>,
+    /// The number that the last successful `begin` gave. Never used to begin.
+    latest: Cell<Option<Attempt>>,
 }
 
 impl Store {
@@ -257,19 +257,20 @@ impl Store {
             folder,
             file,
             limits: LIMITS,
-            attempts: Cell::new(0),
+            latest: Cell::new(None),
         }
     }
 
-    /// The latest attempt to begin.
+    /// The latest attempt that began here. Fails if there is none.
     fn latest(&self) -> Attempt {
-        Attempt::new(self.attempts.get()).unwrap()
+        self.latest.get().unwrap()
     }
 
-    /// Begins an attempt under a new number, which a failed one uses up too.
+    /// Begins an attempt and notes its number. A refusal leaves the last one.
     fn begin(&self, known_gap: bool) -> Result<(Saver, Finisher), Refusal> {
-        self.attempts.set(self.attempts.get() + 1);
-        session::begin(&self.file, self.limits, self.latest(), known_gap)
+        let (attempt, saver, finisher) = session::begin(&self.file, self.limits, known_gap)?;
+        self.latest.set(Some(attempt));
+        Ok((saver, finisher))
     }
 
     /// Starts a worker for `scope`, in an attempt of its own, that shows how each
@@ -318,7 +319,7 @@ impl Store {
         session::read(&self.file, attempt, |db| Ok(rows(db))).unwrap()
     }
 
-    /// What the database says of the latest attempt to begin.
+    /// What the database says of the latest attempt that began here.
     fn status(&self) -> Status {
         self.read(self.latest()).0
     }
@@ -748,8 +749,9 @@ fn a_database_of_another_format_is_refused_unchanged() {
         // Refused before there is anything to give to a worker.
         let refusal = refused(Cause::Format(4));
         assert_eq!(store.begin(false).err(), Some(refusal));
-        // Nor does it say anything of the attempt.
-        let status = session::read(&store.file, store.latest(), |_| Ok(()));
+        // Nor does it say anything of an attempt, here the first there could be.
+        let first = Attempt::new(1).unwrap();
+        let status = session::read(&store.file, first, |_| Ok(()));
         assert_eq!(status, Err(refused(Cause::Format(4))));
         assert!(read() == before, "changed");
         store.remove();
@@ -1186,14 +1188,19 @@ fn an_attempt_that_is_not_the_latest_changes_nothing() {
         let mut store = Store::new("store-stale");
         let known = Row::of(1, &bare(r"C:\App\a.exe"));
         let new = Row::of(1, &bare(r"C:\App\b.exe"));
+        // Its saver is gone, so only a later attempt keeps it from finishing.
         let (idle, finisher) = store.begin(false).unwrap();
         drop(idle);
+        let first = store.latest();
         // At its limit from the start, so that a new key would only be a pause.
         store.limits.pause = 1;
         let (mut stale, _abandoned) = store.begin(false).unwrap();
-        let old = store.latest();
+        let second = store.latest();
         store.limits.pause = LIMITS.pause;
         let (mut saver, latest) = store.begin(false).unwrap();
+        // Numbered by the database alone, each through a connection of its own.
+        let third = store.latest();
+        assert!(first != second && first != third && second != third);
         assert_eq!(saver.save(&known), Ok(()));
 
         let kept = (
@@ -1204,11 +1211,10 @@ fn an_attempt_that_is_not_the_latest_changes_nothing() {
             assert_eq!(stale.save(row), Err(refused(Cause::Stale)));
         }
         assert_eq!(finisher.finish(SURE), Err(refused(Cause::Stale)));
-        // Nor does the latest one begin again.
-        let again = session::begin(&store.file, store.limits, store.latest(), true);
-        assert_eq!(again.err(), Some(refused(Cause::Reused)));
-        assert_eq!(store.read(store.latest()), kept);
-        assert_eq!(store.read(old).0, Status::Unknown);
+        assert_eq!(store.read(third), kept);
+        for old in [first, second] {
+            assert_eq!(store.read(old).0, Status::Unknown);
+        }
 
         // None of that is a loss of the latest one, which goes on in order.
         assert_eq!(saver.save(&new), Ok(()));
@@ -1216,7 +1222,7 @@ fn an_attempt_that_is_not_the_latest_changes_nothing() {
         assert_eq!(latest.finish(SURE), Ok(()));
         let rows = vec![alone(1, known), alone(2, new)];
         let finished = Status::Finished { prior: true };
-        assert_eq!(store.read(store.latest()), (finished, rows));
+        assert_eq!(store.read(third), (finished, rows));
         store.remove();
     });
 }
@@ -1250,14 +1256,15 @@ fn a_commit_that_a_reader_blocks_neither_begins_nor_finishes_an_attempt() {
             known_gap = true;
         }
         assert_eq!(held.close(), SQLITE_OK);
-        // The earlier end is still there, but not for the one that failed.
-        assert_eq!(store.status(), Status::Unknown);
+        // Neither gave a number, and the earlier end is still there.
+        assert_eq!(store.latest(), earlier);
         let rows = vec![alone(1, a.clone())];
         let finished = Status::Finished { prior: false };
         assert_eq!(store.read(earlier), (finished, rows));
 
         // Only the caller could tell this one of the gap.
         let (mut saver, finisher) = store.begin(known_gap).unwrap();
+        assert_ne!(store.latest(), earlier);
         assert_eq!(saver.save(&b), Ok(()));
         drop(saver);
         assert_eq!(finisher.finish(SURE), Ok(()));
