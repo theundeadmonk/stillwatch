@@ -62,7 +62,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-        mpsc::{SyncSender, TrySendError, sync_channel},
+        mpsc::{SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread::{Builder, JoinHandle},
 };
@@ -224,15 +224,38 @@ impl Worker {
     pub fn start(
         mut sink: impl FnMut(Outcome<'_>) -> Result<(), ()> + Send + 'static,
     ) -> io::Result<Self> {
+        Self::run(move |items| {
+            for item in items {
+                sink(item.view())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Starts a thread that calls `work` once with all records, in the order
+    /// queued, so that it can keep something of its own from one to the next.
+    /// The iterator sleeps until there is a record and ends with the offers.
+    ///
+    /// Any end of `work` ends the thread, and records still queued are dropped,
+    /// even all of them if it fails before it takes one. It only counts as clean
+    /// if `work` succeeds after it took every record and the offers have ended.
+    fn run(
+        work: impl FnOnce(&mut dyn Iterator<Item = Item>) -> Result<(), ()> + Send + 'static,
+    ) -> io::Result<Self> {
         let (sender, records) = sync_channel::<Item>(WAITING);
         let taken = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&taken);
         let thread = Builder::new().spawn(move || {
-            records.iter().try_for_each(|item| {
-                // Its place is free before the sink has it.
+            // The place of a record is free before `work` has it.
+            let mut items = records.iter().inspect(|_| {
                 count.fetch_add(1, Ordering::Release);
-                sink(item.view())
-            })
+            });
+            work(&mut items)?;
+            // Empty means that more could still be offered.
+            match records.try_recv() {
+                Err(TryRecvError::Disconnected) => Ok(()),
+                Ok(_) | Err(TryRecvError::Empty) => Err(()),
+            }
         })?;
         Ok(Self {
             sender,

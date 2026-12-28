@@ -22,6 +22,10 @@
 //! a `begin` that is told of it succeeds. If its process ends before that, this
 //! is lost with it.
 //!
+//! A `Saver` opens the file anew for each record, or for all of them at once if
+//! it is used up by `save_all`. Only the latter needs a database in WAL mode,
+//! which nothing here sets.
+//!
 //! No SQLite error panics here, and none carries a path or other text.
 
 use crate::{Inspected, Outcome, Route, inspect::Reason, pe::FixedVersions};
@@ -111,6 +115,12 @@ const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits,
         fixed_product_bits = iif(excluded.outcome = 'complete',
             excluded.fixed_product_bits, file.fixed_product_bits),
         reason = excluded.reason";
+/// Keeps every lock that the connection gets until it is closed. If this comes
+/// before anything is read, the first access to a database in WAL mode locks out
+/// all other connections, or fails if one has it in use.
+const EXCLUSIVE: &CStr = c"PRAGMA locking_mode = EXCLUSIVE";
+/// In WAL mode, syncs the log at each commit.
+const SET_FULL: &CStr = c"PRAGMA synchronous = FULL";
 /// Finds a row by its whole primary key.
 const KNOWN: &CStr = c"SELECT 1 FROM file WHERE scope = ?1 AND live = ?2 AND path = ?3";
 
@@ -581,25 +591,33 @@ pub struct Handoff {
     pub covered: bool,
 }
 
-/// Opens `file`, checks its format and does `work` in one transaction started by
-/// `begin`. Commits only if all of it succeeded, and closes the file anyway.
+/// Checks the format of `db` and does `work` in one transaction started by
+/// `begin`. Commits only if all of it succeeded, and otherwise may leave the
+/// transaction open for `with` to roll back.
 fn transact<T>(
+    db: &Database,
+    begin: &CStr,
+    work: impl FnOnce(&Database) -> Result<T, Cause>,
+) -> Result<T, Cause> {
+    db.run(begin)?;
+    let format = db.number(c"PRAGMA user_version")?;
+    if format != FORMAT {
+        return Err(Cause::Format(format));
+    }
+    let value = work(db)?;
+    db.run(c"COMMIT").map_err(Cause::Commit)?;
+    Ok(value)
+}
+
+/// Opens `file` for `work`. Rolls back what that left open, and closes the file
+/// anyway.
+fn with<T>(
     file: &CStr,
     access: c_int,
-    begin: &CStr,
     work: impl FnOnce(&Database) -> Result<T, Cause>,
 ) -> Result<T, Refusal> {
     let db = Database::open(file, access)?;
-    let done = (|| {
-        db.run(begin)?;
-        let format = db.number(c"PRAGMA user_version")?;
-        if format != FORMAT {
-            return Err(Cause::Format(format));
-        }
-        let value = work(&db)?;
-        db.run(c"COMMIT").map_err(Cause::Commit)?;
-        Ok(value)
-    })();
+    let done = work(&db);
     // SAFETY: the connection is open.
     let open = unsafe { sqlite3_get_autocommit(db.0) == 0 };
     // SQLite may have rolled back already, and fails if told to again.
@@ -624,22 +642,32 @@ pub fn read<T>(
     attempt: Attempt,
     rest: impl FnOnce(&Database) -> Result<T, c_int>,
 ) -> Result<(Status, T), Refusal> {
-    transact(file, SQLITE_OPEN_READONLY, c"BEGIN", |db| {
-        Ok((db.status(attempt)?, rest(db)?))
+    with(file, SQLITE_OPEN_READONLY, |db| {
+        transact(db, c"BEGIN", |db| Ok((db.status(attempt)?, rest(db)?)))
     })
 }
 
-/// Does `work` in one transaction that can write, within the size of `limits`.
+/// Does `work` in one transaction of `db` that can write, within the size of
+/// `limits`.
+fn change<T>(
+    db: &Database,
+    limits: Limits,
+    work: impl FnOnce(&Database) -> Result<T, Cause>,
+) -> Result<T, Cause> {
+    transact(db, c"BEGIN IMMEDIATE", |db| {
+        // Not kept in the file, so every connection that writes needs it.
+        db.limit(limits.max)?;
+        work(db)
+    })
+}
+
+/// Like `change`, through a connection of its own.
 fn write<T>(
     file: &CStr,
     limits: Limits,
     work: impl FnOnce(&Database) -> Result<T, Cause>,
 ) -> Result<T, Refusal> {
-    transact(file, SQLITE_OPEN_READWRITE, c"BEGIN IMMEDIATE", |db| {
-        // Not kept in the file, so every connection that writes needs it.
-        db.limit(limits.max)?;
-        work(db)
-    })
+    with(file, SQLITE_OPEN_READWRITE, |db| change(db, limits, work))
 }
 
 /// Where one attempt writes.
@@ -648,6 +676,32 @@ struct Target {
     file: CString,
     limits: Limits,
     attempt: Attempt,
+}
+
+impl Target {
+    /// Commits `row` under one new save order in one transaction of `db`, with
+    /// `then` as the last step before the commit.
+    fn save(
+        &self,
+        db: &Database,
+        row: &Row,
+        then: impl FnOnce(&Database) -> Result<(), c_int>,
+    ) -> Result<(), Cause> {
+        let attempt = self.attempt;
+        change(db, self.limits, |db| {
+            // Checked first, as a pause would let the worker go on.
+            if !matches!(db.status(attempt)?, Status::Pending { .. }) {
+                return Err(Cause::Stale);
+            }
+            let paused = db.number(c"PRAGMA page_count")? >= i64::from(self.limits.pause);
+            if paused && !db.knows(row)? {
+                return Err(Cause::Paused);
+            }
+            db.change_one(ADVANCE, &[attempt.0], Cause::Stale)?;
+            db.write(UPSERT, row)?;
+            Ok(then(db)?)
+        })
+    }
 }
 
 /// Makes a new attempt the latest one of the database at `file`, and pending.
@@ -703,27 +757,56 @@ impl Saver {
         row: &Row,
         then: impl FnOnce(&Database) -> Result<(), c_int>,
     ) -> Result<(), Refusal> {
-        let Target {
-            ref file,
-            limits,
-            attempt,
-        } = self.target;
-        let saved = write(file, limits, |db| {
-            // Checked first, as a pause would let the worker go on.
-            if !matches!(db.status(attempt)?, Status::Pending { .. }) {
-                return Err(Cause::Stale);
-            }
-            if db.number(c"PRAGMA page_count")? >= i64::from(limits.pause) && !db.knows(row)? {
-                return Err(Cause::Paused);
-            }
-            db.change_one(ADVANCE, &[attempt.0], Cause::Stale)?;
-            db.write(UPSERT, row)?;
-            Ok(then(db)?)
+        let target = &self.target;
+        let saved = with(&target.file, SQLITE_OPEN_READWRITE, |db| {
+            target.save(db, row, then)
         });
-        if saved.is_err() {
+        self.note(saved)
+    }
+
+    /// Commits each of `rows` in a transaction of its own, all through one
+    /// connection that no other can read or write beside. The database must be
+    /// in WAL mode already. The connection is open and has its lock before the
+    /// first row is asked for, and is closed before this returns.
+    ///
+    /// Calls `saved` after each commit, which says nothing of what comes later.
+    /// Unlike with `save`, any refusal ends it all, even a pause, and nothing is
+    /// tried again. The rows not asked for by then are up to the caller, which
+    /// are all of them if the start is refused. After a refused commit, the row
+    /// may or may not be there.
+    ///
+    /// Success means that every row was committed and the handle is closed. It
+    /// does not say that the log was copied into the database, as SQLite does not
+    /// report that, and `Limits` do not bound the size of the log.
+    pub fn save_all(
+        self,
+        rows: impl Iterator<Item = Row>,
+        mut saved: impl FnMut(),
+    ) -> Result<(), Refusal> {
+        let target = &self.target;
+        let ended = with(&target.file, SQLITE_OPEN_READWRITE, |db| {
+            db.run(EXCLUSIVE)?;
+            db.run(SET_FULL)?;
+            if db.number(c"PRAGMA synchronous")? != 2 {
+                return Err(Cause::Sqlite(SQLITE_MISMATCH));
+            }
+            // Changes nothing, but gets the lock and checks the database.
+            change(db, target.limits, |_| Ok(()))?;
+            for row in rows {
+                target.save(db, &row, |_| Ok(()))?;
+                saved();
+            }
+            Ok(())
+        });
+        self.note(ended)
+    }
+
+    /// Keeps the attempt from finishing if `result` is a refusal.
+    fn note(&self, result: Result<(), Refusal>) -> Result<(), Refusal> {
+        if result.is_err() {
             self.unsaved.store(true, Ordering::Relaxed);
         }
-        saved
+        result
     }
 }
 

@@ -30,8 +30,15 @@
 //! The tests stand in for its caller: they vouch for what was monitored and
 //! remember what was not. The database numbers the attempts.
 //!
-//! The sink opens the database anew for each record, so a handle never leaves
-//! the thread that opened it. Nothing here changes SQLite's process-wide
+//! The sink opens the database anew for each record, with one exception. The
+//! worker of `exclusive` keeps one connection from before its first record until
+//! after its last, which locks out all others. It needs a database in WAL mode,
+//! which only its test makes, from a new one. There any refusal ends the worker,
+//! even a pause, which is a choice for this fixture and not a policy. If it is
+//! refused at the start, all that was queued by then is lost. The limits in pages
+//! are those of the database and do not bound the log beside it.
+//!
+//! Either way a handle never leaves the thread that opened it. Nothing here changes SQLite's process-wide
 //! settings, which tests/sqlite_build.rs checks in a process of its own.
 
 mod session;
@@ -346,6 +353,26 @@ impl Store {
         drop(self);
         assert!(!folder.try_exists().unwrap(), "not removed");
     }
+}
+
+/// Starts a worker for `scope` that saves through one connection of its own. It
+/// shows each commit while that is open, and a refusal once it is closed.
+fn exclusive(saver: Saver, scope: i64) -> (Worker, Receiver<Result<(), Refusal>>) {
+    let (show, saves) = channel();
+    let worker = Worker::run(move |items| {
+        let rows = items.map(|item| Row::new(scope, &item.view()));
+        let ended = saver.save_all(rows, || show.send(Ok(())).unwrap());
+        ended.map_err(|refusal| show.send(Err(refusal)).unwrap())
+    });
+    (worker.unwrap(), saves)
+}
+
+/// Whether `refusal` is only that another connection has the lock, and nothing
+/// was left open.
+fn is_busy(refusal: &Refusal) -> bool {
+    matches!(refusal.cause, Cause::Sqlite(code) if code & 0xff == SQLITE_BUSY)
+        && matches!(refusal.rollback, None | Some(SQLITE_OK))
+        && refusal.close == SQLITE_OK
 }
 
 /// Facts that differ from those of `bare` only in the size.
@@ -1279,6 +1306,63 @@ fn a_commit_that_a_reader_blocks_neither_begins_nor_finishes_an_attempt() {
         assert_eq!(finisher.finish(SURE), Err(blocked()));
         assert_eq!(held.close(), SQLITE_OK);
         let uncertain = Status::Pending { prior: true };
+        assert_eq!(store.read(store.latest()), (uncertain, rows));
+        store.remove();
+    });
+}
+
+#[test]
+fn one_connection_saves_every_record_alone_or_fails_before_the_first() {
+    bounded(|| {
+        let store = Store::new("store-exclusive");
+        let db = Database::open(&store.file, SQLITE_OPEN_READWRITE).unwrap();
+        db.run(c"PRAGMA journal_mode = WAL").unwrap();
+        assert_eq!(db.close(), SQLITE_OK);
+        // The mode is kept in the file, as its versions for writing and reading.
+        let header = fs::read(store.folder.path(Store::NAME)).unwrap();
+        assert_eq!(header[18..20], [2, 2]);
+
+        let items = [bare(r"C:\App\a.exe"), bare(r"C:\App\b.exe")];
+        let (saver, finisher) = store.begin(false).unwrap();
+        let (mut worker, saves) = exclusive(saver, 1);
+        let first = (worker.offer(&items[0]), next(&saves));
+        // The worker has nothing to do, and still keeps everyone else out.
+        let beside = session::read(&store.file, store.latest(), |_| Ok(()));
+        let second = (worker.offer(&items[1]), next(&saves));
+        let drained = reap(worker.close());
+        let finished = finisher.finish(Handoff { drained, ..SURE });
+        // Checked only now, so that no failure leaves the file in use.
+        assert_eq!([first, second], [(); 2].map(|()| (Offer::Queued, Ok(()))));
+        assert!(beside.as_ref().is_err_and(is_busy), "{beside:?}");
+        assert!(drained);
+        assert_eq!(saves.iter().count(), 0);
+        assert_eq!(finished, Ok(()));
+        let rows = vec![
+            alone(1, Row::of(1, &items[0])),
+            alone(2, Row::of(1, &items[1])),
+        ];
+        let clean = Status::Finished { prior: false };
+        assert_eq!(store.read(store.latest()), (clean, rows.clone()));
+
+        // A reader that is on a row keeps the worker from its lock.
+        let (saver, finisher) = store.begin(false).unwrap();
+        let reader = Database::open(&store.file, SQLITE_OPEN_READONLY).unwrap();
+        let mut held = reader.prepare(c"SELECT last FROM counter").unwrap();
+        let reading = held.step();
+        let (worker, saves) = exclusive(saver, 1);
+        // It fails without any offer, or this would find nothing.
+        let refusal = next(&saves);
+        let drained = reap(worker.close());
+        // The caller has no doubt, so only the refusal can tell.
+        let finished = finisher.finish(SURE);
+        let released = (held.finish(), reader.close());
+        assert_eq!(reading, Ok(true));
+        assert!(refusal.as_ref().is_err_and(is_busy), "{refusal:?}");
+        assert!(!drained);
+        assert_eq!(saves.iter().count(), 0);
+        assert_eq!(finished, Err(Cause::Uncertain.into()));
+        assert_eq!(released, (Ok(()), SQLITE_OK));
+        let uncertain = Status::Pending { prior: false };
         assert_eq!(store.read(store.latest()), (uncertain, rows));
         store.remove();
     });
