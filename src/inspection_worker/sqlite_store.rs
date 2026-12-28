@@ -52,8 +52,8 @@
 mod session;
 
 use self::session::{
-    Attempt, CREATE, Cause, Check, Database, Facts, Finisher, Handled, Handoff, LIMITS, Limits,
-    Refusal, Row, SET_PAGE, Saver, Statement, Status, Versions, token,
+    Attempt, CREATE, Cause, Check, Completion, Database, Facts, Finisher, Handled, Handoff, LIMITS,
+    Limits, Refusal, Row, SET_PAGE, Saver, Statement, Status, Versions, token,
 };
 use super::{
     Draining, Offer, Worker,
@@ -205,13 +205,51 @@ struct Saved {
     previous: Option<(i64, Versions)>,
 }
 
-/// The check saved last for exactly this scope and path, and its route. Leaves
-/// out any previous versions, which may be older than those of the other route.
-fn latest_check<'a>(rows: &'a [Saved], scope: i64, path: &str) -> Option<(Route, &'a Check)> {
+/// The row saved last for exactly this scope and path, by either route. Its
+/// previous versions may be older than those of the other route.
+fn latest_saved<'a>(rows: &'a [Saved], scope: i64, path: &str) -> Option<&'a Saved> {
     rows.iter()
         .filter(|kept| kept.row.scope == scope && kept.row.path == path)
         .max_by_key(|kept| kept.saved)
-        .map(|kept| (kept.row.route, &kept.row.check))
+}
+
+/// The check of `latest_saved` and its route, without any previous versions.
+fn latest_check<'a>(rows: &'a [Saved], scope: i64, path: &str) -> Option<(Route, &'a Check)> {
+    latest_saved(rows, scope, path).map(|kept| (kept.row.route, &kept.row.check))
+}
+
+/// What one read by a receipt gave, all of the same moment.
+struct Snapshot {
+    status: Status,
+    /// The save order that the attempt started from, only if it is finished.
+    start: Option<i64>,
+    rows: Vec<Saved>,
+}
+
+impl Snapshot {
+    /// Reads through a new connection that cannot write.
+    fn of(completion: &Completion) -> Self {
+        let (status, start, rows) = completion.read(|db| Ok(rows(db))).unwrap();
+        Self {
+            status,
+            start,
+            rows,
+        }
+    }
+
+    /// The row of `latest_saved`, and whether it was rechecked. That means only
+    /// that the latest saved check of this scope and path is complete and was
+    /// saved in this finished attempt, whatever may be missing from before it.
+    ///
+    /// It does not say that the file is still there or installed, that all files
+    /// were covered, or that no later check was tried. Without it, the file may
+    /// have been checked all the same.
+    fn latest(&self, scope: i64, path: &str) -> Option<(&Saved, bool)> {
+        let kept = latest_saved(&self.rows, scope, path)?;
+        let complete = matches!(kept.row.check, Check::Complete { .. });
+        let rechecked = complete && self.start.is_some_and(|start| kept.saved > start);
+        Some((kept, rechecked))
+    }
 }
 
 /// How a sink saves one record.
@@ -642,6 +680,92 @@ fn the_last_save_of_a_path_is_known_across_routes_after_a_clean_reopen() {
             latest_check(&rows, 1, path),
             Some((Route::Startup, &startup))
         );
+        store.remove();
+    });
+}
+
+#[test]
+fn only_a_latest_complete_check_saved_in_the_finished_attempt_is_rechecked() {
+    bounded(|| {
+        let store = Store::new("store-rechecked");
+        let [again, unseen, other_case, partial, unread, moved] =
+            ["a", "b", "B", "c", "d", "e"].map(|name| format!(r"C:\App\{name}.exe"));
+        let seen = |path| Inspected {
+            file_version: Some("1.0"),
+            ..bare(path)
+        };
+        let complete = |scope, path| Row::of(scope, &seen(path));
+        let save = |rows: &[Row]| {
+            let (mut saver, finisher) = store.begin(false).unwrap();
+            for row in rows {
+                assert_eq!(saver.save(row), Ok(()));
+            }
+            drop(saver);
+            finisher.finish_with_receipt(SURE).unwrap()
+        };
+        // The unseen one has the very order that the next attempt starts from.
+        save(&[complete(1, &again), complete(1, &unseen)]);
+        let completion = save(&[
+            // The same values as before, so only the order can tell.
+            complete(1, &again),
+            complete(1, &other_case),
+            complete(2, &unseen),
+            complete(1, &partial),
+            Row::of(
+                1,
+                &Inspected {
+                    incomplete: true,
+                    ..seen(&partial)
+                },
+            ),
+            complete(1, &unread),
+            failed(Route::Live, &unread, Reason::InUse),
+            Row {
+                route: Route::Startup,
+                ..complete(1, &moved)
+            },
+            failed(Route::Live, &moved, Reason::NotFound),
+        ]);
+        let snapshot = Snapshot::of(&completion);
+        assert_eq!(snapshot.status, Status::Finished { prior: false });
+        let versions = Versions {
+            file: Some("1.0".into()),
+            ..Versions::default()
+        };
+        for (scope, path, saved, previous, rechecked) in [
+            (1, &again, 3, None, true),
+            (1, &unseen, 2, None, false),
+            (1, &other_case, 4, None, true),
+            (2, &unseen, 5, None, true),
+            // The versions kept from this attempt do not count.
+            (1, &partial, 7, Some(6), false),
+            (1, &unread, 9, Some(8), false),
+            // Nor does the complete check by the other route.
+            (1, &moved, 11, None, false),
+        ] {
+            let (kept, marked) = snapshot.latest(scope, path).unwrap();
+            assert_eq!((kept.saved, marked), (saved, rechecked), "{scope} {path}");
+            let previous = previous.map(|order| (order, versions.clone()));
+            assert_eq!(kept.previous, previous, "{scope} {path}");
+        }
+        assert_eq!(snapshot.latest(2, &again), None);
+
+        // From the next start on, the receipt says nothing of any row.
+        let expect_stale = || {
+            let snapshot = Snapshot::of(&completion);
+            assert_eq!(snapshot.status, Status::Unknown);
+            for Saved { row, .. } in &snapshot.rows {
+                let (_, rechecked) = snapshot.latest(row.scope, &row.path).unwrap();
+                assert!(!rechecked, "{row:?}");
+            }
+        };
+        let (mut saver, finisher) = store.begin(false).unwrap();
+        expect_stale();
+        assert_eq!(saver.save(&complete(1, &again)), Ok(()));
+        expect_stale();
+        drop(saver);
+        assert_eq!(finisher.finish(SURE), Ok(()));
+        expect_stale();
         store.remove();
     });
 }
@@ -1182,7 +1306,8 @@ fn a_replacement_saves_unchanged_files_seen_again_after_a_failed_save() {
             drained: false,
             ..SURE
         };
-        assert_eq!(finisher.finish(failed), Err(Cause::Uncertain.into()));
+        let receipt = finisher.finish_with_receipt(failed);
+        assert_eq!(receipt.err(), Some(Cause::Uncertain.into()));
         let uncertain = Status::Pending { prior: false };
         assert_eq!(store.read(store.latest()), (uncertain, vec![first]));
 
@@ -1208,14 +1333,20 @@ fn a_replacement_saves_unchanged_files_seen_again_after_a_failed_save() {
         // This says nothing of the old worker, whose loss stands.
         assert!(reap(worker.close()));
         assert_eq!(saves.iter().count(), 0);
-        assert_eq!(finisher.finish(SURE), Ok(()));
+        let completion = finisher.finish_with_receipt(SURE).unwrap();
         // The order goes on from the only earlier save, whose row was replaced.
         let rows: Vec<_> = (2..)
             .zip(due)
             .map(|(saved, (route, path))| alone(saved, listed(route, path)))
             .collect();
-        let recovered = Status::Finished { prior: true };
-        assert_eq!(store.read(store.latest()), (recovered, rows));
+        let snapshot = Snapshot::of(&completion);
+        assert_eq!(snapshot.status, Status::Finished { prior: true });
+        assert_eq!(snapshot.rows, rows);
+        // The older loss stands, and still each path was rechecked.
+        for path in [upper, path, queued, unsent] {
+            let (_, rechecked) = snapshot.latest(1, path).unwrap();
+            assert!(rechecked, "{path}");
+        }
         store.remove();
     });
 }
