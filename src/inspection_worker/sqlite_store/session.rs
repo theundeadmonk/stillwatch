@@ -32,6 +32,10 @@
 //! which nothing here sets. It skips a record that meets a pause and goes on, so
 //! its success does not say that every record was saved.
 //!
+//! `receive` saves an attempt from a stream of `Message`s, and finishes it only
+//! if the stream says itself that it ended. One that just stops was cut off for
+//! all that is known, even after rows that were committed.
+//!
 //! No SQLite error panics here, and none carries a path or other text.
 
 use crate::{Inspected, Outcome, Route, inspect::Reason, pe::FixedVersions};
@@ -618,10 +622,28 @@ pub enum Status {
 #[derive(Clone, Copy)]
 pub struct Handoff {
     /// The worker that had the saver was joined, and got and handled all that
-    /// was offered to it.
+    /// was offered to it. For a stream, there is explicit evidence instead that
+    /// its sender was joined and delivered every offer in order without a gap.
     pub drained: bool,
-    /// The monitoring missed nothing that should have been offered.
+    /// Every outcome lent to this attempt's observer, by `Observer::observe`, was
+    /// offered, and the caller knows of none that this handoff omits. If one was
+    /// omitted, for whatever reason, the caller must not claim this.
+    ///
+    /// It says nothing of what never got as far as `observe`: events that ETW
+    /// lost, names declined before an inspection, repeats that were suppressed,
+    /// even if an unchanged file was tried again and failed, and checks discarded
+    /// at shutdown.
     pub covered: bool,
+}
+
+/// One item of a stream that `receive` saves.
+pub enum Message {
+    Row(Row),
+    /// Claims both parts of a `Handoff` for all rows before it. It may be sent
+    /// only after the reports have stopped, `Draining::finish` gave true and the
+    /// caller knows that the attempt is covered. Otherwise the stream must close
+    /// without it. It must never be sent on drop, and no row may follow it.
+    End,
 }
 
 /// Checks the format of `db` and does `work` in one transaction started by
@@ -930,6 +952,38 @@ impl Finisher {
             start: self.start,
         })
     }
+}
+
+/// Saves the rows of `messages` like `Saver::save_all`, and finishes the attempt
+/// only if they lead to an `End`. Nothing is asked for after that.
+///
+/// The saver and the finisher must be the pair that one `begin` gave, which is
+/// not checked. The stream must be trusted, in order and used only once. It must
+/// stop if it is disconnected or cannot be read, which without an `End` leaves
+/// the attempt pending.
+///
+/// A refused save is passed on as it is, and the finisher still refuses for any
+/// reason of its own, such as a skipped row. After any refusal there is no
+/// receipt, but the rows committed before it stay. If the last commit or close is
+/// what failed, the database may say finished nevertheless.
+pub fn receive(
+    (saver, finisher): (Saver, Finisher),
+    messages: impl Iterator<Item = Message>,
+    handled: impl FnMut(Handled),
+) -> Result<Completion, Refusal> {
+    let mut ended = false;
+    let rows = messages.map_while(|message| match message {
+        Message::Row(row) => Some(row),
+        Message::End => {
+            ended = true;
+            None
+        }
+    });
+    saver.save_all(rows, handled)?;
+    finisher.finish_with_receipt(Handoff {
+        drained: ended,
+        covered: ended,
+    })
 }
 
 /// The receipt for one finished attempt, which only its `Finisher` gives.

@@ -27,8 +27,9 @@
 //! every record was saved. Only what the sink shows for each one does.
 //!
 //! Each worker here saves under an attempt of its own, as `session` describes.
-//! The tests stand in for its caller: they vouch for what was monitored and
-//! remember what was not. The database numbers the attempts.
+//! The tests stand in for its caller: they vouch that every outcome lent to the
+//! observer was offered, as `Handoff` defines it, and remember what was not. That
+//! says nothing of what no observer was lent. The database numbers the attempts.
 //!
 //! The sink opens the database anew for each record, with one exception. The
 //! worker of `exclusive` keeps one connection from before its first record until
@@ -53,7 +54,7 @@ mod session;
 
 use self::session::{
     Attempt, CREATE, Cause, Check, Completion, Database, Facts, Finisher, Handled, Handoff, LIMITS,
-    Limits, Refusal, Row, SET_PAGE, Saver, Statement, Status, Versions, token,
+    Limits, Message, Refusal, Row, SET_PAGE, Saver, Statement, Status, Versions, token,
 };
 use super::{
     Draining, Offer, Worker,
@@ -73,9 +74,10 @@ use std::{
     cell::Cell,
     ffi::{CStr, CString, c_int},
     fs::{self, File},
+    iter,
     os::windows::fs::MetadataExt,
     slice,
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel},
     time::Duration,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE};
@@ -1611,6 +1613,123 @@ fn one_connection_saves_every_record_alone_or_fails_before_the_first() {
         assert_eq!(released, (Ok(()), SQLITE_OK));
         let uncertain = Status::Pending { prior: false };
         assert_eq!(store.read(store.latest()), (uncertain, rows));
+        store.remove();
+    });
+}
+
+#[test]
+fn a_stream_that_ends_finishes_its_attempt_and_is_read_no_further() {
+    bounded(|| {
+        let store = Store::in_wal_mode("store-stream-end");
+        let path = r"C:\App\a.exe";
+        let [first, last] = ["1.0", "2.0"].map(|version| {
+            Row::of(
+                1,
+                &Inspected {
+                    file_version: Some(version),
+                    ..bare(path)
+                },
+            )
+        });
+        let messages = [
+            Message::Row(first),
+            Message::Row(last.clone()),
+            Message::End,
+        ];
+        let beyond = iter::once_with(|| panic!("read past the end"));
+        let mut handled = Vec::new();
+        let completion = session::receive(
+            store.begin(false).unwrap(),
+            messages.into_iter().chain(beyond),
+            |done| handled.push(done),
+        );
+        assert_eq!(handled, [Handled::Saved; 2]);
+        let kept = alone(2, last);
+        let clean = Status::Finished { prior: false };
+        let read = Snapshot::of(&completion.unwrap());
+        assert_eq!(read.status, clean);
+        assert_eq!(read.rows, slice::from_ref(&kept));
+        assert_eq!(read.latest(1, path), Some((&kept, true)));
+
+        // An end is enough without any row, but then nothing was rechecked.
+        let empty = iter::once(Message::End);
+        let completion = session::receive(store.begin(false).unwrap(), empty, |_| ());
+        let read = Snapshot::of(&completion.unwrap());
+        assert_eq!(read.status, clean);
+        assert_eq!(read.latest(1, path), Some((&kept, false)));
+        store.remove();
+    });
+}
+
+#[test]
+fn a_stream_cut_off_after_a_committed_row_leaves_its_attempt_pending() {
+    bounded(|| {
+        let store = Store::in_wal_mode("store-stream-cut");
+        let row = Row::of(1, &bare(r"C:\App\a.exe"));
+        let mut handled = Vec::new();
+        let cut = session::receive(
+            store.begin(false).unwrap(),
+            iter::once(Message::Row(row.clone())),
+            |done| handled.push(done),
+        );
+        assert_eq!(cut.err(), Some(Cause::Uncertain.into()));
+        assert_eq!(handled, [Handled::Saved]);
+        let rows = vec![alone(1, row)];
+        let uncertain = Status::Pending { prior: false };
+        assert_eq!(store.read(store.latest()), (uncertain, rows.clone()));
+
+        // The next attempt shows that. It gets nothing, not even an end.
+        let cut = session::receive(store.begin(false).unwrap(), iter::empty(), |_| ());
+        assert_eq!(cut.err(), Some(Cause::Uncertain.into()));
+        let uncertain = Status::Pending { prior: true };
+        assert_eq!(store.read(store.latest()), (uncertain, rows));
+        store.remove();
+    });
+}
+
+#[test]
+fn a_stream_from_a_worker_ends_only_after_a_drain_without_a_gap() {
+    bounded(|| {
+        let store = Store::in_wal_mode("store-stream-worker");
+        let valid = [bare(r"C:\App\a.exe"), bare(r"C:\App\b.exe")];
+        for (gap, orders) in [(false, [1, 2]), (true, [3, 4])] {
+            let pair = store.begin(false).unwrap();
+            // Room for both rows and the end, as nothing is read until later.
+            let (sender, messages) = sync_channel(3);
+            let rows = sender.clone();
+            let worker = Worker::start(move |outcome| {
+                let row = Row::new(1, &outcome);
+                rows.try_send(Message::Row(row)).map_err(drop)
+            });
+            let mut worker = worker.unwrap();
+            let first = worker.offer(&valid[0]);
+            let between = gap.then(|| worker.offer(&bare("")));
+            let second = worker.offer(&valid[1]);
+            let drained = reap(worker.close());
+            // Every outcome was offered, so only the drain can withhold the end.
+            if drained {
+                sender.try_send(Message::End).unwrap();
+            }
+            // Or the stream would never stop without an end.
+            drop(sender);
+            let mut handled = Vec::new();
+            let received = session::receive(pair, messages.into_iter(), |done| handled.push(done));
+
+            assert_eq!([first, second], [Offer::Queued; 2]);
+            assert_eq!(between, gap.then_some(Offer::Invalid));
+            assert_eq!(drained, !gap);
+            assert_eq!(handled, [Handled::Saved; 2]);
+            let (refusal, status) = if gap {
+                let uncertain = Status::Pending { prior: false };
+                (Some(Cause::Uncertain.into()), uncertain)
+            } else {
+                (None, Status::Finished { prior: false })
+            };
+            assert_eq!(received.err(), refusal);
+            let [a, b] = valid.each_ref().map(|item| Row::of(1, item));
+            let rows = vec![alone(orders[0], a), alone(orders[1], b)];
+            assert_eq!(store.read(store.latest()), (status, rows));
+        }
         store.remove();
     });
 }
