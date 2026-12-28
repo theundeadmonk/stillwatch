@@ -32,6 +32,11 @@
 //! suspended may count or not. A `HANDLED` in turn does not say that its row was
 //! saved. No silence is noticed before the first row is about to be written to the
 //! stream, nor once the attempt is being ended, so not a stuck last commit either.
+//!
+//! `retain` is apart from all that. It sends the same records, but one at a time and
+//! never an end, and keeps the rows while one writer is replaced by another.
+
+mod retain;
 
 use super::{
     super::Worker,
