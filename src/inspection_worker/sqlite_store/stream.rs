@@ -4,8 +4,10 @@
 //! `session::receive` stands for. It serves one attempt between two peers that
 //! trust each other, over streams that are already connected, used for nothing
 //! else and unbuffered, as nothing here flushes them. It does not say who the
-//! other side is, tries nothing again and ends no wait: a peer that is stuck but
-//! keeps its streams open holds up the other for as long as that lasts.
+//! other side is, tries nothing again and interrupts nothing: a peer that is stuck
+//! but keeps its streams open holds up the other for as long as that lasts. Only a
+//! monitor that is about to exit can stop waiting, by `Link::end_before_exit`,
+//! which leaves what is stuck to the end of the process.
 //!
 //! Each record is the length of its frame as a little endian `u16`, and then the
 //! frame. The records end with the frame of an end, and nothing behind that is
@@ -33,7 +35,8 @@ use std::{
         Arc, Mutex,
         mpsc::{Receiver, Sender, channel},
     },
-    thread::{Builder, JoinHandle},
+    thread::{Builder, JoinHandle, sleep},
+    time::Duration,
 };
 
 const FINISHED: u8 = 1;
@@ -117,8 +120,9 @@ pub struct Link<W> {
 }
 
 /// Starts to read the replies, and then a worker that sends what it is offered.
-/// Close and reap the worker before `Link::end`. After a failure there is no
-/// delivery, both streams are closed and nothing was sent.
+/// Close and reap the worker before `Link::end`, or give it to
+/// `Link::end_before_exit` with its link. After a failure there is no delivery,
+/// both streams are closed and nothing was sent.
 pub fn connect(
     records: PipeWriter,
     replies: impl Read + Send + 'static,
@@ -183,6 +187,41 @@ impl<W: Write> Link<W> {
     }
 }
 
+impl Link<PipeWriter> {
+    /// Closes and drains `worker`, then ends like `end`, but waits at most about
+    /// `budget` for all of that. Gives whether the attempt is confirmed.
+    ///
+    /// Only for a planned exit of the process right after this, whatever it gives.
+    /// `worker` must be the one that `connect` gave with this link, the reports
+    /// must have stopped and the trace must be released. `covered` is as in
+    /// `Handoff`. This consumes `warned`, so look at that before.
+    ///
+    /// Without a confirmation the writer may still have saved everything, or yet
+    /// do so. After a timeout, rows still queued may be lost when the process
+    /// ends. Until then the threads and streams may stay in use, and even the end
+    /// may still be sent. So this is no leave to start another attempt.
+    pub fn end_before_exit(self, worker: Worker, covered: bool, budget: Duration) -> bool {
+        let (tell, told) = channel();
+        let helper = Builder::new().spawn(move || {
+            // Even if not covered, the rows that are queued should get out.
+            let mut draining = worker.close();
+            let drained = loop {
+                match draining.finish() {
+                    Ok(drained) => break drained,
+                    Err(running) => draining = running,
+                }
+                sleep(Duration::from_millis(1));
+            };
+            // Any doubt settles it, so there is no reply to wait for.
+            let confirmed = drained && covered && self.end(Handoff { drained, covered });
+            // Nobody listens after a timeout.
+            let _ = tell.send(confirmed);
+        });
+        // A panic of the helper disconnects, which counts as a failure.
+        helper.is_ok() && told.recv_timeout(budget) == Ok(true)
+    }
+}
+
 /// Reads up to the first reply that settles the attempt, and gives whether that
 /// was a valid `FINISHED` without a warning before it.
 fn listen(mut replies: impl Read, state: &Mutex<State>, warn: &Sender<()>) -> bool {
@@ -221,13 +260,15 @@ mod tests {
         delivery::worker::tests::{PATIENCE, bounded},
         inspection_worker::{
             Offer,
-            tests::{bare, next, reap},
+            tests::{bare, gated, next, reap},
         },
         pe::FixedVersions,
     };
     use std::{io::pipe, sync::mpsc::RecvTimeoutError, thread};
 
     const PATH: &str = r"C:\App\a.exe";
+    /// For a wait that nothing can end sooner.
+    const SHORT: Duration = Duration::from_millis(50);
 
     fn version(text: &str) -> Inspected<'_> {
         Inspected {
@@ -279,12 +320,10 @@ mod tests {
             let (mut worker, link, writer) = linked(&store);
             let items = [version("1.0"), longest, version("2.0")];
             let offers = items.each_ref().map(|item| worker.offer(item));
-            let drained = reap(worker.close());
-            let confirmed = link.end(Handoff { drained, ..SURE });
+            let confirmed = link.end_before_exit(worker, true, PATIENCE);
             let completion = writer.join().unwrap();
             // Checked only now, so that no failure leaves the file in use.
             assert_eq!(offers, [Offer::Queued; 3]);
-            assert!(drained);
             assert!(confirmed);
             let read = Snapshot::of(&completion.unwrap());
             assert_eq!(read.status, Status::Finished { prior: false });
@@ -421,6 +460,49 @@ mod tests {
                 let sure = drained && covered;
                 let expected = if sure { record(&Message::End) } else { vec![] };
                 assert_eq!((confirmed, sent), (sure, expected), "{drained}, {covered}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_exit_does_not_wait_for_a_missing_reply() {
+        bounded(|| {
+            let (mut records, sender) = pipe().unwrap();
+            let (receiver, replies) = pipe().unwrap();
+            let (worker, link) = connect(sender, receiver).unwrap();
+            assert!(!link.end_before_exit(worker, true, SHORT));
+            // The end was sent or still is, so only the reply was missing.
+            let mut sent = Vec::new();
+            records.read_to_end(&mut sent).unwrap();
+            assert_eq!(sent, record(&Message::End));
+            drop(replies);
+        });
+    }
+
+    #[test]
+    fn an_exit_does_not_wait_for_a_stuck_worker_whose_row_still_counts() {
+        bounded(|| {
+            for covered in [true, false] {
+                let (mut records, sender) = pipe().unwrap();
+                let (receiver, replies) = pipe().unwrap();
+                let rows = sender.try_clone().unwrap();
+                let link = Link::open(sender, receiver).unwrap();
+                let row = || Message::Row(Row::of(UNSENT, &version("1.0")));
+                let (mut worker, gate, sunk) = gated(move || send(&mut &rows, &row()));
+                assert_eq!(worker.offer(&version("1.0")), Offer::Queued);
+                next(&sunk);
+                // The worker is held, so nothing can be confirmed yet.
+                assert!(!link.end_before_exit(worker, covered, SHORT), "{covered}");
+                gate.send(()).unwrap();
+                let mut sent = Vec::new();
+                records.read_to_end(&mut sent).unwrap();
+                let mut expected = record(&row());
+                if covered {
+                    expected.extend(record(&Message::End));
+                }
+                assert_eq!(sent, expected, "{covered}");
+                // Only now, so that no lost reply can have ended the wait.
+                drop(replies);
             }
         });
     }
