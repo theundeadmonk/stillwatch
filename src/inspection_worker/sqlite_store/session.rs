@@ -20,7 +20,7 @@
 //!
 //! No SQLite error panics here, and none carries a path or other text.
 
-use crate::{Inspected, Outcome, Route, pe::FixedVersions};
+use crate::{Inspected, Outcome, Route, inspect::Reason, pe::FixedVersions};
 use libsqlite3_sys::*;
 use std::{
     ffi::{CStr, CString, c_int},
@@ -33,7 +33,7 @@ use std::{
 };
 
 /// The only `user_version` that is read or written.
-pub const FORMAT: i64 = 4;
+pub const FORMAT: i64 = 5;
 /// The page size of every database here, in bytes. SQLite may choose a larger
 /// one by itself, and it is fixed once the first table is made.
 pub const PAGE: u32 = 4096;
@@ -42,6 +42,7 @@ pub const SET_PAGE: &CStr = c"PRAGMA page_size = 4096";
 /// bits, so none of them sorts by value.
 /// `saved` is the value `last` had when the row was last written, and
 /// `versions_saved` the one it had when the four columns after it were.
+/// `reason` is the `token` of a failed check, and NULL for any other.
 /// `attempt` is the latest one, `pending` says whether it has yet to finish, and
 /// `prior` whether anything before it may be missing.
 pub const CREATE: &CStr = c"BEGIN;
@@ -58,6 +59,7 @@ pub const CREATE: &CStr = c"BEGIN;
         product_version TEXT,
         fixed_file_bits INTEGER,
         fixed_product_bits INTEGER,
+        reason TEXT CHECK ((outcome = 'failed') = (reason IS NOT NULL)),
         PRIMARY KEY (scope, live, path)
     ) STRICT, WITHOUT ROWID;
     CREATE TABLE counter (
@@ -68,7 +70,7 @@ pub const CREATE: &CStr = c"BEGIN;
         prior INTEGER NOT NULL CHECK (prior IN (0, 1))
     ) STRICT;
     INSERT INTO counter (id, last, attempt, pending, prior) VALUES (1, 0, NULL, 0, 0);
-    PRAGMA user_version = 4;
+    PRAGMA user_version = 5;
     COMMIT";
 /// `IS NOT` also holds for the NULL of a database without any attempt.
 const BEGIN: &CStr = c"UPDATE counter
@@ -80,13 +82,14 @@ const STATUS: &CStr = c"SELECT pending, prior FROM counter WHERE id = 1 AND atte
 /// Past the largest integer this fails, as the column takes no other number.
 const ADVANCE: &CStr = c"UPDATE counter SET last = last + 1
     WHERE id = 1 AND attempt = ?1 AND pending = 1";
-/// The versions are replaced together, even by none, or not at all.
+/// The versions are replaced together, even by none, or not at all. The reason
+/// is always replaced, as it says nothing but how the last check went.
 const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits, created_bits,
         saved, versions_saved,
-        file_version, product_version, fixed_file_bits, fixed_product_bits)
+        file_version, product_version, fixed_file_bits, fixed_product_bits, reason)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6,
         (SELECT last FROM counter), iif(?4 = 'complete', (SELECT last FROM counter), NULL),
-        ?7, ?8, ?9, ?10)
+        ?7, ?8, ?9, ?10, ?11)
     ON CONFLICT (scope, live, path)
     DO UPDATE SET outcome = excluded.outcome, size_bits = excluded.size_bits,
         created_bits = excluded.created_bits, saved = excluded.saved,
@@ -99,7 +102,8 @@ const UPSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits,
         fixed_file_bits = iif(excluded.outcome = 'complete',
             excluded.fixed_file_bits, file.fixed_file_bits),
         fixed_product_bits = iif(excluded.outcome = 'complete',
-            excluded.fixed_product_bits, file.fixed_product_bits)";
+            excluded.fixed_product_bits, file.fixed_product_bits),
+        reason = excluded.reason";
 /// Finds a row by its whole primary key.
 const KNOWN: &CStr = c"SELECT 1 FROM file WHERE scope = ?1 AND live = ?2 AND path = ?3";
 
@@ -286,10 +290,10 @@ impl Database {
     pub fn write(&self, sql: &CStr, row: &Row) -> Result<(), c_int> {
         let mut statement = self.prepare(sql)?;
         statement.bind_key(row)?;
-        let (outcome, facts, versions) = match &row.check {
-            Check::Complete { facts, versions } => ("complete", Some(facts), Some(versions)),
-            Check::Partial { facts } => ("partial", Some(facts), None),
-            Check::Failed => ("failed", None, None),
+        let (outcome, facts, versions, reason) = match &row.check {
+            Check::Complete { facts, versions } => ("complete", Some(facts), Some(versions), None),
+            Check::Partial { facts } => ("partial", Some(facts), None, None),
+            Check::Failed { reason } => ("failed", None, None, token(*reason)),
         };
         statement.bind_text(4, outcome)?;
         // A parameter that is not bound is NULL.
@@ -308,6 +312,9 @@ impl Database {
                 statement.bind_integer(9, pack(fixed.file))?;
                 statement.bind_integer(10, pack(fixed.product))?;
             }
+        }
+        if let Some(reason) = reason {
+            statement.bind_text(11, reason)?;
         }
         statement.complete()
     }
@@ -430,6 +437,24 @@ fn pack(parts: [u16; 4]) -> i64 {
     bits.cast_signed()
 }
 
+/// What stands for `reason` in the `reason` column, whatever its label or place
+/// in the enum. `None` if it is not that of a failed check, which the table then
+/// refuses to take as one.
+pub fn token(reason: Reason) -> Option<&'static str> {
+    match reason {
+        Reason::NotFound => Some("not-found"),
+        Reason::AccessDenied => Some("access-denied"),
+        Reason::InUse => Some("in-use"),
+        Reason::Unreadable => Some("unreadable"),
+        Reason::Header => Some("header"),
+        Reason::Unsupported => Some("unsupported"),
+        Reason::Changed => Some("changed"),
+        Reason::Unknown => Some("unknown"),
+        Reason::UnsafePath => Some("unsafe-path"),
+        Reason::Incomplete => None,
+    }
+}
+
 /// The facts of an inspected file that are kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
@@ -458,7 +483,9 @@ pub enum Check {
         facts: Facts,
     },
     /// The file could not be inspected at all.
-    Failed,
+    Failed {
+        reason: Reason,
+    },
 }
 
 /// One check to save, under the scope of its worker.
@@ -474,11 +501,15 @@ impl Row {
     pub fn new(scope: i64, outcome: &Outcome<'_>) -> Self {
         match outcome {
             Outcome::Inspected(seen) => Self::of(scope, seen),
-            Outcome::Failed { route, path } => Self {
+            Outcome::Failed {
+                route,
+                path,
+                reason,
+            } => Self {
                 scope,
                 route: *route,
                 path: (*path).into(),
-                check: Check::Failed,
+                check: Check::Failed { reason: *reason },
             },
         }
     }

@@ -15,7 +15,9 @@
 //! the last complete one. An incomplete or failed check leaves those as they
 //! were, under the order of the save they came from. They are what was once read
 //! at that path, not proof that the same file is still there. The worker is told
-//! of a failed check only by its route and path, so its row has no other facts.
+//! of a failed check only by its route, path and reason, so its row has no facts
+//! of the file. The reason is that of the last failure the worker was given. One
+//! that a retry then meets in a file found unchanged is silent, and changes none.
 //!
 //! A database has two limits in pages. From the lower one on, the sink refuses
 //! a record whose key has no row yet and goes on, so that the known rows can
@@ -36,7 +38,7 @@ mod session;
 
 use self::session::{
     Attempt, CREATE, Cause, Check, Database, Facts, Finisher, Handoff, LIMITS, Limits, Refusal,
-    Row, SET_PAGE, Saver, Statement, Status, Versions,
+    Row, SET_PAGE, Saver, Statement, Status, Versions, token,
 };
 use super::{
     Offer, Worker,
@@ -46,7 +48,7 @@ use crate::{
     Inspected, Route,
     candidates::tests::{Fixture, set_attributes},
     delivery::worker::tests::{bounded, wait},
-    inspect::{FileFacts, Inspector, Mode},
+    inspect::{FileFacts, Inspector, Mode, Reason},
     install,
     pe::{FixedVersions, listed_fixture},
     tests::{LISTED, LISTED_FIXED, sight, summary},
@@ -65,13 +67,13 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_
 /// Adds a row like a save does, but fails if its key has one.
 const INSERT: &CStr = c"INSERT INTO file (scope, live, path, outcome, size_bits, created_bits,
         saved, versions_saved,
-        file_version, product_version, fixed_file_bits, fixed_product_bits)
+        file_version, product_version, fixed_file_bits, fixed_product_bits, reason)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6,
         (SELECT last FROM counter), iif(?4 = 'complete', (SELECT last FROM counter), NULL),
-        ?7, ?8, ?9, ?10)";
+        ?7, ?8, ?9, ?10, ?11)";
 const SELECT: &CStr = c"SELECT scope, live, path, outcome, size_bits, created_bits,
         saved, versions_saved,
-        file_version, product_version, fixed_file_bits, fixed_product_bits
+        file_version, product_version, fixed_file_bits, fixed_product_bits, reason
     FROM file ORDER BY scope, live, path";
 
 /// Every row, sorted by scope, then route, then the bytes of the path.
@@ -139,12 +141,18 @@ impl Statement<'_> {
             "versions without an order"
         );
         let versions = versions_saved.map(|order| (order, versions));
-        let (check, previous) = match (self.text(3).unwrap().as_str(), facts, versions) {
-            ("complete", Some(facts), Some((order, versions))) if order == saved => {
+        let reason = self.text(12).map(|text| {
+            let known = Reason::ALL.into_iter();
+            let mut known = known.filter(|reason| token(*reason) == Some(&text));
+            known.next().expect("an unknown reason")
+        });
+        let outcome = self.text(3).unwrap();
+        let (check, previous) = match (outcome.as_str(), facts, versions, reason) {
+            ("complete", Some(facts), Some((order, versions)), None) if order == saved => {
                 (Check::Complete { facts, versions }, None)
             }
-            ("partial", Some(facts), previous) => (Check::Partial { facts }, previous),
-            ("failed", None, previous) => (Check::Failed, previous),
+            ("partial", Some(facts), previous, None) => (Check::Partial { facts }, previous),
+            ("failed", None, previous, Some(reason)) => (Check::Failed { reason }, previous),
             other => panic!("contradictory row: {other:?}"),
         };
         if let Some((order, _)) = &previous {
@@ -564,12 +572,13 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
             assert_eq!(store.deliver(1, Saver::save, &[item]), (true, vec![]))
         };
         // No worker is running when this is called.
-        let fail = || {
-            let failed = row(Route::Live, Check::Failed);
+        let fail = |reason| {
+            let failed = row(Route::Live, Check::Failed { reason });
             let (mut saver, finisher) = store.begin(false).unwrap();
             assert_eq!(saver.save(&failed), Ok(()));
             drop(saver);
             assert_eq!(finisher.finish(SURE), Ok(()));
+            Check::Failed { reason }
         };
 
         deliver(Inspected {
@@ -580,8 +589,7 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
         });
         assert_eq!(store.rows(), slice::from_ref(&startup));
         // The versions of the startup row do not count as previous ones.
-        fail();
-        expect(2, Check::Failed, None);
+        expect(2, fail(Reason::NotFound), None);
 
         let high = FixedVersions {
             file: [32769, 2, 3, 65535],
@@ -632,8 +640,12 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
         deliver(Inspected { ..partial });
         let zero = Check::Partial { facts: facts(0, 0) };
         expect(4, zero.clone(), Some((3, first.clone())));
-        fail();
-        expect(5, Check::Failed, Some((3, first)));
+        // Only the last reason is kept, and none once the file was inspected.
+        for (saved, reason) in [(5, Reason::AccessDenied), (6, Reason::InUse)] {
+            expect(saved, fail(reason), Some((3, first.clone())));
+        }
+        deliver(Inspected { ..partial });
+        expect(7, zero.clone(), Some((3, first)));
 
         // Lower numbers replace higher ones like any others.
         let low = FixedVersions {
@@ -655,7 +667,7 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
                 fixed: Some(low),
             },
         };
-        expect(6, second, None);
+        expect(8, second, None);
 
         // A complete check that found no versions leaves none to keep.
         deliver(Inspected {
@@ -666,9 +678,59 @@ fn a_bad_check_keeps_only_the_versions_of_the_last_complete_one() {
             facts: facts(9, 10),
             versions: Versions::default(),
         };
-        expect(7, none, None);
+        expect(9, none, None);
         deliver(partial);
-        expect(8, zero, Some((7, Versions::default())));
+        expect(10, zero, Some((9, Versions::default())));
+        store.remove();
+    });
+}
+
+#[test]
+fn each_reason_has_its_own_token_and_what_is_no_failure_is_refused() {
+    bounded(|| {
+        let store = Store::new("store-reasons");
+        let path = r"C:\App\Tool.exe";
+        // Spelled out, as a stored token must never change its meaning.
+        let tokens = [
+            (Reason::NotFound, "not-found"),
+            (Reason::AccessDenied, "access-denied"),
+            (Reason::InUse, "in-use"),
+            (Reason::Unreadable, "unreadable"),
+            (Reason::Header, "header"),
+            (Reason::Unsupported, "unsupported"),
+            (Reason::Changed, "changed"),
+            (Reason::Unknown, "unknown"),
+            (Reason::UnsafePath, "unsafe-path"),
+        ];
+        let failures = tokens.iter().map(|(reason, _)| *reason);
+        assert!(failures.chain([Reason::Incomplete]).eq(Reason::ALL));
+        // The token of the only row, and that row.
+        let read = || {
+            let read = session::read(&store.file, store.latest(), |db| {
+                let mut statement = db.prepare(c"SELECT reason FROM file")?;
+                assert!(statement.step()?);
+                let token = statement.text(0).unwrap();
+                statement.finish()?;
+                Ok((token, rows(db)))
+            });
+            read.unwrap().1
+        };
+        let (mut saver, finisher) = store.begin(false).unwrap();
+        for (saved, (reason, token)) in (1..).zip(tokens) {
+            let row = failed(Route::Live, path, reason);
+            assert_eq!(saver.save(&row), Ok(()));
+            assert_eq!(read(), (token.into(), vec![alone(saved, row)]));
+        }
+
+        // Without a token this is no failed check, and takes no number either.
+        let kept = read();
+        let wrong = failed(Route::Live, path, Reason::Incomplete);
+        let refusal = refused(Cause::Sqlite(SQLITE_CONSTRAINT_CHECK));
+        assert_eq!(saver.save(&wrong), Err(refusal));
+        assert_eq!(read(), kept);
+        assert_eq!(store.number(c"SELECT last FROM counter"), 9);
+        drop(saver);
+        assert_eq!(finisher.finish(SURE), Err(Cause::Uncertain.into()));
         store.remove();
     });
 }
@@ -679,16 +741,16 @@ fn a_database_of_another_format_is_refused_unchanged() {
         let store = Store::new("store-format");
         // The tables still fit, so only the check keeps an attempt from writing.
         let db = Database::open(&store.file, SQLITE_OPEN_READWRITE).unwrap();
-        db.run(c"PRAGMA user_version = 3").unwrap();
+        db.run(c"PRAGMA user_version = 4").unwrap();
         assert_eq!(db.close(), SQLITE_OK);
         let read = || fs::read(store.folder.path(Store::NAME)).unwrap();
         let before = read();
         // Refused before there is anything to give to a worker.
-        let refusal = refused(Cause::Format(3));
+        let refusal = refused(Cause::Format(4));
         assert_eq!(store.begin(false).err(), Some(refusal));
         // Nor does it say anything of the attempt.
         let status = session::read(&store.file, store.latest(), |_| Ok(()));
-        assert_eq!(status, Err(refused(Cause::Format(3))));
+        assert_eq!(status, Err(refused(Cause::Format(4))));
         assert!(read() == before, "changed");
         store.remove();
     });
@@ -806,12 +868,12 @@ fn listed(route: Route, path: &str) -> Row {
     }
 }
 
-fn failed(route: Route, path: &str) -> Row {
+fn failed(route: Route, path: &str, reason: Reason) -> Row {
     Row {
         scope: 1,
         route,
         path: path.into(),
-        check: Check::Failed,
+        check: Check::Failed { reason },
     }
 }
 
@@ -835,18 +897,21 @@ fn an_unchanged_file_replaces_its_failed_check_when_it_can_be_read_again() {
         assert_eq!(next(&saves), Ok(()));
         let unread = Saved {
             saved: 2,
-            row: failed(Route::Live, path),
+            row: failed(Route::Live, path, Reason::UnsafePath),
             previous: Some((1, listed_versions())),
         };
-        assert_eq!(store.rows(), [unread]);
+        assert_eq!(store.rows(), slice::from_ref(&unread));
         let warned = summary().unwrap();
         assert!(warned.contains("checked safely = 1"), "{warned}");
 
-        // A retry that fails too is silent, and does not use up the next one.
+        // A retry that fails too, for another reason, is silent. It leaves the row
+        // as it was and does not use up the next one.
         set_attributes(&folder.0, FILE_ATTRIBUTE_NORMAL.0);
         let writer = File::options().write(true).open(&file).unwrap();
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         drop(writer);
+        assert_eq!(saves.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(store.rows(), [unread]);
         // Had the file's stamp changed, this would print a row for the change.
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         assert_eq!(next(&saves), Ok(()));
@@ -877,7 +942,7 @@ fn a_first_failed_check_has_no_facts_and_only_its_own_key_ends_the_wait() {
         set_attributes(&folder.0, FILE_ATTRIBUTE_OFFLINE.0);
         assert_eq!(sight(&mut worker, Route::Live, path), "");
         assert_eq!(next(&saves), Ok(()));
-        let unread = alone(1, failed(Route::Live, path));
+        let unread = alone(1, failed(Route::Live, path, Reason::UnsafePath));
         assert_eq!(store.rows(), slice::from_ref(&unread));
 
         // The same file is inspected in another case, then by another route.
