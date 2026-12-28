@@ -17,9 +17,9 @@
 //! lost, so an attempt that is not confirmed may have finished all the same.
 //!
 //! The monitor reads the replies while it sends. It takes an attempt as confirmed
-//! only by a `FINISHED` that it read after it was ready to send the end, without
-//! any warning before. It cannot tell a reply that was sent too early but read
-//! late from one in time.
+//! only by a `FINISHED` that it processed after it was ready to send the end,
+//! without any warning before. The byte itself may have been read before that. It
+//! cannot tell a reply that was sent too early but processed late from one in time.
 
 use super::{
     super::Worker,
@@ -395,6 +395,29 @@ mod tests {
                 };
                 let link = Link::open(answer, receiver).unwrap();
                 assert_eq!(link.end(SURE), expected, "{bytes:?}, {taken}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_doubt_of_the_caller_alone_withholds_the_end() {
+        bounded(|| {
+            for (drained, covered) in [(true, true), (false, true), (true, false)] {
+                let (mut records, sender) = pipe().unwrap();
+                let (receiver, mut replies) = pipe().unwrap();
+                let link = Link::open(sender, receiver).unwrap();
+                // Claims a success whatever it got, once the records are closed.
+                let peer = thread::spawn(move || {
+                    let mut sent = Vec::new();
+                    records.read_to_end(&mut sent).unwrap();
+                    replies.write_all(&[FINISHED]).unwrap();
+                    sent
+                });
+                let confirmed = link.end(Handoff { drained, covered });
+                let sent = peer.join().unwrap();
+                let sure = drained && covered;
+                let expected = if sure { record(&Message::End) } else { vec![] };
+                assert_eq!((confirmed, sent), (sure, expected), "{drained}, {covered}");
             }
         });
     }
