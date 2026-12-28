@@ -1647,6 +1647,90 @@ fn a_patient_worker_skips_a_new_key_at_the_pause_and_saves_the_known_ones() {
 }
 
 #[test]
+fn files_are_still_reported_while_a_patient_worker_waits_and_after_it_is_full() {
+    bounded(|| {
+        assert!(install(Inspector::new(Mode::Full)));
+        let folder = Fixture::new("reported");
+        let paths = ["a.exe", "b.exe", "c.exe"].map(|name| folder.path(name));
+        let [startup, live, late] = paths.each_ref().map(|path| path.to_str().unwrap());
+        for path in &paths {
+            fs::write(path, listed_fixture()).unwrap();
+        }
+        let mut store = Store::in_wal_mode("store-reported");
+        let pages = store.pages();
+        assert_eq!(store.number(c"PRAGMA freelist_count"), 0);
+        // The pause stays above this on purpose, so that only SQLite's own limit
+        // is met.
+        store.limits.max = pages;
+
+        let reader = Database::open(&store.file, SQLITE_OPEN_READONLY).unwrap();
+        let mut held = reader.prepare(HOLD).unwrap();
+        let reading = held.step();
+        let (mut patient, shown) = patient(&store, 1, false, DELAY);
+        let (attempt, finisher) = next(&shown.begun);
+        next(&shown.waiting);
+        let blocked = [(Route::Startup, startup), (Route::Live, live)]
+            .map(|(route, path)| sight(&mut patient.worker, route, path));
+        let early = shown.saves.try_recv();
+        let released = (held.finish(), reader.close());
+        let commits = [next(&shown.saves), next(&shown.saves)];
+        let lost = patient.worker.lost();
+
+        // The longest versions there can be, which need pages of their own.
+        let text = "\u{1f600}".repeat(256);
+        let offer = patient.worker.offer(&Inspected {
+            file_version: Some(&text),
+            product_version: Some(&text),
+            ..bare(live)
+        });
+        let refusal = next(&shown.saves);
+        // Nothing offered was refused, so this is the end of the thread.
+        until(|| patient.worker.lost());
+        let after = sight(&mut patient.worker, Route::Live, late);
+        let drained = reap(patient.close());
+        // The caller has no doubt, so only the refusal can tell.
+        let finished = finisher.finish(SURE);
+
+        // Checked only now, so that no failure leaves the file in use.
+        assert_eq!(reading, Ok(true));
+        for row in blocked.iter().chain([&after]) {
+            assert!(row.ends_with("\tnew\n"), "{row:?}");
+        }
+        assert_eq!(early, Err(TryRecvError::Empty));
+        assert_eq!(released, (Ok(()), SQLITE_OK));
+        assert_eq!(commits, [Handled::Saved; 2].map(Ok));
+        assert!(!lost);
+        assert_eq!(offer, Offer::Queued);
+        // Whether SQLite rolls back by itself is up to it.
+        assert!(
+            matches!(
+                refusal,
+                Err(Refusal {
+                    cause: Cause::Sqlite(SQLITE_FULL),
+                    rollback: None | Some(SQLITE_OK),
+                    close: SQLITE_OK,
+                })
+            ),
+            "{refusal:?}"
+        );
+        assert!(!drained);
+        assert_eq!(finished, Err(Cause::Uncertain.into()));
+        assert_eq!(shown.waiting.iter().count(), 0);
+        assert_eq!(shown.saves.iter().count(), 0);
+        // The refused update left the row as it was and took no number.
+        let rows = vec![
+            alone(1, listed(Route::Startup, startup)),
+            alone(2, listed(Route::Live, live)),
+        ];
+        let uncertain = Status::Pending { prior: false };
+        assert_eq!(store.read(attempt), (uncertain, rows));
+        assert_eq!(store.number(c"SELECT last FROM counter"), 2);
+        assert_eq!(store.pages(), pages);
+        store.remove();
+    });
+}
+
+#[test]
 fn a_patient_worker_blocked_by_a_writer_begins_only_one_attempt() {
     bounded(|| {
         let store = Store::in_wal_mode("store-unbegun");
