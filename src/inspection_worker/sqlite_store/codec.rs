@@ -5,14 +5,16 @@
 //!
 //! - an end is only its tag
 //! - a row is its tag, the route, the kind of check, the path, and then
-//!   - if complete, the facts, the file and product version, and 0, or 1 and the
-//!     eight parts of the fixed versions
+//!   - if complete, the facts, the file and product version, then 0, or 1 and the
+//!     eight parts of the fixed versions, and last the product and company name
 //!   - if partial, the facts
 //!   - if failed, the `token` of the reason, up to the end of the frame
 //!
 //! A text is its length in bytes as a `u16` and then that much UTF-8. A version
-//! of length 0 is one the file does not have. The facts are the size and then the
-//! creation time, a `u64` each.
+//! or name of length 0 is one the file does not have. The facts are the size and
+//! then the creation time, a `u64` each.
+//!
+//! Both sides must be of the same build, as a frame does not say its format.
 //!
 //! This keeps all that a `Row` holds today but its scope. That is never sent, as
 //! only the side that writes the database can be trusted with it. Both sides
@@ -40,8 +42,8 @@ const PARTIAL: u8 = 2;
 const FAILED: u8 = 3;
 
 /// The longest frame, which is a complete check: its tags, path, facts, two
-/// versions and fixed versions.
-pub const MAX: usize = 3 + (2 + 3 * PATH_UNITS) + 2 * 8 + 2 * (2 + 4 * TEXT_CHARS) + (1 + 8 * 2);
+/// versions, two names and fixed versions.
+pub const MAX: usize = 3 + (2 + 3 * PATH_UNITS) + 2 * 8 + 4 * (2 + 4 * TEXT_CHARS) + (1 + 8 * 2);
 
 /// The frame of `message`. `None` if it is a row of another scope than `scope`
 /// or one that `decode` would refuse.
@@ -67,19 +69,16 @@ pub fn encode(scope: i64, message: &Message) -> Option<Vec<u8>> {
     match &row.check {
         Check::Complete { facts, versions } => {
             put_facts(&mut frame, facts);
-            for version in [&versions.file, &versions.product] {
-                // An empty one would read as absent.
-                if version.as_ref().is_some_and(|text| !valid_text(text)) {
-                    return None;
-                }
-                put_text(&mut frame, version.as_deref().unwrap_or_default())?;
-            }
+            put_optional(&mut frame, versions.file.as_deref())?;
+            put_optional(&mut frame, versions.product.as_deref())?;
             frame.push(versions.fixed.is_some().into());
             if let Some(FixedVersions { file, product }) = versions.fixed {
                 for part in file.into_iter().chain(product) {
                     frame.extend(part.to_le_bytes());
                 }
             }
+            put_optional(&mut frame, versions.product_name.as_deref())?;
+            put_optional(&mut frame, versions.company_name.as_deref())?;
         }
         Check::Partial { facts } => put_facts(&mut frame, facts),
         Check::Failed { reason } => frame.extend(token(*reason)?.as_bytes()),
@@ -91,6 +90,15 @@ fn put_text(frame: &mut Vec<u8>, text: &str) -> Option<()> {
     frame.extend(u16::try_from(text.len()).ok()?.to_le_bytes());
     frame.extend(text.as_bytes());
     Some(())
+}
+
+/// Puts a version or name, or that the file does not have it.
+fn put_optional(frame: &mut Vec<u8>, text: Option<&str>) -> Option<()> {
+    // An empty one would read as absent.
+    if text.is_some_and(|text| !valid_text(text)) {
+        return None;
+    }
+    put_text(frame, text.unwrap_or_default())
 }
 
 fn put_facts(frame: &mut Vec<u8>, facts: &Facts) {
@@ -156,9 +164,11 @@ impl<'a> Rest<'a> {
             COMPLETE => Check::Complete {
                 facts: self.facts()?,
                 versions: Versions {
-                    file: self.version()?,
-                    product: self.version()?,
+                    file: self.optional()?,
+                    product: self.optional()?,
                     fixed: self.fixed()?,
+                    product_name: self.optional()?,
+                    company_name: self.optional()?,
                 },
             },
             PARTIAL => Check::Partial {
@@ -184,8 +194,8 @@ impl<'a> Rest<'a> {
         })
     }
 
-    /// `Some(None)` is a version that the file does not have.
-    fn version(&mut self) -> Option<Option<String>> {
+    /// `Some(None)` is a version or name that the file does not have.
+    fn optional(&mut self) -> Option<Option<String>> {
         match self.text()? {
             "" => Some(None),
             text => valid_text(text).then(|| Some(text.into())),
@@ -251,6 +261,8 @@ mod tests {
                         file: [1, 0x0203, 0, 0xffff],
                         product: [4, 5, 6, 0x8000],
                     }),
+                    product_name: Some("\u{540d}".into()),
+                    company_name: Some("Co".into()),
                 },
             },
         };
@@ -264,18 +276,22 @@ mod tests {
             &[1],
             &[1, 0, 3, 2, 0, 0, 0xff, 0xff],
             &[4, 0, 5, 0, 6, 0, 0, 0x80],
+            b"\x03\0\xe5\x90\x8d",
+            b"\x02\0Co",
         ];
         (row, frame.concat())
     }
 
     /// The frame of a complete check without fixed versions, whether or not
     /// its texts are valid.
-    fn raw(texts: [&[u8]; 3]) -> Vec<u8> {
-        let [path, file, product] = texts.map(|text| {
+    fn raw(texts: [&[u8]; 5]) -> Vec<u8> {
+        let [path, file, product, product_name, company_name] = texts.map(|text| {
             let length = u16::try_from(text.len()).unwrap().to_le_bytes();
             [&length, text].concat()
         });
-        [&[2, 2, 1][..], &path, &[0; 16], &file, &product, &[0]].concat()
+        let tags = &[2, 2, 1][..];
+        let versions = [tags, &path, &[0; 16], &file, &product, &[0]].concat();
+        [versions, product_name, company_name].concat()
     }
 
     fn complete(path: &str, versions: Versions) -> Row {
@@ -329,21 +345,29 @@ mod tests {
 
     #[test]
     fn every_kind_of_row_comes_back_unchanged_up_to_the_longest() {
-        let version = |text: &str| Some(text.to_owned());
-        let longest = "\u{1f600}".repeat(256);
+        let some = |text: &str| Some(text.to_owned());
+        let longest = |character: &str| Some(character.repeat(256));
         let fixed = Some(FixedVersions {
             file: [1, 2, 3, 4],
             product: [5, 6, 7, u16::MAX],
         });
-        for (file, product, fixed) in [
-            (None, None, None),
-            (None, version("2026 | R1 \u{e9}"), None),
-            (version("1.0"), version("1"), fixed),
+        for (file, product, fixed, product_name, company_name) in [
+            (None, None, None, None, None),
+            (
+                None,
+                some("2026 | R1 \u{e9}"),
+                None,
+                some("T\u{f6}\u{f6}l"),
+                None,
+            ),
+            (some("1.0"), some("1"), fixed, None, some("\u{540d}")),
         ] {
             let versions = Versions {
                 file,
                 product,
                 fixed,
+                product_name,
+                company_name,
             };
             round_trip(complete(PATH, versions));
         }
@@ -364,12 +388,14 @@ mod tests {
 
         // The most bytes that any part can have, and the most pairs in a path.
         let versions = Versions {
-            file: version(&longest),
-            product: version(&longest),
+            file: longest("\u{1f600}"),
+            product: longest("\u{1f601}"),
             fixed,
+            product_name: longest("\u{1f602}"),
+            company_name: longest("\u{1f603}"),
         };
         let length = round_trip(complete(&"\u{20ac}".repeat(1024), versions.clone()));
-        assert_eq!((length, MAX), (5162, 5162));
+        assert_eq!((length, MAX), (7214, 7214));
         round_trip(complete(&"\u{1f600}".repeat(512), versions));
     }
 
@@ -378,13 +404,13 @@ mod tests {
         let long_path = format!("{}a", "\u{1f600}".repeat(512));
         let long_text = "1".repeat(257);
         let path = PATH.as_bytes();
-        assert!(decoded(&raw([path, b"1", b""])).is_some());
+        assert!(decoded(&raw([path, b"1", b"", b"", b"1"])).is_some());
 
         for bad in ["", &long_path] {
             assert!(encoded(&complete(bad, Versions::default())).is_none());
-            assert!(decoded(&raw([bad.as_bytes(), b"", b""])).is_none());
+            assert!(decoded(&raw([bad.as_bytes(), b"", b"", b"", b""])).is_none());
         }
-        // An empty version can only be refused here, as it would read as absent.
+        // An empty text can only be refused here, as it would read as absent.
         for bad in ["", &long_text] {
             let bad = Some(bad.to_owned());
             let file = Versions {
@@ -392,20 +418,32 @@ mod tests {
                 ..Versions::default()
             };
             let product = Versions {
-                product: bad,
+                product: bad.clone(),
                 ..Versions::default()
             };
-            for versions in [file, product] {
+            let product_name = Versions {
+                product_name: bad.clone(),
+                ..Versions::default()
+            };
+            let company_name = Versions {
+                company_name: bad,
+                ..Versions::default()
+            };
+            for versions in [file, product, product_name, company_name] {
                 assert!(encoded(&complete(PATH, versions)).is_none());
             }
         }
         let long_text = long_text.as_bytes();
         for texts in [
-            [path, long_text, b""],
-            [path, b"", long_text],
-            [b"\xff", b"", b""],
-            [path, b"\xc3", b""],
-            [path, b"", b"\xed\xa0\x80"],
+            [path, long_text, b"", b"", b""],
+            [path, b"", long_text, b"", b""],
+            [path, b"", b"", long_text, b""],
+            [path, b"", b"", b"", long_text],
+            [b"\xff", b"", b"", b"", b""],
+            [path, b"\xc3", b"", b"", b""],
+            [path, b"", b"\xed\xa0\x80", b"", b""],
+            [path, b"", b"", b"\xc3", b""],
+            [path, b"", b"", b"", b"\xed\xa0\x80"],
         ] {
             assert!(decoded(&raw(texts)).is_none(), "{texts:?}");
         }
@@ -442,6 +480,10 @@ mod tests {
             (35, 1),
             (36, 0xff),
             (37, 2),
+            (54, 2),
+            (55, 0xff),
+            (59, 1),
+            (60, 0xff),
         ] {
             let mut frame = frame.clone();
             frame[place] = bad;
