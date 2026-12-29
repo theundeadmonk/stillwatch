@@ -20,7 +20,8 @@
 //! and does not show that setup finished or that no reset was started.
 //!
 //! A retired record differs only in its first bytes, so it still says which
-//! objects it was about. It is written only while the location's lock is held.
+//! objects it was about. It is written only while the location's lock is held and,
+//! outside that, the observation guard and the monitor lock.
 //! Every use of a record but a monitor's reads it again under that lock and stops if it
 //! changed, so one read just before it was retired is not used either. Retiring it is not
 //! a reset: nothing in the location is changed or removed. `check_retired_file`
@@ -33,9 +34,14 @@
 //! A record also names the monitor lock, which `with_recorded_monitor` takes for a
 //! monitor. In this module, the location's lock always means the owner lock, which a
 //! monitor does not take, so that a writer can use the location meanwhile. A monitor
-//! therefore reads the record again only under its own lock. The owner lock alone keeps
-//! no monitor out, so whoever sets up, binds or resets must see to that. The guard that
+//! therefore reads the record again only under its own lock. The guard that
 //! `acquire_observation_guard` returns is separate from both locks.
+//!
+//! Only `mark_for_reset` with `Begin` takes all three, so that it does not retire the
+//! record while a monitor that takes them observes or may still clear its startup
+//! warning. Nothing else that changes something here keeps a monitor out: it takes only
+//! the owner lock, or none while it sets up. Whoever sets up, binds or resets, also with
+//! `Begin`, must still see to it that no monitor runs or starts.
 //!
 //! A record is trusted for where it is and for its key's owner and rules. It does
 //! not show who made it, that it is recent, or that an ID was not reused. It is
@@ -124,6 +130,9 @@ type Value = (REG_VALUE_TYPE, Vec<u8>);
 
 /// What to do with the held data folder, once.
 type Use<'a, R> = Box<dyn FnOnce(&HeldDirectory<'_>) -> Option<R> + 'a>;
+
+/// What is left to do to retire a record once the monitor lock is held, once.
+type Rest<'a> = Box<dyn FnOnce() -> Result<Option<()>, Refusal> + 'a>;
 
 /// Where the volume, the file IDs and the name start. The service comes first.
 const VOLUME_AT: usize = 24;
@@ -248,7 +257,7 @@ fn use_in_order<K, R>(
         name,
         service,
         read,
-        hold,
+        |found, used| hold(found.expected, found.data_id, used),
         |_| {
             Some(|key, data: &HeldDirectory<'_>| {
                 drop(key);
@@ -265,12 +274,13 @@ fn use_in_order<K, R>(
 ///
 /// The key and the record are read again once the lock is held, and must not have changed.
 /// That shows only that both reads were equal. It does not keep the record from changing
-/// right after, or show that it did not change and change back in between. `bind_file` and
-/// `mark_for_reset` take the location's lock, which keeps out writers that take it too, but
-/// not this call, which does not. Nor does the monitor lock keep those two or setup from
-/// changing anything. So the caller must see to it that none of these, and no replacement
-/// or restoring of the location, the key or its record, overlaps with this call. They
-/// demand the same of their callers.
+/// right after, or show that it did not change and change back in between. `mark_for_reset`
+/// with `Begin` takes the monitor lock too, so it does not retire the record while `use_it`
+/// runs. Nothing else is kept out: `bind_file` takes only the location's lock, which this
+/// call does not, and setup takes neither while it makes the location and its record. So
+/// the caller must see to it that none of these, a reset included, and no replacement or
+/// restoring of the location, the key or its record, overlaps with this call. They demand
+/// the same of their callers.
 ///
 /// The caller must be the trusted, elevated monitor, which it must have checked itself.
 /// `parent`, `root`, `name` and `service` must be as `with_recorded_location` requires,
@@ -323,7 +333,8 @@ pub fn with_recorded_monitor<R>(
 ///
 /// The key and the record are read again once the folder is held, and must not have
 /// changed, which shows no more than it does for `with_recorded_monitor`. No key of this
-/// function is left open. Nothing keeps the record from changing while the guard is held.
+/// function is left open. While the guard is held, `mark_for_reset` with `Begin` is refused
+/// and so does not retire the record. Nothing else keeps the record from changing.
 ///
 /// The caller must be the trusted, elevated monitor. `parent`, `root`, `name` and `service`
 /// must be as `with_recorded_monitor` requires, known independently to belong to this very
@@ -338,10 +349,10 @@ pub fn with_recorded_monitor<R>(
 /// writer's last reply.
 ///
 /// Every refusal is `Unavailable`, never `Busy`. It gives no reason and does not show that
-/// another monitor runs: any conflicting handle, or a damaged folder or record, has the
-/// same effect. The caller must then not observe, leave the startup flag alone, not try
-/// again in this run and give no advice to clean up. It must never lead to repairing,
-/// replacing or adopting anything.
+/// another monitor runs: any conflicting handle, such as that of an attempt to begin a
+/// reset, or a damaged folder or record, has the same effect. The caller must then not
+/// observe, leave the startup flag alone, not try again in this run and give no advice to
+/// clean up. It must never lead to repairing, replacing or adopting anything.
 ///
 /// Success alone is no reason to monitor, start a writer or change a trace. What
 /// `ObservationGuard` says about its limits applies, above all that another installation
@@ -471,7 +482,7 @@ fn create_in_order<K, F>(
         name,
         service,
         read,
-        hold,
+        |found, used| hold(found.expected, found.data_id, used),
         |found| {
             if found.file.is_some() {
                 return None;
@@ -579,7 +590,7 @@ fn bind_in_order<K>(
         name,
         service,
         read,
-        hold,
+        |found, used| hold(found.expected, found.data_id, used),
         |found| {
             if found.file.is_some() {
                 return None;
@@ -611,9 +622,10 @@ fn holds_only(data: &HeldDirectory<'_>, file: BoundFile<'_>, service: &[u32; 5])
 /// Which step of an explicit reset `mark_for_reset` takes.
 #[derive(Clone, Copy, Debug)]
 pub enum Reset {
-    /// Retires an active record.
+    /// Retires an active record, with the observation guard and the monitor lock held too.
     Begin,
-    /// Only asks Windows again to put an already retired record on the disk.
+    /// Only asks Windows again to put an already retired record on the disk. Neither the
+    /// guard nor the monitor lock is needed or looked at.
     Confirm,
 }
 
@@ -624,30 +636,45 @@ pub enum Reset {
 /// `with_recorded_location` refuses it while it is retired. Nothing in the location
 /// is changed or removed, and no file is looked for.
 ///
+/// `Begin` first takes the observation guard, then the monitor lock and only then the
+/// location's lock, all as the same record names them. It keeps all three until the record
+/// is flushed or something failed, and releases them in reverse. So it does not begin while
+/// a monitor that takes them observes or may still clear its startup warning. It takes the
+/// monitor lock only to keep others out, and never reads or changes the flag of
+/// `StartupMark`. `Confirm` takes only the location's lock.
+///
 /// The caller must be a trusted, elevated maintenance process that was explicitly
 /// told to reset this very installation, with the service stopped and kept
-/// disabled and the database closed. No monitor may be running or start meanwhile: the
-/// location's lock does not keep one out, and one that already read the record again
-/// would go on. Windows may let the service itself flush the
-/// key, so that `Confirm` succeeds does not show who asked. `parent`, `root`,
-/// `name` and `service` must be as `with_recorded_location` requires. None of
-/// that is checked.
+/// disabled and the database closed. No monitor may be running or start meanwhile, and no
+/// other maintenance. What `Begin` holds is only one more defense against that. It does
+/// not keep out older versions, the console, those that use a location somewhere else, a
+/// restored record or location, or a privileged process that interferes. Windows may let
+/// the service itself flush the key, so that `Confirm` succeeds does not show who asked.
+/// `parent`, `root`, `name` and `service` must be as `with_recorded_location` requires.
+/// None of that is checked.
 ///
 /// `Begin` accepts only an active record and `Confirm` only a retired one. One
 /// must never be turned into the other without someone having looked into it.
 ///
-/// `Busy` comes only from opening the lock file, with nothing changed.
-/// `Unavailable` is anything else, and does not show that the record is unchanged:
-/// it may be retired without that being on the disk. The same is true if the
-/// process ends before this returns. After a power loss, the record may then be
-/// active again. So the service must stay disabled whatever the record says.
+/// `Busy` comes only from a sharing violation on a lock's file, with nothing changed by
+/// this call: that of either lock for `Begin`, and only of the location's for `Confirm`.
+/// It does not show who has the file open. `Unavailable` is anything else, and does not
+/// show that the record is unchanged: it may be retired without that being on the disk.
+/// The same is true if the process ends before this returns. After a power loss, the
+/// record may then be active again. So the service must stay disabled whatever the record
+/// says. For `Begin`, `Unavailable` includes any refusal of the guard, also because a
+/// monitor observes, and a missing or damaged monitor lock, which is never passed over.
 ///
-/// Success is no permission to delete anything, as the lock is released by then.
-/// Whoever later removes the data must first check and flush the record again
-/// under the lock that it keeps until it is done, as `remove_retired_file` does for
-/// the inventory file. Nor does success prove what is left after a power loss. The
-/// calls to Windows can block, and flushing can hold up others that write to the same
-/// part of the registry.
+/// Even a `Begin` that fails can cause a monitor that is just starting to be refused, and
+/// that one must not try again in its run.
+///
+/// Success is no permission to delete anything, to enable the service or to start a
+/// monitor or writer, as all is released by then. Whoever later removes the data must
+/// first check and flush the record again under the location's lock, kept until it is
+/// done, as `remove_retired_file` does for the inventory file. Nor does success prove what
+/// is left after a power loss. The calls to Windows can block, so there is no limit on how
+/// long all is held, and flushing can hold up others that write to the same part of the
+/// registry.
 #[must_use = "on failure the record may or may not be retired"]
 pub fn mark_for_reset(
     parent: &Owned<HKEY>,
@@ -661,6 +688,10 @@ pub fn mark_for_reset(
         name,
         service,
         |access| read(parent, access, service),
+        |expected| hold_observation(root, name, expected, service),
+        |expected, monitor_id, rest| {
+            with_monitor_lock(root, name, expected, monitor_id, service, |_| rest())?
+        },
         |expected, data_id, used| hold(root, name, service, expected, data_id, used),
         write,
         flush,
@@ -669,11 +700,18 @@ pub fn mark_for_reset(
 
 /// Runs the steps of `mark_for_reset` in order, stopping at the first that fails.
 /// Only `Begin` asks to write, and only when the key is opened again.
-fn mark_in_order<K>(
+///
+/// Only `Begin` calls `observe`, whose guard is kept until all else is released, and then
+/// `monitor`. That must call what it is given while it holds the monitor lock, whose file
+/// ID it is given too, and return the result. `hold` is called in there.
+#[expect(clippy::too_many_arguments, reason = "each step is given separately")]
+fn mark_in_order<K, G>(
     reset: Reset,
     name: &str,
     service: &[u32; 5],
     read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
+    observe: impl FnOnce(ExpectedLocation) -> Result<G, Refusal>,
+    monitor: impl FnOnce(ExpectedLocation, u64, Rest<'_>) -> Result<Option<()>, Refusal>,
     hold: impl FnOnce(ExpectedLocation, u64, Use<'_, ()>) -> Result<Option<()>, Refusal>,
     write: impl FnOnce(&K, &[u8]) -> Option<()>,
     flush: impl FnOnce(&K) -> Option<()>,
@@ -682,7 +720,17 @@ fn mark_in_order<K>(
         Reset::Begin => (State::Active, KEY_SET_VALUE),
         Reset::Confirm => (State::Retired, REG_SAM_FLAGS(0)),
     };
-    recheck_in_order(state, access, name, service, read, hold, |found| {
+    let hold_all = |found: Recorded<'_>, used: Use<'_, ()>| {
+        let rest = || hold(found.expected, found.data_id, used);
+        match reset {
+            Reset::Begin => {
+                let _guard = observe(found.expected)?;
+                monitor(found.expected, found.monitor_id, Box::new(rest))
+            }
+            Reset::Confirm => rest(),
+        }
+    };
+    recheck_in_order(state, access, name, service, read, hold_all, |found| {
         // All but the state stays as it was found.
         let record = match reset {
             Reset::Begin => Some(encode(State::Retired, name, service, found)?),
@@ -982,7 +1030,7 @@ fn check_in_order<K, R>(
         name,
         service,
         read,
-        hold,
+        |found, used| hold(found.expected, found.data_id, used),
         |found| {
             let BoundFile { id, .. } = found.file.filter(|file| file.leaf == leaf)?;
             Some(move |key, data: &HeldDirectory<'_>| check(key, data, id))
@@ -995,6 +1043,7 @@ fn check_in_order<K, R>(
 /// is held. It either refuses that or returns what to do later, which is called only
 /// if the record is still exactly the same, with the key opened the second time and
 /// the data folder, while all is still held. Stops at the first step that fails.
+/// `hold` is given what the first read found too, so all it holds is from one record.
 ///
 /// `read` is given the access to ask for besides reading: none the first time,
 /// then `access`.
@@ -1004,7 +1053,7 @@ fn recheck_in_order<K, R, U: FnOnce(K, &HeldDirectory<'_>) -> Option<R>>(
     name: &str,
     service: &[u32; 5],
     read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
-    hold: impl FnOnce(ExpectedLocation, u64, Use<'_, R>) -> Result<Option<R>, Refusal>,
+    hold: impl FnOnce(Recorded<'_>, Use<'_, R>) -> Result<Option<R>, Refusal>,
     prepare: impl FnOnce(Recorded<'_>) -> Option<U>,
 ) -> Result<R, Refusal> {
     // The first key is closed again here.
@@ -1019,7 +1068,7 @@ fn recheck_in_order<K, R, U: FnOnce(K, &HeldDirectory<'_>) -> Option<R>>(
         }
         use_it(key, data)
     };
-    hold(recorded.expected, recorded.data_id, Box::new(recheck))?.ok_or(Refusal::Unavailable)
+    hold(recorded, Box::new(recheck))?.ok_or(Refusal::Unavailable)
 }
 
 /// Calls `use_it` with the data folder while it and the location's lock are held.
@@ -1731,11 +1780,12 @@ mod tests {
     }
 
     /// Runs the real sequences on two values, the first and second read, with steps
-    /// that only note that they ran. Holding the location is refused with `refusal`,
-    /// and the step named `fails` fails.
+    /// that only note that they ran. The hold named `refuses`, which is that of the
+    /// location unless changed, is refused with `refusal`, and the step named `fails` fails.
     struct Steps {
         values: [Option<Value>; 2],
         refusal: Option<Refusal>,
+        refuses: &'static str,
         fails: &'static str,
         ran: RefCell<Vec<&'static str>>,
     }
@@ -1745,6 +1795,7 @@ mod tests {
             Self {
                 values: [Some(first), second],
                 refusal: None,
+                refuses: "hold",
                 fails: "",
                 ran: RefCell::default(),
             }
@@ -1758,6 +1809,15 @@ mod tests {
         fn step(&self, label: &'static str) -> Option<()> {
             self.ran.borrow_mut().push(label);
             (label != self.fails).then_some(())
+        }
+
+        /// Notes that something is held, unless that is refused.
+        fn take(&self, label: &'static str) -> Result<(), Refusal> {
+            if let Some(refusal) = self.refusal.filter(|_| label == self.refuses) {
+                return Err(refusal);
+            }
+            self.step(label);
+            Ok(())
         }
 
         /// The key returned is the access asked for.
@@ -1779,10 +1839,7 @@ mod tests {
             use_it: Use<'_, R>,
         ) -> Result<Option<R>, Refusal> {
             assert_eq!((expected.lock.volume, data_id), (VOLUME, IDS[4]));
-            if let Some(refusal) = self.refusal {
-                return Err(refusal);
-            }
-            self.step("hold");
+            self.take("hold")?;
             // Stands in for the data folder, which only an administrator could set
             // up as expected.
             let file = File::open("NUL").unwrap();
@@ -1830,10 +1887,7 @@ mod tests {
                     let lock = expected.lock;
                     let found = [expected.location_id, lock.parent_id, monitor_id];
                     assert_eq!((lock.volume, found), (VOLUME, [IDS[0], IDS[1], IDS[5]]));
-                    if let Some(refusal) = self.refusal {
-                        return Err(refusal);
-                    }
-                    self.step("hold");
+                    self.take("hold")?;
                     let used = unchanged().then(|| {
                         self.step("use");
                     });
@@ -1901,13 +1955,38 @@ mod tests {
             (bound, self.ran.into_inner())
         }
 
-        /// As `mark_for_reset` does. All but the state must be written as it was.
+        /// As `mark_for_reset` does, with a guard and a monitor lock that only note when
+        /// they are taken and released. All but the state must be written as it was.
         fn marked(self, reset: Reset) -> (Result<(), Refusal>, Vec<&'static str>) {
+            /// Notes when it is released.
+            struct Guard<'a>(&'a Steps);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.step("release guard");
+                }
+            }
+            let expects = |expected: ExpectedLocation| {
+                let lock = expected.lock;
+                let found = (lock.volume, expected.location_id, lock.parent_id);
+                assert_eq!(found, (VOLUME, IDS[0], IDS[1]));
+            };
             let marked = mark_in_order(
                 reset,
                 NAME,
                 &SERVICE,
                 |access| self.read(access),
+                |expected| {
+                    expects(expected);
+                    self.take("guard").map(|()| Guard(&self))
+                },
+                |expected, monitor_id, rest| {
+                    expects(expected);
+                    assert_eq!(monitor_id, IDS[5]);
+                    self.take("monitor")?;
+                    let done = rest();
+                    self.step("release monitor");
+                    done
+                },
                 |expected, data_id, use_it| self.hold(expected, data_id, use_it),
                 |&key, written| {
                     let (_, active) = self.values[0].as_ref().unwrap();
@@ -1981,6 +2060,18 @@ mod tests {
         (REG_BINARY, retired(&bound(NAME, OTHER)))
     }
 
+    /// Everything `mark_for_reset` does to begin a reset, in order, and then releases.
+    const BEGINNING: [&str; 7] = [
+        "read",
+        "guard",
+        "monitor",
+        "hold",
+        "read to write",
+        "write",
+        "flush",
+    ];
+    const RELEASING: [&str; 3] = ["release", "release monitor", "release guard"];
+
     /// The first is a reader that was paused right after its first read while the
     /// record was retired.
     #[test]
@@ -1993,6 +2084,8 @@ mod tests {
         let refused = |ran: [&'static str; 4]| (Err(Refusal::Unavailable), ran.to_vec());
         let read = refused(["read", "hold", "read", "release"]);
         let read_to_write = refused(["read", "hold", "read to write", "release"]);
+        let ran = [&BEGINNING[..5], &RELEASING].concat();
+        let not_begun = (Err(Refusal::Unavailable), ran);
         let active = active_value();
         for second in [
             Some(retired_value()),
@@ -2004,7 +2097,7 @@ mod tests {
         ] {
             let steps = || Steps::new(active.clone(), second.clone());
             assert_eq!(steps().used(), read);
-            assert_eq!(steps().marked(Reset::Begin), read_to_write);
+            assert_eq!(steps().marked(Reset::Begin), not_begun);
             assert_eq!(steps().bound(OTHER, FILE_ID), read_to_write);
             let ran = ["profile", "read", "hold", "read", "release"].to_vec();
             let refused = (Err(Refusal::Unavailable), ran);
@@ -2053,7 +2146,7 @@ mod tests {
         let steps = Steps::unchanged;
         let done = |ran: &[&'static str]| (Ok(()), ran.to_vec());
         let used = done(&["read", "hold", "read", "use", "release"]);
-        let begun = done(&["read", "hold", "read to write", "write", "flush", "release"]);
+        let begun = done(&[&BEGINNING[..], &RELEASING].concat());
         let confirmed = done(&["read", "hold", "read", "flush", "release"]);
         // With a file or without.
         for value in [active_value(), bound_value()] {
@@ -2375,39 +2468,34 @@ mod tests {
         }
     }
 
+    /// Whatever is held by then is released in reverse, and nothing else follows.
     #[test]
     fn a_reset_stops_at_the_first_step_that_fails() {
-        for (reset, value, fails, expected) in [
-            (
-                Reset::Begin,
-                active_value(),
-                "write",
-                &["read", "hold", "read to write", "write", "release"][..],
-            ),
-            (
-                Reset::Begin,
-                active_value(),
-                "flush",
-                &["read", "hold", "read to write", "write", "flush", "release"],
-            ),
-            (
-                Reset::Confirm,
-                retired_value(),
-                "flush",
-                &["read", "hold", "read", "flush", "release"],
-            ),
-        ] {
-            let mut steps = Steps::unchanged(value);
-            steps.fails = fails;
-            let (marked, ran) = steps.marked(reset);
-            assert_eq!(marked, Err(Refusal::Unavailable), "{reset:?} {fails}");
-            assert_eq!(ran, expected, "{reset:?} {fails}");
-        }
-        // Why the location was not held is passed on, and nothing is read again.
-        for refusal in [Refusal::Busy, Refusal::Unavailable] {
+        for last in 4..BEGINNING.len() {
             let mut steps = Steps::unchanged(active_value());
+            steps.fails = BEGINNING[last];
+            let ran = [&BEGINNING[..=last], &RELEASING].concat();
+            let failed = (Err(Refusal::Unavailable), ran);
+            assert_eq!(steps.marked(Reset::Begin), failed, "{}", BEGINNING[last]);
+        }
+        let mut steps = Steps::unchanged(retired_value());
+        steps.fails = "flush";
+        let ran = vec!["read", "hold", "read", "flush", "release"];
+        let failed = (Err(Refusal::Unavailable), ran);
+        assert_eq!(steps.marked(Reset::Confirm), failed);
+        // Why something was not held is passed on, and nothing is read again.
+        for refusal in [Refusal::Busy, Refusal::Unavailable] {
+            for held in 0..3 {
+                let mut steps = Steps::unchanged(active_value());
+                steps.refusal = Some(refusal);
+                steps.refuses = BEGINNING[held + 1];
+                let ran = [&BEGINNING[..=held], &RELEASING[3 - held..]].concat();
+                let refused = (Err(refusal), ran);
+                assert_eq!(steps.marked(Reset::Begin), refused, "{held}");
+            }
+            let mut steps = Steps::unchanged(retired_value());
             steps.refusal = Some(refusal);
-            assert_eq!(steps.marked(Reset::Begin), (Err(refusal), vec!["read"]));
+            assert_eq!(steps.marked(Reset::Confirm), (Err(refusal), vec!["read"]));
         }
     }
 
