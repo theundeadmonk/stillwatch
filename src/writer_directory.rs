@@ -17,7 +17,8 @@
 //! retired, `check_retired_file` looks for that file and only `remove_retired_file`
 //! removes it. If that was interrupted, `observe_retired_file` tells whether the folder
 //! shows that file or nothing. `bind_file` and these four are all that list a data
-//! folder. Nothing calls any of them outside tests.
+//! folder. `PreparedStreams` and `open_streams` connect the monitor to a running
+//! writer and touch no storage. Nothing calls any of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
 //! permission to use, change, replace or delete anything, and does not show
@@ -50,6 +51,7 @@ mod contents;
 mod handoff;
 mod record;
 mod setup;
+mod streams;
 
 pub use contents::RetiredContents;
 pub use handoff::{FileIdReceiver, create_and_send_inventory_file};
@@ -58,6 +60,7 @@ pub use record::{
     install_location, mark_for_reset, observe_retired_file, remove_retired_file,
     with_recorded_location,
 };
+pub use streams::{PreparedStreams, open_streams};
 
 /// The names of the lock's folder and the data folder's parent in a location.
 const COORDINATION: &str = "coordination";

@@ -1,0 +1,496 @@
+//! Connecting the monitor to one writer service over two local named pipes: records
+//! one way, replies the other.
+//!
+//! Test-only like its parent, and nothing calls it outside tests. The monitor
+//! prepares both pipes for one attempt and starts the service with their tag and its
+//! own process ID. The service opens them with `open_streams`. Once the service says
+//! that it is running and ready, the monitor takes its ends with `connect`. There are
+//! two pipes because one blocking handle could not read and write at the same time.
+//!
+//! Each side checks, for both pipes, that Administrators own it, that only SYSTEM,
+//! Administrators and that service may open it, and which process is at the other
+//! end. Neither side can send or receive anything before its own checks passed.
+//!
+//! That is all it shows. A process ID can be reused, so it says neither who that
+//! process is nor that it still runs, and the caller must know both. A side that
+//! disconnected since may go unnoticed until the streams are used. A connection is no
+//! sign that anything is or will be stored, or that a writer may be started again.
+//!
+//! There is one attempt. Nothing here waits for the other side, connects again or
+//! retries. The tag is no secret, but neither it nor a process ID may be logged.
+
+use super::{
+    handoff::{matches, rules},
+    setup,
+};
+use crate::writer_token;
+use std::{
+    io::{PipeReader, PipeWriter},
+    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    process,
+};
+use windows::{
+    Win32::{
+        Foundation::HANDLE,
+        Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_MODE, OPEN_EXISTING,
+            PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+        },
+        System::Pipes::{
+            CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+            PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        },
+    },
+    core::{GUID, HSTRING},
+};
+
+/// Bytes that Windows is asked to buffer in each pipe. Any one record fits today, but
+/// nothing relies on that: a write waits for room, and a read may return a part.
+const BUFFER: u32 = 8192;
+
+/// What one of the two pipes carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stream {
+    /// From the monitor to the service.
+    Records,
+    /// From the service to the monitor.
+    Replies,
+}
+
+impl Stream {
+    /// The pipe's name, always on this computer.
+    fn name(self, tag: u128) -> HSTRING {
+        let kind = match self {
+            Self::Records => "records",
+            Self::Replies => "replies",
+        };
+        HSTRING::from(format!(r"\\.\pipe\stillwatch-inventory-{kind}-{tag:032x}"))
+    }
+
+    /// All that the service may do with the pipe, and all that it asks for: read or
+    /// write data, read attributes and permissions, and synchronize. All of writing
+    /// would include creating another instance.
+    fn rights(self) -> u32 {
+        match self {
+            Self::Records => 0x0012_0081,
+            Self::Replies => 0x0012_0082,
+        }
+    }
+
+    /// Creates the only instance of the pipe, if there is none yet, with the owner and
+    /// rules in the SDDL text `rules`. It takes one program on this computer, and
+    /// using it can block.
+    fn create(self, tag: u128, rules: &str) -> Option<OwnedHandle> {
+        let descriptor = setup::descriptor(rules)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            // Among the rest: not inherited by other processes.
+            ..Default::default()
+        };
+        let (access, sent, received) = match self {
+            Self::Records => (PIPE_ACCESS_OUTBOUND, BUFFER, 0),
+            Self::Replies => (PIPE_ACCESS_INBOUND, 0, BUFFER),
+        };
+        // SAFETY: the name ends in a NUL, and it, the attributes and their descriptor
+        // outlive the call.
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                &self.name(tag),
+                access | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                sent,
+                received,
+                0,
+                Some(&attributes),
+            )
+        };
+        if pipe.is_invalid() {
+            return None;
+        }
+        // SAFETY: the successful call returned this new handle, adopted exactly once.
+        Some(unsafe { OwnedHandle::from_raw_handle(pipe.0) })
+    }
+
+    /// Opens the service's end of the pipe, without letting the other end act as this
+    /// process. Whose pipe it is remains to be checked.
+    fn open(self, tag: u128) -> Option<OwnedHandle> {
+        // SAFETY: the name ends in a NUL and outlives the call.
+        let pipe = unsafe {
+            CreateFileW(
+                &self.name(tag),
+                self.rights(),
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+                None,
+            )
+        }
+        .ok()?;
+        // SAFETY: the successful call returned this new handle, adopted exactly once.
+        Some(unsafe { OwnedHandle::from_raw_handle(pipe.0) })
+    }
+}
+
+/// One side's ends of both pipes.
+struct Ends {
+    records: OwnedHandle,
+    replies: OwnedHandle,
+}
+
+impl Ends {
+    /// Gets both ends from `get`. If the second fails, the first is closed.
+    fn new(get: impl Fn(Stream) -> Option<OwnedHandle>) -> Option<Self> {
+        Some(Self {
+            records: get(Stream::Records)?,
+            replies: get(Stream::Replies)?,
+        })
+    }
+
+    /// Whether both pipes have the owner and rules proposed for `service`, each with
+    /// the rights for what it carries.
+    fn protected(&self, service: &[u32; 5]) -> bool {
+        matches(self.records.as_handle(), Stream::Records.rights(), service)
+            && matches(self.replies.as_handle(), Stream::Replies.rights(), service)
+    }
+
+    /// Whether `query` gives the process ID `peer`, which must not be zero, for both.
+    fn peer_is(&self, peer: u32, query: impl Fn(BorrowedHandle<'_>) -> Option<u32>) -> bool {
+        let found = |end: &OwnedHandle| query(end.as_handle()) == Some(peer);
+        peer != 0 && found(&self.records) && found(&self.replies)
+    }
+}
+
+/// The process that opened the pipe whose creating end is `pipe`. `None` if none did.
+fn client(pipe: BorrowedHandle<'_>) -> Option<u32> {
+    let mut id = 0;
+    // SAFETY: the handle is borrowed open and `id` is a live local.
+    unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut id) }.ok()?;
+    Some(id)
+}
+
+/// The process that created the pipe whose opened end is `pipe`.
+fn server(pipe: BorrowedHandle<'_>) -> Option<u32> {
+    let mut id = 0;
+    // SAFETY: the handle is borrowed open and `id` is a live local.
+    unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut id) }.ok()?;
+    Some(id)
+}
+
+/// Whether `id` can be that of the other side, which is never this process.
+fn another_process(id: u32) -> bool {
+    id != 0 && id != process::id()
+}
+
+/// The monitor's ends of both pipes, for one attempt by one service.
+///
+/// The first program to open a pipe is the only one that ever can. Dropping this
+/// closes both.
+#[must_use = "the service can only connect while this is kept"]
+pub struct PreparedStreams {
+    ends: Ends,
+    service: [u32; 5],
+    tag: u128,
+}
+
+impl PreparedStreams {
+    /// Tries once to create both pipes, new, for only SYSTEM, Administrators and the
+    /// service with SID `S-1-5-80-` and then `service`. `None` gives no reason and
+    /// leaves nothing behind.
+    ///
+    /// The caller must be the trusted, elevated monitor. It must know that no earlier
+    /// writer is left, then start the service exactly once, with this `tag`, its own
+    /// process ID and otherwise trusted arguments. None of that is checked.
+    pub fn prepare(service: &[u32; 5]) -> Option<Self> {
+        let prepared = Self::create(service, |stream| rules(stream.rights(), service))?;
+        prepared.ends.protected(service).then_some(prepared)
+    }
+
+    /// Creates both pipes under a fresh tag, each with the owner and rules in the SDDL
+    /// text that `rules` gives for it. What they then have is not checked.
+    fn create(service: &[u32; 5], rules: impl Fn(Stream) -> String) -> Option<Self> {
+        let tag = GUID::new().ok()?.to_u128();
+        if tag == 0 {
+            return None;
+        }
+        Some(Self {
+            ends: Ends::new(|stream| stream.create(tag, &rules(stream)))?,
+            service: *service,
+            tag,
+        })
+    }
+
+    /// What `open_streams` needs to find these pipes. Never zero.
+    pub fn tag(&self) -> u128 {
+        self.tag
+    }
+
+    /// Returns the streams to send records and to receive replies, in this order, if
+    /// the process `writer` opened both pipes and they still have the right owner and
+    /// rules. Never waits for that. `None` gives no reason and closes both pipes, so
+    /// the attempt is used up.
+    ///
+    /// The caller must first have seen the service it started running and ready. It
+    /// must know from the service manager, not from the service or the pipes, that
+    /// `writer` is that service's process, and that it still runs. That `writer` is
+    /// neither zero nor this process is checked, but nothing else about it.
+    ///
+    /// Using the streams can block for as long as the service likes, so that must not
+    /// happen where events are handled.
+    #[must_use = "the streams cannot be taken again"]
+    pub fn connect(self, writer: u32) -> Option<(PipeWriter, PipeReader)> {
+        let Self { ends, service, .. } = self;
+        (another_process(writer) && ends.peer_is(writer, client) && ends.protected(&service))
+            .then(|| (ends.records.into(), ends.replies.into()))
+    }
+}
+
+/// Tries once to open the pipes of the `PreparedStreams` that has `tag`, and returns
+/// the streams to receive records and to send replies, in this order. Requires that
+/// `writer_token::matches` accepts this process for `service`, before anything is
+/// opened, and then that the process `monitor` created both pipes and that they have
+/// the right owner and rules. What `writer_token::matches` demands of its caller
+/// applies here too.
+///
+/// `tag` and `monitor` must come from the monitor that started this service, as
+/// trusted arguments, and `monitor` must still run. That neither is zero and that
+/// `monitor` is not this process is checked, but nothing else about them.
+///
+/// `None` gives no reason and leaves nothing open. The attempt is then used up and
+/// must not be repeated, with this or another tag. The service must report that as a
+/// failure and stop. Opening the pipes and using the streams can block.
+#[must_use = "the streams cannot be opened again"]
+pub fn open_streams(
+    service: &[u32; 5],
+    tag: u128,
+    monitor: u32,
+) -> Option<(PipeReader, PipeWriter)> {
+    open_qualified(service, tag, monitor, || writer_token::matches(service))
+}
+
+/// Does what `open_streams` does, with `qualified` telling whether this process has
+/// the right profile. Nothing is opened without it or for an unusable `tag` or
+/// `monitor`.
+fn open_qualified(
+    service: &[u32; 5],
+    tag: u128,
+    monitor: u32,
+    qualified: impl FnOnce() -> bool,
+) -> Option<(PipeReader, PipeWriter)> {
+    if tag == 0 || !another_process(monitor) || !qualified() {
+        return None;
+    }
+    let ends = Ends::new(|stream| stream.open(tag))?;
+    (ends.peer_is(monitor, server) && ends.protected(service))
+        .then(|| (ends.records.into(), ends.replies.into()))
+}
+
+/// Most tests use pipes that this user may open, with other rules than the real ones,
+/// whose owner only an administrator could set. Both ends are then in this process,
+/// which the public functions refuse, so what they check is tested by its parts.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        delivery::worker::tests::bounded,
+        writer_directory::{PreparedStreams, open_streams, tests::SERVICE},
+    };
+    use std::{
+        io::{Read, Write},
+        thread,
+    };
+
+    const BOTH: [Stream; 2] = [Stream::Records, Stream::Replies];
+    /// A process that always runs, and is neither this one nor the other end.
+    const SYSTEM: u32 = 4;
+
+    /// The pipe's owner has only the rights that the real one gives the service.
+    fn owned(stream: Stream) -> String {
+        format!("D:P(A;;{:#x};;;OW)", stream.rights())
+    }
+
+    fn prepared() -> PreparedStreams {
+        PreparedStreams::create(&SERVICE, owned).unwrap()
+    }
+
+    fn opened(tag: u128) -> Option<Ends> {
+        Ends::new(|stream| stream.open(tag))
+    }
+
+    /// Whether neither pipe of `tag` exists any more.
+    fn free(tag: u128) -> bool {
+        Ends::new(|stream| stream.create(tag, &owned(stream))).is_some()
+    }
+
+    #[test]
+    fn the_tag_only_fills_in_two_fixed_local_names() {
+        for (stream, kind) in BOTH.into_iter().zip(["records", "replies"]) {
+            let expected = format!(r"\\.\pipe\stillwatch-inventory-{kind}-{:032x}", 0xAB);
+            assert_eq!(stream.name(0xAB), HSTRING::from(expected));
+        }
+        let [first, second] = [prepared(), prepared()];
+        assert_ne!(first.tag(), 0);
+        assert_ne!(first.tag(), second.tag());
+    }
+
+    /// Without the rights to set the owner, this only shows that nothing is prepared.
+    /// With them, the real pipes must pass at both ends, and neither may have the
+    /// rights of the other.
+    #[test]
+    fn streams_are_prepared_if_their_owner_can_be_set() {
+        let real = |stream: Stream| rules(stream.rights(), &SERVICE);
+        let prepared = PreparedStreams::prepare(&SERVICE);
+        let allowed = PreparedStreams::create(&SERVICE, real).is_some();
+        assert_eq!(prepared.is_some(), allowed);
+        let Some(prepared) = prepared else { return };
+        assert!(opened(prepared.tag()).unwrap().protected(&SERVICE));
+        for wrong in BOTH {
+            // Swaps reading and writing.
+            let changed = |stream: Stream| {
+                let swap = if stream == wrong { 3 } else { 0 };
+                rules(stream.rights() ^ swap, &SERVICE)
+            };
+            let created = PreparedStreams::create(&SERVICE, changed).unwrap();
+            assert!(!created.ends.protected(&SERVICE), "{wrong:?}");
+        }
+    }
+
+    /// More than fits in a pipe, so each side has to wait for the other.
+    #[test]
+    fn each_stream_carries_bytes_one_way_until_it_is_closed() {
+        fn carry(mut from: PipeWriter, mut to: PipeReader) {
+            let sent: Vec<u8> = (0..5 * BUFFER).map(|at| (at % 251) as u8).collect();
+            let expected = sent.clone();
+            let sender = thread::spawn(move || from.write_all(&sent).unwrap());
+            let mut received = Vec::new();
+            to.read_to_end(&mut received).unwrap();
+            sender.join().unwrap();
+            assert!(received == expected);
+        }
+        bounded(|| {
+            let monitor = prepared();
+            let writer = opened(monitor.tag()).unwrap();
+            carry(monitor.ends.records.into(), writer.records.into());
+            carry(writer.replies.into(), monitor.ends.replies.into());
+        });
+    }
+
+    #[test]
+    fn both_ends_of_both_pipes_must_belong_to_the_expected_process() {
+        let monitor = prepared();
+        let writer = opened(monitor.tag()).unwrap();
+        let own = process::id();
+        assert!(monitor.ends.peer_is(own, client));
+        assert!(writer.peer_is(own, server));
+        for other in [0, SYSTEM, own ^ 4] {
+            assert!(!monitor.ends.peer_is(other, client), "{other}");
+            assert!(!writer.peer_is(other, server), "{other}");
+        }
+        // One wrong, unknown or zero answer is enough, whichever pipe it is for.
+        for wrong in [None, Some(0), Some(SYSTEM)] {
+            for (first, second) in [(wrong, Some(own)), (Some(own), wrong)] {
+                let records = monitor.ends.records.as_raw_handle();
+                let query = |end: BorrowedHandle<'_>| {
+                    if end.as_raw_handle() == records {
+                        first
+                    } else {
+                        second
+                    }
+                };
+                assert!(!monitor.ends.peer_is(own, query), "{first:?} {second:?}");
+            }
+        }
+        assert!(!monitor.ends.peer_is(0, |_| Some(0)));
+    }
+
+    #[test]
+    fn a_pipe_that_nobody_opened_has_no_peer() {
+        assert!(!prepared().ends.peer_is(process::id(), client));
+        for stream in BOTH {
+            let monitor = prepared();
+            let _opened = stream.open(monitor.tag()).unwrap();
+            assert!(!monitor.ends.peer_is(process::id(), client), "{stream:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_closes_both_pipes() {
+        // Not opened, opened by this process, and expected from another one.
+        for (open, writer) in [
+            (false, SYSTEM),
+            (true, 0),
+            (true, process::id()),
+            (true, SYSTEM),
+        ] {
+            let monitor = prepared();
+            let tag = monitor.tag();
+            let other = open.then(|| opened(tag).unwrap());
+            assert!(monitor.connect(writer).is_none());
+            if let Some(Ends { records, replies }) = other {
+                let read = PipeReader::from(records).read(&mut [0]);
+                assert_eq!(read.unwrap(), 0);
+                assert!(PipeWriter::from(replies).write(&[0]).is_err());
+            }
+            assert!(free(tag));
+        }
+    }
+
+    #[test]
+    fn nothing_is_opened_without_the_right_profile_and_arguments() {
+        let monitor = prepared();
+        let tag = monitor.tag();
+        for (tag, peer) in [(0, SYSTEM), (tag, 0), (tag, process::id())] {
+            let result = open_qualified(&SERVICE, tag, peer, || unreachable!());
+            assert!(result.is_none());
+        }
+        // This process does not have the profile of a service.
+        assert!(open_streams(&SERVICE, tag, SYSTEM).is_none());
+        assert!(!monitor.ends.peer_is(process::id(), client));
+        // With it, both are opened, but they are not from that process.
+        assert!(open_qualified(&SERVICE, tag, SYSTEM, || true).is_none());
+        assert!(opened(tag).is_none());
+    }
+
+    /// The rules of these pipes let this user in, so they are not the right ones.
+    #[test]
+    fn pipes_with_another_owner_and_rules_are_refused_at_both_ends() {
+        let monitor = prepared();
+        let writer = opened(monitor.tag()).unwrap();
+        assert!(!monitor.ends.protected(&SERVICE));
+        assert!(!writer.protected(&SERVICE));
+    }
+
+    #[test]
+    fn a_name_is_used_for_one_pipe_and_one_program_only() {
+        let monitor = prepared();
+        let tag = monitor.tag();
+        let taken = || BOTH.map(|stream| stream.create(tag, &owned(stream)).is_none());
+        assert_eq!(taken(), [true; 2]);
+        let writer = opened(tag).unwrap();
+        assert_eq!(BOTH.map(|stream| stream.open(tag).is_none()), [true; 2]);
+        drop(writer);
+        // Not even once the first is gone.
+        assert_eq!(BOTH.map(|stream| stream.open(tag).is_none()), [true; 2]);
+        assert_eq!(taken(), [true; 2]);
+        drop(monitor);
+        assert!(free(tag));
+    }
+
+    #[test]
+    fn a_failure_with_the_second_pipe_closes_the_first() {
+        let tag = GUID::new().unwrap().to_u128();
+        let replies = Stream::Replies.create(tag, &owned(Stream::Replies));
+        assert!(!free(tag));
+        drop(replies);
+        // Would fail if the first were still there.
+        let records = Stream::Records.create(tag, &owned(Stream::Records));
+        let mut records = PipeWriter::from(records.unwrap());
+        assert!(opened(tag).is_none());
+        // The first was opened, and is closed again.
+        assert!(Stream::Records.open(tag).is_none());
+        assert!(records.write(&[0]).is_err());
+    }
+}
