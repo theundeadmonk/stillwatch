@@ -3,11 +3,12 @@
 //!
 //! Test-only like its parent, and nothing calls it outside tests. The monitor
 //! prepares both pipes for one attempt and starts the service with their
-//! `start_arguments`: their tag and its own process ID. The service reads these with
-//! `parse_start_arguments` and opens the pipes with `open_streams`. Once the service
-//! says that it is running and ready, the monitor opens its process as a
-//! `WriterProcess` and takes its ends with `connect`. There are two pipes because one
-//! blocking handle could not read and write at the same time.
+//! `start_arguments`: their tag, its own process ID and whether it knows of a gap in
+//! what was saved. The service reads these with `parse_start_arguments` and opens the
+//! pipes with `open_streams`. Once the service says that it is running and ready, the
+//! monitor opens its process as a `WriterProcess` and takes its ends with `connect`.
+//! There are two pipes because one blocking handle could not read and write at the
+//! same time.
 //!
 //! Each side checks, for both pipes, that Administrators own it, that only SYSTEM,
 //! Administrators and that service may open it, and which process is at the other
@@ -229,16 +230,28 @@ impl PreparedStreams {
         self.tag
     }
 
-    /// The two strings to start the service with, for `parse_start_arguments`: the tag,
-    /// then the ID of this process. They are for this attempt only and must not be
-    /// stored, logged or used again.
+    /// The three strings to start the service with, for `parse_start_arguments`: the
+    /// tag, the ID of this process, and `1` for a `known_gap` or `0` for none. They are
+    /// for this attempt only and must not be stored, logged or used again.
     ///
-    /// Pass exactly these two to `StartServiceW`, without the service's name: Windows
+    /// `known_gap` is whether the monitor knows or suspects that something it observed
+    /// for this same trusted history was not saved, also over failed starts. Once that
+    /// is so, it stays `true` for that history for the rest of the monitor's run, as
+    /// neither a ready service nor a connection shows that `session::begin` committed
+    /// it. A replacement for `retain` always gets `true`. A restart of the computer or
+    /// a slow start is no gap by itself. `false` only means that none is reported, not
+    /// that the history is complete.
+    ///
+    /// This tells what is known now. After a later loss, the monitor must not send
+    /// `End` in this attempt, and must pass `true` to the next start. What it knows is
+    /// lost if it ends before an attempt begun with it is committed.
+    ///
+    /// Pass exactly these three to `StartServiceW`, without the service's name: Windows
     /// put that before them for the service measured, which had its own process. Keep
     /// this and the strings until the call returns, and this until `connect`. The call
     /// can block, and its success does not show that the service is ready.
-    pub fn start_arguments(&self) -> [HSTRING; 2] {
-        arguments(self.tag, process::id())
+    pub fn start_arguments(&self, known_gap: bool) -> [HSTRING; 3] {
+        arguments(self.tag, process::id(), known_gap)
     }
 
     /// Returns the streams to send records and to receive replies, in this order, if
@@ -274,25 +287,41 @@ impl PreparedStreams {
     }
 }
 
-/// The only accepted text for `tag` and `monitor`: 32 lowercase hexadecimal digits, as
-/// in the pipes' names, and a decimal number without leading zeros.
-fn arguments(tag: u128, monitor: u32) -> [HSTRING; 2] {
-    [format!("{tag:032x}"), monitor.to_string()].map(HSTRING::from)
+/// The only accepted text for `tag`, `monitor` and `known_gap`: 32 lowercase
+/// hexadecimal digits, as in the pipes' names, a decimal number without leading zeros,
+/// and `0` or `1`.
+fn arguments(tag: u128, monitor: u32, known_gap: bool) -> [HSTRING; 3] {
+    let gap = if known_gap { "1" } else { "0" };
+    [
+        format!("{tag:032x}").into(),
+        monitor.to_string().into(),
+        gap.into(),
+    ]
 }
 
 /// Reads what `start_arguments` wrote, and returns the `tag` and `monitor` for
-/// `open_streams`, neither of them zero. `None` gives no reason. The service must then
-/// report a failure and stop, and must not try other values.
+/// `open_streams`, neither of them zero, and then the `known_gap` that the service must
+/// pass to `session::begin` for this attempt. `None` gives no reason. The service must
+/// then report a failure and stop before it uses the database, and must not try other
+/// values.
 ///
-/// `arguments` are the two strings after the service's name, both without their final
-/// NUL. The caller must have received exactly three strings with that name, and must
-/// not look for the NUL beyond 33 units in the first of the two and 11 in the second.
+/// `arguments` are the three strings after the service's name, all without their final
+/// NUL. The caller must have received exactly four strings with that name, and must not
+/// look for the NUL beyond 33 units in the first of the three, 11 in the second and 2
+/// in the third.
 ///
 /// This only checks how they are written. They may be left over from an earlier
-/// attempt, and do not show who started the service.
-pub fn parse_start_arguments(arguments: &[&[u16]]) -> Option<(u128, u32)> {
-    let &[tag, monitor] = arguments else {
+/// attempt, and do not show who started the service or that nothing else is missing.
+pub fn parse_start_arguments(arguments: &[&[u16]]) -> Option<(u128, u32, bool)> {
+    const NO_GAP: u16 = b'0' as u16;
+    const GAP: u16 = b'1' as u16;
+    let &[tag, monitor, gap] = arguments else {
         return None;
+    };
+    let known_gap = match *gap {
+        [NO_GAP] => false,
+        [GAP] => true,
+        _ => return None,
     };
     // Bounds the work before anything is converted.
     if tag.len() != 32 || !(1..=10).contains(&monitor.len()) {
@@ -301,8 +330,9 @@ pub fn parse_start_arguments(arguments: &[&[u16]]) -> Option<(u128, u32)> {
     let id = u128::from_str_radix(&String::from_utf16(tag).ok()?, 16).ok()?;
     let process = String::from_utf16(monitor).ok()?.parse().ok()?;
     // Parsing also takes capitals, signs and leading zeros.
-    let [first, second] = self::arguments(id, process);
-    (id != 0 && process != 0 && *first == *tag && *second == *monitor).then_some((id, process))
+    let [first, second, _] = self::arguments(id, process, known_gap);
+    (id != 0 && process != 0 && *first == *tag && *second == *monitor)
+        .then_some((id, process, known_gap))
 }
 
 /// Tries once to open the pipes of the `PreparedStreams` that has `tag`, and returns
@@ -396,7 +426,7 @@ mod tests {
         assert_ne!(first.tag(), second.tag());
     }
 
-    fn parsed(arguments: &[&str]) -> Option<(u128, u32)> {
+    fn parsed(arguments: &[&str]) -> Option<(u128, u32, bool)> {
         let units: Vec<Vec<u16>> = arguments
             .iter()
             .map(|text| text.encode_utf16().collect())
@@ -406,7 +436,7 @@ mod tests {
 
     #[test]
     fn start_arguments_have_one_exact_text_that_is_read_back() {
-        for (tag, monitor, texts) in [
+        for (tag, monitor, [first, second]) in [
             (1, 1, ["00000000000000000000000000000001", "1"]),
             (
                 0x0123_4567_89AB_CDEF_0011_2233_4455_6677,
@@ -419,30 +449,43 @@ mod tests {
                 ["ffffffffffffffffffffffffffffffff", "4294967295"],
             ),
         ] {
-            assert_eq!(arguments(tag, monitor), texts.map(HSTRING::from));
-            assert_eq!(parsed(&texts), Some((tag, monitor)));
+            for (known_gap, third) in [(false, "0"), (true, "1")] {
+                let texts = [first, second, third];
+                assert_eq!(arguments(tag, monitor, known_gap), texts.map(HSTRING::from));
+                assert_eq!(parsed(&texts), Some((tag, monitor, known_gap)));
+            }
         }
     }
 
     /// Compares without printing, as these are a real tag and process ID.
     #[test]
-    fn start_arguments_are_the_tag_and_then_this_process() {
+    fn start_arguments_are_the_tag_then_this_process_and_the_known_gap() {
         let prepared = prepared();
-        let [tag, monitor] = prepared.start_arguments();
-        let read = parse_start_arguments(&[&tag, &monitor]);
-        assert!(read == Some((prepared.tag(), process::id())));
+        for known_gap in [false, true] {
+            let [tag, monitor, gap] = prepared.start_arguments(known_gap);
+            let read = parse_start_arguments(&[&tag, &monitor, &gap]);
+            assert!(read == Some((prepared.tag(), process::id(), known_gap)));
+        }
     }
 
     #[test]
     fn start_arguments_in_any_other_form_are_refused() {
         const TAG: &str = "0123456789abcdef0011223344556677";
-        assert_eq!(parsed(&[TAG, "10"]).map(|(_, monitor)| monitor), Some(10));
+        assert!(parsed(&[TAG, "10", "0"]).is_some());
         for wrong in [
             &[][..],
             &[TAG],
-            &["10", TAG],
+            // Without the gap, also with the service's name before them.
+            &[TAG, "10"],
             &["service", TAG, "10"],
-            &[TAG, "10", ""],
+            &["service", TAG, "10", "0"],
+            &[TAG, "10", "0", ""],
+            &[TAG, "10", "0", "0"],
+            // Swapped.
+            &["10", TAG, "0"],
+            &["0", "10", TAG],
+            &[TAG, "0", "10"],
+            &[TAG, "1", "10"],
         ] {
             assert_eq!(parsed(wrong), None, "{wrong:?}");
         }
@@ -459,7 +502,7 @@ mod tests {
             "0123456789abcdef001122334455667\0",
             "0123456789abcdef001122334455667\u{ff17}",
         ] {
-            assert_eq!(parsed(&[tag, "10"]), None, "{tag:?}");
+            assert_eq!(parsed(&[tag, "10", "0"]), None, "{tag:?}");
         }
         for monitor in [
             "",
@@ -476,12 +519,23 @@ mod tests {
             "9999999999",
             "10000000000",
         ] {
-            assert_eq!(parsed(&[TAG, monitor]), None, "{monitor:?}");
+            assert_eq!(parsed(&[TAG, monitor, "0"]), None, "{monitor:?}");
+        }
+        for gap in [
+            "", "2", "a", "00", "01", "10", "+1", "-1", " 1", "1 ", "\0", "1\0", "true",
+            "\u{ff11}", "\u{131}", // The low byte of the latter is that of `1`.
+        ] {
+            assert_eq!(parsed(&[TAG, "10", gap]), None, "{gap:?}");
         }
         // Half of a surrogate pair, which no `str` can hold.
-        let [tag, monitor] = arguments(1, 1);
-        assert_eq!(parse_start_arguments(&[&[0xD800; 32], &monitor]), None);
-        assert_eq!(parse_start_arguments(&[&tag, &[0xD800]]), None);
+        let [tag, monitor, gap] = arguments(1, 1, false);
+        for wrong in [
+            [&[0xD800; 32][..], &monitor, &gap],
+            [&tag, &[0xD800], &gap],
+            [&tag, &monitor, &[0xD800]],
+        ] {
+            assert_eq!(parse_start_arguments(&wrong), None);
+        }
     }
 
     /// Without the rights to set the owner, this only shows that nothing is prepared.

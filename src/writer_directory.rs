@@ -18,8 +18,9 @@
 //! removes it. If that was interrupted, `observe_retired_file` tells whether the folder
 //! shows that file or nothing. `bind_file` and these four are all that list a data
 //! folder. `PreparedStreams` and `open_streams` connect the monitor to a running
-//! writer, which `parse_start_arguments` tells what to open and whose process the
-//! monitor must hold as a `WriterProcess`. They touch no storage.
+//! writer, which `parse_start_arguments` tells what to open and whether the monitor
+//! knows of a gap, and whose process the monitor must hold as a `WriterProcess`. They
+//! touch no storage.
 //! Nothing calls any of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
