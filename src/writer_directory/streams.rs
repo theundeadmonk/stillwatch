@@ -481,7 +481,7 @@ mod tests {
             &["service", TAG, "10", "0"],
             &[TAG, "10", "0", ""],
             &[TAG, "10", "0", "0"],
-            // Swapped. With a `monitor` of one digit, the last two could not be told.
+            // Swapped.
             &["10", TAG, "0"],
             &["0", "10", TAG],
             &[TAG, "0", "10"],
