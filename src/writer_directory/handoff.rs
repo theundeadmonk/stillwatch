@@ -44,6 +44,9 @@ use windows::{
 
 /// Bytes in the one message, the file ID in little-endian order.
 const MESSAGE: usize = size_of::<u64>();
+/// The rights that the service has to the pipe: write data, read attributes and
+/// permissions, and synchronize.
+const RIGHTS: u32 = 0x0012_0082;
 /// Bytes that Windows is asked to buffer for the installer.
 const BUFFER: u32 = 32;
 
@@ -68,8 +71,8 @@ impl FileIdReceiver {
     /// and otherwise trusted arguments, and keep anything else from starting it or
     /// writing to the location. None of that is checked.
     pub fn prepare(service: &[u32; 5]) -> Option<Self> {
-        let receiver = Self::create(&rules(service))?;
-        matches(receiver.pipe.as_handle(), service).then_some(receiver)
+        let receiver = Self::create(&rules(RIGHTS, service))?;
+        matches(receiver.pipe.as_handle(), RIGHTS, service).then_some(receiver)
     }
 
     /// Creates the pipe under a fresh name with the owner and rules in the SDDL text
@@ -151,7 +154,7 @@ pub fn create_and_send_inventory_file(
         leaf,
         tag,
         || writer_token::matches(service),
-        || open(tag).filter(|pipe| matches(pipe.as_handle(), service)),
+        || open(tag).filter(|pipe| matches(pipe.as_handle(), RIGHTS, service)),
         || create_inventory_file(parent, root, name, service, leaf),
     )
 }
@@ -181,9 +184,9 @@ fn name(tag: u128) -> HSTRING {
 }
 
 /// The owner, Administrators, and the protected rules that `pipe_fits` requires, as
-/// text that `service` only adds numbers to.
-fn rules([a, b, c, d, e]: &[u32; 5]) -> String {
-    format!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120082;;;S-1-5-80-{a}-{b}-{c}-{d}-{e})")
+/// text that `rights` and `service` only add numbers to.
+pub(super) fn rules(rights: u32, [a, b, c, d, e]: &[u32; 5]) -> String {
+    format!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;{rights:#x};;;S-1-5-80-{a}-{b}-{c}-{d}-{e})")
 }
 
 /// Creates the only instance of the pipe that `tag` names, if there is none yet, with
@@ -277,12 +280,12 @@ fn read(pipe: BorrowedHandle<'_>, message: &mut [u8; MESSAGE]) -> Result<usize, 
 }
 
 /// Whether `pipe`, either end of it opened with `READ_CONTROL`, is owned by
-/// Administrators and has exactly the protected rules proposed for `service`. The
-/// group, any audit rules and an integrity label are not checked.
+/// Administrators and has exactly the protected rules proposed for `service`, which
+/// give it `rights`. The group, any audit rules and an integrity label are not checked.
 ///
 /// For a pipe, Windows was measured to report a size of zero once the descriptor was
 /// read, so its size is asked for first.
-fn matches(pipe: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
+pub(super) fn matches(pipe: BorrowedHandle<'_>, rights: u32, service: &[u32; 5]) -> bool {
     let mut needed = 0;
     // SAFETY: no buffer is given, `needed` is a live local, and the handle is borrowed
     // open.
@@ -298,16 +301,15 @@ fn matches(pipe: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
     asked.is_err_and(|error| error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult())
         && needed as usize == ROLE_BYTES
         && read_descriptor(pipe)
-            .is_some_and(|(descriptor, bytes)| pipe_fits(bytes, &descriptor, service))
+            .is_some_and(|(descriptor, bytes)| pipe_fits(bytes, &descriptor, rights, service))
 }
 
 /// Whether the descriptor, reported as `bytes` long or, as measured, as zero, is that
-/// of the pipe set up for `service`. A zero shows nothing about the size, which
-/// `matches` has asked for before.
-fn pipe_fits(bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> bool {
-    // The service may write data, read attributes and permissions, and synchronize.
+/// of a pipe set up for `service` with `rights`. A zero shows nothing about the size,
+/// which `matches` has asked for before.
+fn pipe_fits(bytes: u32, descriptor: &[u32; ROLE_UNITS], rights: u32, service: &[u32; 5]) -> bool {
     // Nothing is inherited.
-    [0, ROLE_BYTES].contains(&(bytes as usize)) && three_rules(0, 0x0012_0082, descriptor, service)
+    [0, ROLE_BYTES].contains(&(bytes as usize)) && three_rules(0, rights, descriptor, service)
 }
 
 /// All but one test use pipes that this user may open, with other rules than the real
@@ -346,45 +348,52 @@ mod tests {
 
     #[test]
     fn the_pipe_is_created_with_the_owner_and_rules_that_are_checked() {
-        for service in [SERVICE, [0, u32::MAX, 1, u32::MAX - 1, 2], [u32::MAX; 5]] {
-            let (control, owner, dacl) = converted(&rules(&service));
-            // Laid out as Windows reports it for a pipe, owner first.
-            let units = [&[control, 20, 0, 0, 36], &owner[..], &dacl].concat();
-            let units: [u32; ROLE_UNITS] = units.try_into().unwrap();
-            for bytes in [0, 128] {
-                assert!(pipe_fits(bytes, &units, &service), "{service:?} {bytes}");
-            }
-            for bytes in [1, 124, 127, 129, 132, u32::MAX] {
-                assert!(!pipe_fits(bytes, &units, &service), "{bytes} bytes");
-            }
-            for part in 0..5 {
-                let mut other = service;
-                other[part] ^= 1;
-                assert!(!pipe_fits(0, &units, &other), "part {part}");
-            }
-            // Zero is no excuse for anything else in it.
-            for bit in 0..ROLE_BYTES * 8 {
-                let mut changed = units;
-                changed[bit / 32] ^= 1 << (bit % 32);
-                assert!(!pipe_fits(0, &changed, &service), "bit {bit}");
+        // The other rights are those for a pipe that the service reads from.
+        for (rights, others) in [(RIGHTS, 0x0012_0081), (0x0012_0081, RIGHTS)] {
+            for service in [SERVICE, [0, u32::MAX, 1, u32::MAX - 1, 2], [u32::MAX; 5]] {
+                let (control, owner, dacl) = converted(&rules(rights, &service));
+                // Laid out as Windows reports it for a pipe, owner first.
+                let units = [&[control, 20, 0, 0, 36], &owner[..], &dacl].concat();
+                let units: [u32; ROLE_UNITS] = units.try_into().unwrap();
+                for bytes in [0, 128] {
+                    assert!(
+                        pipe_fits(bytes, &units, rights, &service),
+                        "{service:?} {bytes}"
+                    );
+                }
+                for bytes in [1, 124, 127, 129, 132, u32::MAX] {
+                    assert!(!pipe_fits(bytes, &units, rights, &service), "{bytes} bytes");
+                }
+                assert!(!pipe_fits(0, &units, others, &service));
+                for part in 0..5 {
+                    let mut other = service;
+                    other[part] ^= 1;
+                    assert!(!pipe_fits(0, &units, rights, &other), "part {part}");
+                }
+                // Zero is no excuse for anything else in it.
+                for bit in 0..ROLE_BYTES * 8 {
+                    let mut changed = units;
+                    changed[bit / 32] ^= 1 << (bit % 32);
+                    assert!(!pipe_fits(0, &changed, rights, &service), "bit {bit}");
+                }
             }
         }
-        assert!(!pipe_fits(0, &[0; ROLE_UNITS], &SERVICE));
+        assert!(!pipe_fits(0, &[0; ROLE_UNITS], RIGHTS, &SERVICE));
     }
 
     #[test]
     fn a_pipe_with_another_owner_and_rules_is_refused_at_both_ends() {
         let receiver = receiver();
-        assert!(!matches(receiver.pipe.as_handle(), &SERVICE));
+        assert!(!matches(receiver.pipe.as_handle(), RIGHTS, &SERVICE));
         let sender = open(receiver.tag()).unwrap();
-        assert!(!matches(sender.as_handle(), &SERVICE));
+        assert!(!matches(sender.as_handle(), RIGHTS, &SERVICE));
     }
 
     /// Without the rights to set the owner, this only shows that nothing is prepared.
     /// With them, the real pipe must also pass its own check.
     #[test]
     fn a_pipe_is_prepared_if_its_owner_can_be_set() {
-        let allowed = FileIdReceiver::create(&rules(&SERVICE)).is_some();
+        let allowed = FileIdReceiver::create(&rules(RIGHTS, &SERVICE)).is_some();
         assert_eq!(FileIdReceiver::prepare(&SERVICE).is_some(), allowed);
     }
 
