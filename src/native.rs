@@ -124,6 +124,11 @@ pub enum Open {
     /// parent of the data folder.
     #[cfg(test)]
     HoldParent,
+    /// As `HoldFolder`, but not sharing adding files either, so that no second open
+    /// like this one succeeds meanwhile. Only for the test-only observation guard on
+    /// the locks' folder.
+    #[cfg(test)]
+    GuardFolder,
 }
 
 /// Opens `name` relative to `parent`, or as an absolute native name without
@@ -185,7 +190,9 @@ pub fn open(
         #[cfg(test)]
         Open::RemovableData => (data | READ_CONTROL | DELETE, FILE_SHARE_MODE(0), file),
         #[cfg(test)]
-        Open::HoldFolder | Open::HoldParent if parent.is_none() || !name.is_empty() => {
+        Open::HoldFolder | Open::HoldParent | Open::GuardFolder
+            if parent.is_none() || !name.is_empty() =>
+        {
             return Err(STATUS_INVALID_PARAMETER);
         }
         #[cfg(test)]
@@ -198,6 +205,12 @@ pub fn open(
         Open::HoldParent => (
             sync | READ_CONTROL | FILE_TRAVERSE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
+            unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
+        ),
+        #[cfg(test)]
+        Open::GuardFolder => (
+            sync | READ_CONTROL | FILE_ADD_FILE,
+            FILE_SHARE_READ,
             unfollowed | FILE_SYNCHRONOUS_IO_NONALERT,
         ),
     };

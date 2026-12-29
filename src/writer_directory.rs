@@ -9,7 +9,9 @@
 //! Only `install_location` calls it and records the result in the registry, where
 //! `with_recorded_location` finds it after a restart of the process, until
 //! `mark_for_reset` retires that record. From the same record, `with_recorded_monitor`
-//! takes the monitor lock, also while a writer holds the location. Only
+//! takes the monitor lock, also while a writer holds the location, and
+//! `acquire_observation_guard` returns an `ObservationGuard`, also while both locks are
+//! held. Only
 //! `create_inventory_file` creates the inventory file, new and empty, and returns its
 //! ID. Only
 //! `create_and_send_inventory_file` calls it and sends that ID to the installer's
@@ -67,9 +69,9 @@ pub use contents::RetiredContents;
 pub use handoff::{FileIdReceiver, create_and_send_inventory_file};
 pub use process::WriterProcess;
 pub use record::{
-    Reset, bind_file, check_active_file, check_retired_file, create_inventory_file,
-    install_location, mark_for_reset, observe_retired_file, remove_retired_file,
-    with_recorded_location, with_recorded_monitor,
+    Reset, acquire_observation_guard, bind_file, check_active_file, check_retired_file,
+    create_inventory_file, install_location, mark_for_reset, observe_retired_file,
+    remove_retired_file, with_recorded_location, with_recorded_monitor,
 };
 pub use startup::StartupMark;
 pub use streams::{PreparedStreams, open_streams, parse_start_arguments};
@@ -388,6 +390,55 @@ fn with_monitor_lock<R>(
     Ok(use_it(&mut lock))
 }
 
+/// The only one of its kind for one locks' folder, taken by a monitor to observe alone.
+///
+/// While this is held, taking another for the same folder is refused, as is an ordinary
+/// rename of that folder, as measured on a local NTFS disk. Neither lock in the folder is
+/// taken, and both can be taken and released meanwhile. Windows releases the folder when
+/// the process ends, so nothing is left to clean up.
+///
+/// It excludes only within the one folder that the record names. Another installation, or
+/// a location that was moved, copied or made again elsewhere, may have its own folder and
+/// so its own guard, and both could then be held at once. It excludes only processes that
+/// ask for it too: not older versions, the console, or an administrator who interferes.
+/// Maintenance does not ask for it yet, so it must keep monitors out in another way.
+///
+/// It is no permission to monitor, to start a writer or to start, change or stop a trace,
+/// and does not show that no trace or other reader exists.
+#[must_use = "another monitor may observe once this is dropped"]
+pub struct ObservationGuard<'r> {
+    // Dropped in this order.
+    _coordination: OwnedHandle,
+    _location: HeldParent<'r>,
+}
+
+/// Tries once to take the observation guard of the existing storage location `name`
+/// directly in `root`, with the demands and limits of `with_locked_location` for
+/// everything but the owner lock and the data folder's parent, which are not looked at.
+/// The locks' folder must have the ID in `expected` and pass `matches_lock_parent`, and is
+/// checked again under its name once held. Nothing is created, listed, changed or repaired.
+///
+/// Every refusal is `Unavailable`, also when another guard exists.
+fn hold_observation<'r>(
+    root: BorrowedHandle<'r>,
+    name: &str,
+    expected: ExpectedLocation,
+    service: &[u32; 5],
+) -> Result<ObservationGuard<'r>, Refusal> {
+    let ExpectedLock {
+        volume, parent_id, ..
+    } = expected.lock;
+    let location = hold_location(root, name, volume, expected.location_id, service)?;
+    let top = location.folder.as_handle();
+    let held = Held::Coordination;
+    let coordination = hold_expected(held, top, COORDINATION, volume, parent_id, service)
+        .ok_or(Refusal::Unavailable)?;
+    Ok(ObservationGuard {
+        _coordination: coordination,
+        _location: location,
+    })
+}
+
 /// Holds the top folder of a location if `root` is on a local NTFS disk.
 fn hold_location<'r>(
     root: BorrowedHandle<'r>,
@@ -417,14 +468,18 @@ enum Held {
     Parent,
     /// The data folder.
     Data,
+    /// The locks' folder, which only one can hold at a time.
+    Coordination,
 }
 
 impl Held {
-    /// Asks for a right that the folder's rules give the service.
+    /// Asks for a right that the folder's rules give the service or, for the locks'
+    /// folder, only SYSTEM and Administrators.
     fn mode(self) -> Open {
         match self {
             Held::Parent => Open::HoldParent,
             Held::Data => Open::HoldFolder,
+            Held::Coordination => Open::GuardFolder,
         }
     }
 }
@@ -447,6 +502,7 @@ fn hold_expected(
     let matched = match held {
         Held::Parent => matches_parent(Role::DataParent, handle, volume, id, service),
         Held::Data => matches(handle, volume, id, service),
+        Held::Coordination => matches_lock_parent(handle, volume, id, service),
     };
     matched.then_some(folder)
 }
@@ -885,8 +941,8 @@ mod tests {
             DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_ARCHIVE,
             FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-            READ_CONTROL, SYNCHRONIZE,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
         },
     };
 
@@ -1117,6 +1173,7 @@ mod tests {
         }
     }
 
+    /// Those that any number can hold at once.
     const HELD: [Held; 2] = [Held::Parent, Held::Data];
 
     /// The name each test gives the folder to hold, and the only other one used.
@@ -1382,6 +1439,8 @@ mod tests {
             assert_eq!(used, Err(Refusal::Unavailable), "{name}");
             let used = with_monitor_lock(root, name, expected, ID, &SERVICE, |_| called = true);
             assert_eq!(used, Err(Refusal::Unavailable), "{name}");
+            let guard = hold_observation(root, name, expected, &SERVICE);
+            assert_eq!(guard.err(), Some(Refusal::Unavailable), "{name}");
             assert!(!called, "{name}");
             // Nothing was created or kept held.
             assert_eq!(fs::read_dir(&fixture.folder.0).unwrap().count(), 1);
@@ -1402,6 +1461,56 @@ mod tests {
             assert_eq!(open(parent, NAME), Some(STATUS_INVALID_PARAMETER));
             assert_eq!(open(None, ""), Some(STATUS_INVALID_PARAMETER));
         }
+    }
+
+    /// Holds an ordinary folder as the guard does, without checking its owner and rules,
+    /// which only an administrator could set up as expected.
+    #[test]
+    fn only_one_guard_holds_a_folder_until_dropped() {
+        let fixture = Fixture::new("guard");
+        let (volume, id) = fixture.create();
+        let guard = || fixture.hold(Held::Coordination, (volume, id));
+        let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let open = |access: FILE_ACCESS_RIGHTS, share: FILE_SHARE_MODE| {
+            OpenOptions::new()
+                .access_mode((access | SYNCHRONIZE).0)
+                .share_mode(share.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(fixture.path(NAME))
+        };
+        let parent = Some(fixture.parent.as_handle());
+
+        let first = guard().unwrap();
+        assert!(guard().is_none());
+        assert!(!fixture.renames());
+        // Listing the folder, or opening it as those who take a lock do, still works.
+        assert!(open(FILE_LIST_DIRECTORY, all).is_ok());
+        let folder = native::open(parent, NAME, Open::FolderAndPermissions).unwrap();
+        drop(first);
+        assert!(fixture.renames());
+        // Neither kind of open handle prevents the next guard.
+        let listing = open(FILE_LIST_DIRECTORY, all).unwrap();
+        assert!(guard().is_some());
+        drop(listing);
+
+        // The guard needs writing to be shared, and does not share it.
+        let no_write = FILE_SHARE_READ | FILE_SHARE_DELETE;
+        for (access, share) in [(FILE_LIST_DIRECTORY, no_write), (FILE_ADD_FILE, all)] {
+            let other = open(access, share).unwrap();
+            assert!(guard().is_none(), "{access:?}");
+            drop(other);
+            assert!(guard().is_some(), "{access:?}");
+        }
+
+        let reopen = |parent, name| native::open(parent, name, Open::GuardFolder).err();
+        assert_eq!(reopen(Some(folder.as_handle()), ""), None);
+        assert_eq!(reopen(parent, NAME), Some(STATUS_INVALID_PARAMETER));
+        assert_eq!(reopen(None, ""), Some(STATUS_INVALID_PARAMETER));
+
+        // Only its owner and rules are at fault, and it is not left held.
+        let root = fixture.parent.as_handle();
+        assert!(hold_expected(Held::Coordination, root, NAME, volume, id, &SERVICE).is_none());
+        assert!(fixture.renames());
     }
 
     /// The SID of the service with these last parts.
