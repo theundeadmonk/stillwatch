@@ -11,8 +11,9 @@ mod inspection_worker;
 mod lifecycle;
 mod loss;
 mod native;
-/// Holds one existing lock file for its owner once its folder and the file
-/// pass their checks, alone or with the data folder's parent, also test-only.
+/// Holds an existing lock file for the inventory's owner, alone or with the data
+/// folder's parent, or another for the monitor, once its folder and the file pass
+/// their checks. Also test-only.
 #[cfg(test)]
 mod owner_lock;
 /// Limits how long one supplied list may answer matches, also test-only.
@@ -37,8 +38,8 @@ mod processes;
 mod registry;
 mod tree;
 /// Checks the owner and rules of a data folder, its parent, a data file, the
-/// owner lock or the lock's own folder, and holds such a data folder and its
-/// parent, alone or with that lock in one location. Can also create such a
+/// owner or monitor lock or the locks' own folder, and holds such a data folder and
+/// its parent, alone or with the owner lock in one location. Can also create such a
 /// location, empty, and record it in the registry for later process starts, create
 /// its one empty file, send that file's ID from the service to the installer, add the
 /// file, closed, to the record, check that an active one's location holds just that

@@ -1,14 +1,18 @@
-//! Holding one existing lock file, so that cooperating processes take turns.
+//! Holding one of two existing lock files, so that cooperating processes take turns.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`, and
-//! nothing in the monitor takes this lock.
+//! nothing in the monitor takes either lock.
 //!
-//! The lock has a folder of its own on a local NTFS disk, separate from the
+//! `OwnerLock` is for whoever uses the inventory, such as its writer. `MonitorLock`
+//! is for the monitor, which holds it while that writer holds the other. Each is a
+//! file of its own, and holding one says nothing about the other.
+//!
+//! The locks have a folder of their own on a local NTFS disk, separate from the
 //! replaceable data. Which folder it is, its owner and its rules are checked
-//! before the file is opened, but not where the folder is. The caller must know
+//! before a file is opened, but not where the folder is. The caller must know
 //! from elsewhere which folder and file these are and which service they are
-//! for, and must check separately that it runs as that service: the rules do not
-//! show who is asking.
+//! for, and must check separately that it runs as that service, or as the trusted,
+//! elevated monitor: the rules do not show who is asking.
 //!
 //! The folder and the file are told apart from others by their volume's serial
 //! number and their 64-bit file IDs, which is enough on NTFS but not on every
@@ -21,31 +25,34 @@
 //! permissions, even though that handle did not share deleting. The folder
 //! stays in place only if its own parents are protected and SYSTEM and
 //! Administrators, setup included, are trusted not to move it while it is in
-//! use. The file is therefore opened relative to the held folder, which must
-//! not be opened again by path. This is meant for the lock's folder alone, not
+//! use. A file is therefore opened relative to the held folder, which must
+//! not be opened again by path. This is meant for the locks' folder alone, not
 //! for files that SQLite opens by path or for a data folder, which
 //! `writer_directory::HeldDirectory` holds in another way.
 //!
 //! The folder's rules do not grant the service the right to pass through it. To
-//! open the file, the proposed service relies on having `SeChangeNotifyPrivilege`
-//! enabled, which is neither checked nor enabled here. If Windows denies passing
-//! through, the lock is unavailable, and no other access is tried.
+//! open the owner lock's file, the proposed service relies on having
+//! `SeChangeNotifyPrivilege` enabled, which is neither checked nor enabled here. If
+//! Windows denies passing through, the lock is unavailable, and no other access is
+//! tried.
 //!
-//! The lock only coordinates owners that all take it through this module. On
+//! Each lock only coordinates those that all take it through this module. On
 //! the Windows builds tested, while one holds it, another that also asks to
-//! share nothing is refused. It does not keep out readers. The lock's rules let
-//! the service only read it, and Windows can then relax a request to share
-//! nothing: others that share reading could still open the file's data. Its
-//! attributes can still be read.
+//! share nothing is refused. The owner lock does not keep out readers. Its rules
+//! let the service only read it, and Windows can then relax a request to share
+//! nothing: others that share reading could still open the file's data. The
+//! monitor lock's rules let nobody but SYSTEM and Administrators open its file,
+//! so that other accounts cannot keep it busy. The attributes of either can still
+//! be read.
 //!
-//! `LockedParent` takes the lock and then holds the data folder's parent, and
+//! `LockedParent` takes the owner lock and then holds the data folder's parent, and
 //! keeps both while data folders inside are held, released and held again. The
 //! lock stays separate from the data. Owners that take only the lock are kept
 //! out too, but anything that holds the folders without it is not.
 //!
 //! What is checked about the folder and the file held true at some moment while
-//! the lock was being taken. The file information and the permissions of each
-//! are read separately, so they may describe different moments. Holding the lock
+//! a lock was being taken. The file information and the permissions of each
+//! are read separately, so they may describe different moments. Holding a lock
 //! gives no permission to open, change, report or delete anything. A missing
 //! lock or folder is never created. A refusal must never lead to replacing,
 //! repairing or deleting a lock or a folder, to trying again by path, or to
@@ -64,10 +71,13 @@ use windows::Win32::{
     },
 };
 
-/// The only lock file name opened, and the one `create_location` creates.
+/// The owner lock's file name. `create_location` creates no other lock file.
 pub const NAME: &str = "owner.lock";
+/// The monitor lock's file name. Nothing creates that file yet.
+const MONITOR_NAME: &str = "monitor.lock";
 
-/// Which folder and file the lock is, both on one local NTFS volume.
+/// Which folder and file a lock is, both on one local NTFS volume. The owner lock
+/// and the monitor lock are different files, so each needs its own.
 ///
 /// These must come from a trusted source independent of the folder and file
 /// being checked. Reading them from those would make any folder and file match.
@@ -81,15 +91,18 @@ pub struct ExpectedLock {
     pub file_id: u64,
 }
 
-/// Why the lock, or the lock and the data folder's parent, was not taken.
+/// Why a lock, or the owner lock and the data folder's parent, was not taken.
 /// Nothing is held then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The lock's folder passed its check, but opening the file in it was a
-    /// sharing violation: some handle, not necessarily another owner's, conflicts
-    /// with this one. Which file it is and its permissions are not confirmed by
-    /// then, so once it is free it may still turn out to be unavailable. The data
-    /// folder's parent was not examined, so it may be unavailable too.
+    /// sharing violation: some handle, not necessarily that of another owner or
+    /// monitor, conflicts with this one. Which file it is and its permissions are
+    /// not confirmed by then, so once it is free it may still turn out to be
+    /// unavailable.
+    ///
+    /// From `LockedParent::acquire`, the data folder's parent was not examined, so
+    /// it may be unavailable too.
     Busy,
     /// Anything else: the lock's folder or file is missing, not the expected
     /// one, without the expected owner and rules, or not confirmed. If the folder
@@ -101,7 +114,7 @@ pub enum Refusal {
     Unavailable,
 }
 
-/// The held lock. Only dropping it, or the end of the process, releases it.
+/// The held owner lock. Only dropping it, or the end of the process, releases it.
 #[must_use = "the lock is released when this is dropped"]
 pub struct OwnerLock<'p> {
     _file: OwnedHandle,
@@ -128,23 +141,8 @@ impl<'p> OwnerLock<'p> {
         expected: ExpectedLock,
         service: &[u32; 5],
     ) -> Result<Self, Refusal> {
-        // Covers the open and every check, and ends before this returns.
-        let exposed = Exposure::new().ok_or(Refusal::Unavailable)?;
-        let ExpectedLock {
-            volume,
-            parent_id,
-            file_id,
-        } = expected;
-        // Comes first, so that nothing in another or unsuitable folder is opened.
-        if !writer_directory::matches_lock_parent(parent, volume, parent_id, service) {
-            return Err(Refusal::Unavailable);
-        }
-        let file = open_expected(&exposed, parent, volume, file_id)?;
-        if !writer_directory::matches_owner_lock(file.as_handle(), service) {
-            return Err(Refusal::Unavailable);
-        }
         Ok(Self {
-            _file: file,
+            _file: take(Lock::Owner, parent, expected, service)?,
             _parent: parent,
         })
     }
@@ -159,7 +157,61 @@ impl Drop for OwnerLock<'_> {
     fn drop(&mut self) {}
 }
 
-/// The held lock and, with it, the held parent of the data folder. Both are
+/// The held monitor lock, which `StartupMark::arm` requires, so that monitors that
+/// overlap do not clear each other's warning. Dropping it, or the end of the process,
+/// releases it.
+///
+/// It only excludes monitors that take it for the same history. It is not the owner
+/// lock and keeps no writer out. Getting it does not show that no other monitor or
+/// writer is running, or how an earlier one ended.
+#[must_use = "the lock is released when this is dropped"]
+pub struct MonitorLock<'p> {
+    _file: OwnedHandle,
+    _parent: BorrowedHandle<'p>,
+}
+
+impl<'p> MonitorLock<'p> {
+    /// Tries once to take the monitor lock in `parent`, the folder that also holds
+    /// the owner lock of the service with SID `S-1-5-80-` and then `service`. What
+    /// `OwnerLock::acquire` says about `parent`, about where `expected` and `service`
+    /// must come from, and about what is not checked applies here too. `expected`
+    /// must name the monitor lock's own file, which only SYSTEM and Administrators
+    /// may be allowed to open.
+    ///
+    /// The caller must be the trusted, elevated monitor. It must take this once per
+    /// run, before it touches the flag of `StartupMark` or starts monitoring, and
+    /// keep it for the whole run. That includes the time after monitoring has
+    /// stopped in which it may still clear the flag. The file must belong to the
+    /// same history as the flag, and none of these may be set up, reset or replaced
+    /// meanwhile. None of this is checked.
+    ///
+    /// Either refusal means that this run must leave the flag alone. It must take a
+    /// gap as known for the whole run and warn by its own means, as nothing may tell
+    /// the next run of anything that this one loses. Whether to monitor at all while
+    /// the lock is busy is not decided here.
+    ///
+    /// The calls to Windows can block, so this does not belong where events are
+    /// handled.
+    pub fn acquire(
+        parent: BorrowedHandle<'p>,
+        expected: ExpectedLock,
+        service: &[u32; 5],
+    ) -> Result<Self, Refusal> {
+        Ok(Self {
+            _file: take(Lock::Monitor, parent, expected, service)?,
+            _parent: parent,
+        })
+    }
+}
+
+/// Does nothing itself. Makes the borrow of `parent` last until this is dropped, as
+/// for `OwnerLock`. Leaking this leaves the file open, so the lock then stays busy
+/// until the process ends.
+impl Drop for MonitorLock<'_> {
+    fn drop(&mut self) {}
+}
+
+/// The held owner lock and, with it, the held parent of the data folder. Both are
 /// released only together, by dropping this or by the end of the process.
 ///
 /// This coordinates only owners that take the same lock. It does not keep others
@@ -223,16 +275,67 @@ impl<'a> LockedParent<'a> {
     }
 }
 
-/// Opens the lock file, requesting zero sharing, and checks everything about it
-/// but its owner and rules, and nothing about `parent`. The handle alone is
+/// Which lock is taken. Decides both the file's name and what it must match.
+#[derive(Clone, Copy, Debug)]
+enum Lock {
+    Owner,
+    Monitor,
+}
+
+impl Lock {
+    fn name(self) -> &'static str {
+        match self {
+            Lock::Owner => NAME,
+            Lock::Monitor => MONITOR_NAME,
+        }
+    }
+
+    /// Whether `file` has the owner and rules proposed for this lock.
+    fn matches(self, file: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
+        match self {
+            Lock::Owner => writer_directory::matches_owner_lock(file, service),
+            Lock::Monitor => writer_directory::matches_monitor_lock(file),
+        }
+    }
+}
+
+/// Opens the file of `lock` once `parent` passes its checks, and returns it if it
+/// passes its own. The caller must keep the borrow of `parent` with the result.
+fn take(
+    lock: Lock,
+    parent: BorrowedHandle<'_>,
+    expected: ExpectedLock,
+    service: &[u32; 5],
+) -> Result<OwnedHandle, Refusal> {
+    // Covers the open and every check, and ends before this returns.
+    let exposed = Exposure::new().ok_or(Refusal::Unavailable)?;
+    let ExpectedLock {
+        volume,
+        parent_id,
+        file_id,
+    } = expected;
+    // Comes first, so that nothing in another or unsuitable folder is opened.
+    if !writer_directory::matches_lock_parent(parent, volume, parent_id, service) {
+        return Err(Refusal::Unavailable);
+    }
+    let file = open_expected(&exposed, lock, parent, volume, file_id)?;
+    if !lock.matches(file.as_handle(), service) {
+        return Err(Refusal::Unavailable);
+    }
+    Ok(file)
+}
+
+/// Opens the file of `lock`, requesting zero sharing, and checks everything about
+/// it but its owner and rules, and nothing about `parent`. The handle alone is
 /// therefore not the lock.
 fn open_expected(
     _exposed: &Exposure,
+    lock: Lock,
     parent: BorrowedHandle<'_>,
     volume: u32,
     id: u64,
 ) -> Result<OwnedHandle, Refusal> {
-    let file = native::open(Some(parent), NAME, Open::UnsharedData).map_err(|status| {
+    let file = native::open(Some(parent), lock.name(), Open::UnsharedData).map_err(|status| {
         if status == STATUS_SHARING_VIOLATION {
             Refusal::Busy
         } else {
@@ -266,7 +369,7 @@ fn expected(info: &BY_HANDLE_FILE_INFORMATION, volume: u32, id: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{candidates::tests::set_attributes, permissions};
+    use crate::{candidates::tests::set_attributes, permissions, writer_directory::StartupMark};
     use std::{
         fs::{self, File, OpenOptions},
         os::windows::fs::OpenOptionsExt,
@@ -291,13 +394,13 @@ mod tests {
     const SERVICE: [u32; 5] = [11, 22, 33, 44, 55];
 
     /// A new folder in the temp folder that this test alone owns. Dropping it
-    /// removes the two names used here and then the folder, which must be
+    /// removes the three names used here and then the folder, which must be
     /// empty.
     struct Folder(PathBuf);
 
     impl Drop for Folder {
         fn drop(&mut self) {
-            for name in [NAME, OTHER] {
+            for name in [NAME, MONITOR_NAME, OTHER] {
                 let path = self.0.join(name);
                 if fs::remove_file(&path).is_err() {
                     let _ = fs::remove_dir(&path);
@@ -340,20 +443,29 @@ mod tests {
             self.folder.0.join(name)
         }
 
-        /// Creates an empty lock file, closed again, and returns its volume
+        /// Creates an empty owner lock file, closed again, and returns its volume
         /// and ID.
         fn create(&self) -> (u32, u64) {
-            let file = File::create_new(self.path(NAME)).unwrap();
+            self.create_named(NAME)
+        }
+
+        fn create_named(&self, name: &str) -> (u32, u64) {
+            let file = File::create_new(self.path(name)).unwrap();
             let identity = native::identity(file.as_handle()).unwrap();
             (identity.volume, identity.id)
         }
 
-        /// Opens and checks the lock file apart from its owner and rules and
-        /// those of the folder, which only an administrator could set up as
+        /// Opens and checks the owner lock's file apart from its owner and rules
+        /// and those of the folder, which only an administrator could set up as
         /// expected.
-        fn open(&self, (volume, id): (u32, u64)) -> Result<OwnedHandle, Refusal> {
+        fn open(&self, identity: (u32, u64)) -> Result<OwnedHandle, Refusal> {
+            self.open_lock(Lock::Owner, identity)
+        }
+
+        /// Does what `open` does, for either lock.
+        fn open_lock(&self, lock: Lock, (volume, id): (u32, u64)) -> Result<OwnedHandle, Refusal> {
             let exposed = Exposure::new().unwrap();
-            open_expected(&exposed, self.parent.as_handle(), volume, id)
+            open_expected(&exposed, lock, self.parent.as_handle(), volume, id)
         }
 
         /// The right IDs of the folder and of the lock file given, so that only
@@ -435,6 +547,52 @@ mod tests {
         assert!(fixture.open(identity).is_ok());
     }
 
+    /// Both files are there at once, each opened by its fixed name.
+    #[test]
+    fn the_monitor_and_owner_locks_are_held_and_released_separately() {
+        let fixture = Fixture::new("separate");
+        let owner = fixture.create();
+        let monitor = fixture.create_named("monitor.lock");
+        let held = fixture.open(owner).unwrap();
+        for _ in 0..2 {
+            let lock = fixture.open_lock(Lock::Monitor, monitor).unwrap();
+            let again = fixture.open_lock(Lock::Monitor, monitor).err();
+            assert_eq!(again, Some(Refusal::Busy));
+            // It can be taken again after this, while the other is still held.
+            drop(lock);
+        }
+        drop(held);
+        // Neither is accepted as the other.
+        for (lock, other) in [(Lock::Owner, monitor), (Lock::Monitor, owner)] {
+            let refused = fixture.open_lock(lock, other).err();
+            assert_eq!(refused, Some(Refusal::Unavailable), "{lock:?}");
+        }
+        // Nor is the owner lock used if the monitor lock is missing.
+        fs::remove_file(fixture.path(MONITOR_NAME)).unwrap();
+        let missing = fixture.open_lock(Lock::Monitor, owner).err();
+        assert_eq!(missing, Some(Refusal::Unavailable));
+        assert_eq!(fs::read_dir(&fixture.folder.0).unwrap().count(), 1);
+    }
+
+    /// Without the lock there is nothing to arm the flag with. The busy file shows
+    /// that the folder is refused before the file is tried.
+    #[test]
+    fn a_monitor_lock_in_an_ordinary_folder_gives_no_mark() {
+        let fixture = Fixture::new("monitor");
+        let identity = fixture.create_named(MONITOR_NAME);
+        let held = fixture.open_lock(Lock::Monitor, identity).unwrap();
+        let acquired = MonitorLock::acquire(
+            fixture.parent.as_handle(),
+            fixture.expected(identity),
+            &SERVICE,
+        )
+        .map(|mut lock| StartupMark::arm(&mut lock, None).armed());
+        assert_eq!(acquired, Err(Refusal::Unavailable));
+        drop(held);
+        // Nothing was kept open.
+        assert!(fixture.open_lock(Lock::Monitor, identity).is_ok());
+    }
+
     /// Stops at the ordinary lock folder, before the lock or the data folder's
     /// parent is tried: only an administrator could set up ones that suit.
     #[test]
@@ -492,10 +650,9 @@ mod tests {
         drop(data);
         let file = fixture.open(identity).unwrap();
         assert_eq!(size_error(&file), ERROR_INSUFFICIENT_BUFFER.to_hresult());
-        assert!(!writer_directory::matches_owner_lock(
-            file.as_handle(),
-            &SERVICE
-        ));
+        for lock in [Lock::Owner, Lock::Monitor] {
+            assert!(!lock.matches(file.as_handle(), &SERVICE), "{lock:?}");
+        }
     }
 
     #[test]
