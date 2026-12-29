@@ -35,7 +35,8 @@
 //! monitor. In this module, the location's lock always means the owner lock, which a
 //! monitor does not take, so that a writer can use the location meanwhile. A monitor
 //! therefore reads the record again only under its own lock. The guard that
-//! `acquire_observation_guard` returns is separate from both locks.
+//! `acquire_observation_guard` returns is separate from both locks. A monitor should take
+//! that guard and its lock with `with_guarded_monitor`, which keeps both for its whole run.
 //!
 //! Only `mark_for_reset` with `Begin` takes all three, so that it does not retire the
 //! record while a monitor that takes them observes or may still clear its startup
@@ -344,9 +345,10 @@ pub fn with_recorded_monitor<R>(
 ///
 /// The guard must be taken before any trace is created or attached to and before trying
 /// the monitor lock. If that lock is refused while the guard is held, what
-/// `StartupMark::refused` describes still applies. The guard must be held until the trace's
-/// consumer is closed and processing has returned, and released before waiting for a
-/// writer's last reply.
+/// `StartupMark::refused` describes still applies. The guard must be held until the whole
+/// run is over, including the wait for a writer's last reply and any clearing of the startup
+/// flag. It must not be released earlier and taken again for that. `with_guarded_monitor`
+/// does all this and says why.
 ///
 /// Every refusal is `Unavailable`, never `Busy`. It gives no reason and does not show that
 /// another monitor runs: any conflicting handle, such as that of an attempt to begin a
@@ -372,6 +374,91 @@ pub fn acquire_observation_guard<'r>(
             Ok(unchanged().then_some(guard))
         },
     )
+}
+
+/// Tries once to take the observation guard, as `acquire_observation_guard` does, and then
+/// the monitor lock, as `with_recorded_monitor` does. With the guard, it calls `run` exactly
+/// once, whether or not it got the lock, and returns its result. The lock is released before
+/// the guard, and both before this returns, also if `run` panics.
+///
+/// The guard is kept until the end because a later monitor could otherwise observe while
+/// this one still waits for its writer. That one would be refused the lock and might end
+/// before its own writer began. If this one then cleared the flag, nothing would tell of
+/// that gap. A monitor that does not ask for the guard can still cause this.
+///
+/// The caller must meet all that both functions demand, for as long as this runs. That it
+/// got the guard, or the lock too, permits nothing by itself.
+///
+/// `Err` always means that the guard was refused, and is always `Unavailable`. The lock was
+/// then not tried and `run` not called. The caller must report "Monitoring is unavailable."
+/// and end this run, with all that `acquire_observation_guard` says about a refusal. Saves
+/// may be missed until a new run is started, which nothing here does.
+///
+/// `run` is lent the guard, which it can lend on to `Attempt::run`, and gets either the lock
+/// or why that was refused. After such a refusal it must not touch the flag, and may observe
+/// only as `StartupMark::refused` describes, if that is permitted independently, with a
+/// warning throughout. `Unavailable` need not mean that another monitor has the lock: the
+/// record may have changed since the guard was taken.
+///
+/// `run` must be trusted and contain the whole run: arming the flag, observing, closing the
+/// trace's consumer, waiting until processing has returned, the one limited wait for the
+/// writer in `Link::end_before_exit`, clearing the flag at most once and removing any
+/// warning. It must not observe again after that. Nothing that it leaves behind, such as
+/// a helper still waiting after a timeout, may use the flag. The process must then exit soon
+/// and try nothing again. A service may report that it has stopped only once this has
+/// returned. Only the wait for the writer is limited. Calls to Windows can block, and all
+/// stays held meanwhile.
+///
+/// `run` may clear the flag only if it has the lock and `Link::end_before_exit` returned
+/// `true` for this run's attempt. A `HANDLED`, which `StartupMark::clear_after_begin` accepts
+/// too, is not enough here. `run` may claim `covered` only if it knows all of this:
+///
+/// - The startup listing succeeded.
+/// - The trace was stopped cleanly and on request, its consumer is closed and processing has
+///   returned.
+/// - The final loss counts were read and are all zero, and there was no notice of a loss.
+/// - No observation was left out, not even one discarded while stopping.
+/// - The run did not reconnect to a trace that an earlier one left.
+///
+/// `Handoff::covered` alone does not demand all that. In any doubt the flag must stay set, so
+/// that the next run warns. Even all of this does not show that Windows delivered every
+/// event. None of it is checked.
+pub fn with_guarded_monitor<R>(
+    parent: &Owned<HKEY>,
+    root: BorrowedHandle<'_>,
+    name: &str,
+    service: &[u32; 5],
+    run: impl FnOnce(&ObservationGuard<'_>, Result<&mut MonitorLock<'_>, Refusal>) -> R,
+) -> Result<R, Refusal> {
+    guarded_in_order(
+        run,
+        || acquire_observation_guard(parent, root, name, service),
+        |guard, run| {
+            with_recorded_monitor(parent, root, name, service, |lock| {
+                let run = run.take().expect("nothing took it before");
+                run(guard, Ok(lock))
+            })
+        },
+        |guard, run, refusal| run(guard, Err(refusal)),
+    )
+}
+
+/// Runs the steps of `with_guarded_monitor` in order. `monitor` must take `run` and call it
+/// while it holds the monitor lock, or leave it there and return why it has no lock. Then
+/// `refused` gets it instead. The guard is released last.
+fn guarded_in_order<G, F, R>(
+    run: F,
+    observe: impl FnOnce() -> Result<G, Refusal>,
+    monitor: impl FnOnce(&G, &mut Option<F>) -> Result<R, Refusal>,
+    refused: impl FnOnce(&G, F, Refusal) -> R,
+) -> Result<R, Refusal> {
+    let guard = observe()?;
+    let mut run = Some(run);
+    let ran = monitor(&guard, &mut run);
+    match (ran, run) {
+        (Err(refusal), Some(run)) => Ok(refused(&guard, run, refusal)),
+        (ran, _) => ran,
+    }
 }
 
 /// Runs the steps of `with_recorded_monitor` or `acquire_observation_guard` in order,
@@ -1363,11 +1450,12 @@ mod tests {
         create_inventory_file, install_location, mark_for_reset, observe_retired_file,
         remove_retired_file,
         tests::{Fixture, NAME, OTHER, allow, converted, service_sid, sid},
-        with_recorded_location, with_recorded_monitor,
+        with_guarded_monitor, with_recorded_location, with_recorded_monitor,
     };
     use std::{
         cell::RefCell,
         fs::{self, File},
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     };
     use windows::Win32::{
         Foundation::ERROR_FILE_NOT_FOUND,
@@ -1898,6 +1986,28 @@ mod tests {
             (used, self.ran.into_inner())
         }
 
+        /// As `with_guarded_monitor` does, with a guard and a lock that only note when they
+        /// are taken and released. `run` is only told whether it has the lock.
+        fn guarded<R>(&self, run: impl FnOnce(Result<(), Refusal>) -> R) -> Result<R, Refusal> {
+            /// Notes when it is released.
+            struct Held<'a>(&'a Steps, &'static str);
+            impl Drop for Held<'_> {
+                fn drop(&mut self) {
+                    self.0.step(self.1);
+                }
+            }
+            guarded_in_order(
+                run,
+                || self.take("guard").map(|()| Held(self, "release guard")),
+                |_, run| {
+                    self.take("monitor")?;
+                    let _lock = Held(self, "release monitor");
+                    Ok(run.take().unwrap()(Ok(())))
+                },
+                |_, run, refusal| run(Err(refusal)),
+            )
+        }
+
         /// As `create_inventory_file` does, for a file that is said to be on `volume`
         /// with ID `id`.
         fn created(
@@ -2249,6 +2359,64 @@ mod tests {
         }
     }
 
+    /// A run that failed is neither repeated nor taken for a refusal.
+    #[test]
+    fn a_guarded_monitor_holds_both_until_its_run_is_over() {
+        for (result, clear) in [(Ok(()), &["clear"][..]), (Err(Refusal::Busy), &[])] {
+            let steps = Steps::unchanged(active_value());
+            let ran = steps.guarded(|lock| {
+                assert_eq!(lock, Ok(()));
+                for step in ["observe", "wait"].iter().chain(clear) {
+                    steps.step(step);
+                }
+                result
+            });
+            assert_eq!(ran, Ok(result));
+            let holding = &["guard", "monitor", "observe", "wait"][..];
+            let all = [holding, clear, &["release monitor", "release guard"]].concat();
+            assert_eq!(steps.ran.into_inner(), all);
+        }
+    }
+
+    #[test]
+    fn a_monitor_runs_once_without_its_lock_but_never_without_its_guard() {
+        for refusal in [Refusal::Busy, Refusal::Unavailable] {
+            let mut steps = Steps::unchanged(active_value());
+            steps.refusal = Some(refusal);
+            steps.refuses = "monitor";
+            let ran = steps.guarded(|lock| {
+                steps.step("run");
+                lock
+            });
+            assert_eq!(ran, Ok(Err(refusal)));
+            assert_eq!(steps.ran.into_inner(), ["guard", "run", "release guard"]);
+        }
+        let mut steps = Steps::unchanged(active_value());
+        steps.refusal = Some(Refusal::Unavailable);
+        steps.refuses = "guard";
+        let ran = steps.guarded(|_| steps.step("run"));
+        assert_eq!(ran, Err(Refusal::Unavailable));
+        assert!(steps.ran.into_inner().is_empty());
+    }
+
+    #[test]
+    fn a_guarded_run_that_panics_releases_the_lock_before_the_guard() {
+        let steps = Steps::unchanged(active_value());
+        let run = |_| -> () {
+            steps.step("run");
+            resume_unwind(Box::new(()));
+        };
+        assert!(catch_unwind(AssertUnwindSafe(|| steps.guarded(run))).is_err());
+        let all = [
+            "guard",
+            "monitor",
+            "run",
+            "release monitor",
+            "release guard",
+        ];
+        assert_eq!(steps.ran.into_inner(), all);
+    }
+
     /// Everything `create_inventory_file` does, in order.
     const CREATING: [&str; 8] = [
         "profile", "read", "hold", "read", "create", "check", "close", "release",
@@ -2564,7 +2732,7 @@ mod tests {
         unsafe { Owned::new(key) }
     }
 
-    /// Calls all eleven for real, with a key that exists on every Windows. It is
+    /// Calls all twelve for real, with a key that exists on every Windows. It is
     /// volatile, so Windows would refuse to create a lasting key in it even if
     /// setup went on to try. Creating the file already ends at this process's profile,
     /// which is not that of a service, and the others at the missing key.
@@ -2581,6 +2749,8 @@ mod tests {
         let used = with_recorded_location(&parent, root, NAME, &SERVICE, |_| called = true);
         assert_eq!(used, Err(Refusal::Unavailable));
         let used = with_recorded_monitor(&parent, root, NAME, &SERVICE, |_| called = true);
+        assert_eq!(used, Err(Refusal::Unavailable));
+        let used = with_guarded_monitor(&parent, root, NAME, &SERVICE, |_, _| called = true);
         assert_eq!(used, Err(Refusal::Unavailable));
         assert!(!called);
         let guard = acquire_observation_guard(&parent, root, NAME, &SERVICE);

@@ -11,7 +11,9 @@
 //! `mark_for_reset` retires that record. From the same record, `with_recorded_monitor`
 //! takes the monitor lock, also while a writer holds the location, and
 //! `acquire_observation_guard` returns an `ObservationGuard`, also while both locks are
-//! held. To retire the record, `mark_for_reset` takes that guard and both locks itself.
+//! held. `with_guarded_monitor` holds that guard and then the lock for a monitor's whole
+//! run, or the guard alone if the lock is refused. To retire the record, `mark_for_reset`
+//! takes that guard and both locks itself.
 //! Only `create_inventory_file` creates the inventory file, new and empty, and returns its
 //! ID. Only
 //! `create_and_send_inventory_file` calls it and sends that ID to the installer's
@@ -71,7 +73,7 @@ pub use process::WriterProcess;
 pub use record::{
     Reset, acquire_observation_guard, bind_file, check_active_file, check_retired_file,
     create_inventory_file, install_location, mark_for_reset, observe_retired_file,
-    remove_retired_file, with_recorded_location, with_recorded_monitor,
+    remove_retired_file, with_guarded_monitor, with_recorded_location, with_recorded_monitor,
 };
 pub use startup::StartupMark;
 pub use streams::{PreparedStreams, open_streams, parse_start_arguments};
@@ -391,8 +393,9 @@ fn with_monitor_lock<R>(
     Ok(use_it(&mut lock))
 }
 
-/// The only one of its kind for one locks' folder, taken by a monitor to observe alone, or
-/// by `mark_for_reset` to begin a reset while no such monitor observes.
+/// The only one of its kind for one locks' folder, taken by a monitor to run alone, or by
+/// `mark_for_reset` to begin a reset while no such monitor runs. A monitor must keep it for
+/// its whole run, not only while it observes, as `with_guarded_monitor` does.
 ///
 /// While this is held, taking another for the same folder is refused, as is an ordinary
 /// rename of that folder, as measured on a local NTFS disk. Neither lock in the folder is
@@ -409,7 +412,7 @@ fn with_monitor_lock<R>(
 ///
 /// It is no permission to monitor, to start a writer or to start, change or stop a trace,
 /// and does not show that no trace or other reader exists.
-#[must_use = "a monitor may observe, or a reset begin, once this is dropped"]
+#[must_use = "another monitor may run, or a reset begin, once this is dropped"]
 pub struct ObservationGuard<'r> {
     // Dropped in this order.
     _coordination: OwnedHandle,
