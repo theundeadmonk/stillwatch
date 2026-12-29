@@ -5,23 +5,28 @@
 //! prepares both pipes for one attempt and starts the service with their
 //! `start_arguments`: their tag and its own process ID. The service reads these with
 //! `parse_start_arguments` and opens the pipes with `open_streams`. Once the service
-//! says that it is running and ready, the monitor takes its ends with `connect`. There
-//! are two pipes because one blocking handle could not read and write at the same time.
+//! says that it is running and ready, the monitor opens its process as a
+//! `WriterProcess` and takes its ends with `connect`. There are two pipes because one
+//! blocking handle could not read and write at the same time.
 //!
 //! Each side checks, for both pipes, that Administrators own it, that only SYSTEM,
 //! Administrators and that service may open it, and which process is at the other
 //! end. Neither side can send or receive anything before its own checks passed.
 //!
 //! That is all it shows. A process ID can be reused, so it says neither who that
-//! process is nor that it still runs, and the caller must know both. A side that
-//! disconnected since may go unnoticed until the streams are used. A connection is no
-//! sign that anything is or will be stored, or that a writer may be started again.
+//! process is nor that it still runs. The writer must know both about the monitor. The
+//! monitor must hold the writer's process, and `connect` checks that it has not exited,
+//! but it may do so right after. A side that disconnected since may go unnoticed until
+//! the streams are used. A connection is no sign that anything is or will be stored,
+//! or that a writer may be started again, and neither is a failure to connect.
 //!
 //! There is one attempt. Nothing here waits for the other side, connects again or
 //! retries. The tag is no secret, but neither it nor a process ID may be logged.
 
 use super::{
+    WriterProcess,
     handoff::{matches, rules},
+    process::another_process,
     setup,
 };
 use crate::writer_token;
@@ -181,11 +186,6 @@ fn server(pipe: BorrowedHandle<'_>) -> Option<u32> {
     Some(id)
 }
 
-/// Whether `id` can be that of the other side, which is never this process.
-fn another_process(id: u32) -> bool {
-    id != 0 && id != process::id()
-}
-
 /// The monitor's ends of both pipes, for one attempt by one service.
 ///
 /// The first program to open a pipe is the only one that ever can. Dropping this
@@ -242,22 +242,35 @@ impl PreparedStreams {
     }
 
     /// Returns the streams to send records and to receive replies, in this order, if
-    /// the process `writer` opened both pipes and they still have the right owner and
-    /// rules. Never waits for that. `None` gives no reason and closes both pipes, so
-    /// the attempt is used up.
+    /// the process `writer` opened both pipes, they still have the right owner and
+    /// rules, and after that `writer` has still not exited. Never waits for any of
+    /// that. `None` gives no reason and closes both pipes, so the attempt is used up.
     ///
-    /// The caller must first have seen the service it started running and ready. It
-    /// must know from the service manager, not from the service or the pipes, that
-    /// `writer` is that service's process, and that it still runs. That `writer` is
-    /// neither zero nor this process is checked, but nothing else about it.
+    /// The caller must have opened `writer` just before, for the service that it
+    /// started with these `start_arguments`, as `WriterProcess::open` requires. It
+    /// keeps `writer` either way, to see later whether that process exited. Neither
+    /// `None` nor that exit alone permits starting another writer.
     ///
     /// Using the streams can block for as long as the service likes, so that must not
     /// happen where events are handled.
     #[must_use = "the streams cannot be taken again"]
-    pub fn connect(self, writer: u32) -> Option<(PipeWriter, PipeReader)> {
+    pub fn connect(self, writer: &WriterProcess) -> Option<(PipeWriter, PipeReader)> {
+        self.connect_active(writer.id(), || writer.is_active())
+    }
+
+    /// Does what `connect` does for the process ID `writer`, with `active` telling
+    /// whether that process has not exited. Asked last, and only if all else is right.
+    fn connect_active(
+        self,
+        writer: u32,
+        active: impl FnOnce() -> bool,
+    ) -> Option<(PipeWriter, PipeReader)> {
         let Self { ends, service, .. } = self;
-        (another_process(writer) && ends.peer_is(writer, client) && ends.protected(&service))
-            .then(|| (ends.records.into(), ends.replies.into()))
+        (another_process(writer)
+            && ends.peer_is(writer, client)
+            && ends.protected(&service)
+            && active())
+        .then(|| (ends.records.into(), ends.replies.into()))
     }
 }
 
@@ -340,7 +353,10 @@ mod tests {
     use super::*;
     use crate::{
         delivery::worker::tests::bounded,
-        writer_directory::{PreparedStreams, open_streams, parse_start_arguments, tests::SERVICE},
+        writer_directory::{
+            PreparedStreams, open_streams, parse_start_arguments, process::tests::Writer,
+            tests::SERVICE,
+        },
     };
     use std::{
         io::{Read, Write},
@@ -548,6 +564,13 @@ mod tests {
         }
     }
 
+    /// Fails unless the other ends of both pipes are closed.
+    fn assert_closed(Ends { records, replies }: Ends) {
+        let read = PipeReader::from(records).read(&mut [0]);
+        assert_eq!(read.unwrap(), 0);
+        assert!(PipeWriter::from(replies).write(&[0]).is_err());
+    }
+
     #[test]
     fn a_refused_connection_closes_both_pipes() {
         // Not opened, opened by this process, and expected from another one.
@@ -560,13 +583,34 @@ mod tests {
             let monitor = prepared();
             let tag = monitor.tag();
             let other = open.then(|| opened(tag).unwrap());
-            assert!(monitor.connect(writer).is_none());
-            if let Some(Ends { records, replies }) = other {
-                let read = PipeReader::from(records).read(&mut [0]);
-                assert_eq!(read.unwrap(), 0);
-                assert!(PipeWriter::from(replies).write(&[0]).is_err());
+            let result = monitor.connect_active(writer, || unreachable!());
+            assert!(result.is_none());
+            if let Some(other) = other {
+                assert_closed(other);
             }
             assert!(free(tag));
+        }
+    }
+
+    /// The pipes are refused in any case, as this process opened them. So this checks
+    /// the writer's state separately, before and after it exits.
+    #[test]
+    fn a_checked_writer_that_did_not_open_the_pipes_is_refused() {
+        let mut writer = Writer::start();
+        let process = writer.open().unwrap();
+        for exited in [false, true] {
+            if exited {
+                writer.end();
+            }
+            assert_eq!(process.is_active(), !exited);
+            let monitor = prepared();
+            let tag = monitor.tag();
+            let other = opened(tag).unwrap();
+            assert!(monitor.connect(&process).is_none());
+            assert_closed(other);
+            assert!(free(tag));
+            // Still there to tell.
+            assert_eq!(process.has_exited(), exited);
         }
     }
 

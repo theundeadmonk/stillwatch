@@ -18,7 +18,8 @@
 //! removes it. If that was interrupted, `observe_retired_file` tells whether the folder
 //! shows that file or nothing. `bind_file` and these four are all that list a data
 //! folder. `PreparedStreams` and `open_streams` connect the monitor to a running
-//! writer, which `parse_start_arguments` tells what to open. They touch no storage.
+//! writer, which `parse_start_arguments` tells what to open and whose process the
+//! monitor must hold as a `WriterProcess`. They touch no storage.
 //! Nothing calls any of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
@@ -50,12 +51,14 @@ use windows::Win32::{
 
 mod contents;
 mod handoff;
+mod process;
 mod record;
 mod setup;
 mod streams;
 
 pub use contents::RetiredContents;
 pub use handoff::{FileIdReceiver, create_and_send_inventory_file};
+pub use process::WriterProcess;
 pub use record::{
     Reset, bind_file, check_active_file, check_retired_file, create_inventory_file,
     install_location, mark_for_reset, observe_retired_file, remove_retired_file,
