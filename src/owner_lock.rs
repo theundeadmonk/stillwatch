@@ -71,10 +71,10 @@ use windows::Win32::{
     },
 };
 
-/// The owner lock's file name. `create_location` creates no other lock file.
+/// The owner lock's file name. Only `create_location` creates this and the other.
 pub const NAME: &str = "owner.lock";
-/// The monitor lock's file name. Nothing creates that file yet.
-const MONITOR_NAME: &str = "monitor.lock";
+/// The monitor lock's file name.
+pub const MONITOR_NAME: &str = "monitor.lock";
 
 /// Which folder and file a lock is, both on one local NTFS volume. The owner lock
 /// and the monitor lock are different files, so each needs its own.
@@ -176,7 +176,8 @@ impl<'p> MonitorLock<'p> {
     /// `OwnerLock::acquire` says about `parent`, about where `expected` and `service`
     /// must come from, and about what is not checked applies here too. `expected`
     /// must name the monitor lock's own file, which only SYSTEM and Administrators
-    /// may be allowed to open.
+    /// may be allowed to open. `with_recorded_monitor` opens `parent` and takes
+    /// `expected` from an installation's record.
     ///
     /// The caller must be the trusted, elevated monitor. It must take this once per
     /// run, before it touches the flag of `StartupMark` or starts monitoring, and

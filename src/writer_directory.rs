@@ -5,12 +5,13 @@
 //! storage location.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`. Only
-//! `create_location` creates such folders and the owner lock's file, all new and
-//! empty. Nothing creates the monitor lock's file yet.
+//! `create_location` creates such folders and both locks' files, all new and empty.
 //! Only `install_location` calls it and records the result in the registry, where
 //! `with_recorded_location` finds it after a restart of the process, until
-//! `mark_for_reset` retires that record. Only `create_inventory_file` creates the
-//! inventory file, new and empty, and returns its ID. Only
+//! `mark_for_reset` retires that record. From the same record, `with_recorded_monitor`
+//! takes the monitor lock, also while a writer holds the location. Only
+//! `create_inventory_file` creates the inventory file, new and empty, and returns its
+//! ID. Only
 //! `create_and_send_inventory_file` calls it and sends that ID to the installer's
 //! `FileIdReceiver`. The installer must then pass it to `bind_file`, which alone adds
 //! that file to an active record. While the service is stopped, `check_active_file`
@@ -39,7 +40,7 @@ use crate::{
     candidates::MARKED,
     inspect,
     native::{self, Exposure, Open},
-    owner_lock::{ExpectedLock, LockedParent, Refusal},
+    owner_lock::{ExpectedLock, LockedParent, MonitorLock, Refusal},
     permissions,
 };
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
@@ -68,7 +69,7 @@ pub use process::WriterProcess;
 pub use record::{
     Reset, bind_file, check_active_file, check_retired_file, create_inventory_file,
     install_location, mark_for_reset, observe_retired_file, remove_retired_file,
-    with_recorded_location,
+    with_recorded_location, with_recorded_monitor,
 };
 pub use startup::StartupMark;
 pub use streams::{PreparedStreams, open_streams, parse_start_arguments};
@@ -279,7 +280,8 @@ impl Drop for HeldDirectory<'_> {
 }
 
 /// Which existing folders and owner lock file make up one storage location, all on
-/// the volume of that lock. The monitor lock is not part of this.
+/// the volume of that lock. The monitor lock is not part of this, as those who use the
+/// location neither need nor check it.
 ///
 /// These must come from one trusted source outside the location that says they
 /// belong together. Reading them from the location would make any one match.
@@ -339,29 +341,73 @@ pub fn with_locked_location<R>(
         lock,
         inventory_id,
     } = expected;
-    if !permissions::local_disk(root) || !native::ntfs(root) {
-        return Err(Refusal::Unavailable);
-    }
-    // Dropped in reverse: the data folder's parent, the lock, the lock's folder,
+    // Dropped in reverse: the data folder's parent, the lock, the locks' folder,
     // then the top folder.
-    let location = HeldParent::hold(root, name, lock.volume, location_id, service)
-        .ok_or(Refusal::Unavailable)?;
-    let top = location.folder.as_handle();
-    let coordination = {
-        // Ends before `use_it` is called.
-        let _exposed = Exposure::new().ok_or(Refusal::Unavailable)?;
-        native::open(Some(top), COORDINATION, Open::FolderAndPermissions)
-            .map_err(|_| Refusal::Unavailable)?
-    };
+    let location = hold_location(root, name, lock.volume, location_id, service)?;
+    let coordination = open_coordination(&location)?;
     let locked = LockedParent::acquire(
         coordination.as_handle(),
         lock,
-        top,
+        location.folder.as_handle(),
         INVENTORY,
         inventory_id,
         service,
     )?;
     Ok(use_it(&locked))
+}
+
+/// Tries once to take the monitor lock of the existing storage location `name` directly
+/// in `root`, then calls `use_it` with it and returns its result. Everything is released
+/// before this returns. `monitor_id` is the file ID of the lock's file, high part first,
+/// and must come from the same trusted source as `expected`.
+///
+/// The top folder is held and the locks' folder opened as `with_locked_location` does,
+/// with the same demands on the caller and the same limits. The owner lock and the data
+/// folder's parent are neither needed nor looked at, so another process may hold them
+/// meanwhile. Nothing is created, listed, changed or repaired. What
+/// `MonitorLock::acquire` demands applies here too.
+///
+/// `Busy` comes only from opening the monitor lock's file. `Unavailable` is anything
+/// else.
+fn with_monitor_lock<R>(
+    root: BorrowedHandle<'_>,
+    name: &str,
+    expected: ExpectedLocation,
+    monitor_id: u64,
+    service: &[u32; 5],
+    use_it: impl FnOnce(&mut MonitorLock<'_>) -> R,
+) -> Result<R, Refusal> {
+    let monitor = ExpectedLock {
+        file_id: monitor_id,
+        ..expected.lock
+    };
+    // Dropped in reverse: the lock, the locks' folder, then the top folder.
+    let location = hold_location(root, name, monitor.volume, expected.location_id, service)?;
+    let coordination = open_coordination(&location)?;
+    let mut lock = MonitorLock::acquire(coordination.as_handle(), monitor, service)?;
+    Ok(use_it(&mut lock))
+}
+
+/// Holds the top folder of a location if `root` is on a local NTFS disk.
+fn hold_location<'r>(
+    root: BorrowedHandle<'r>,
+    name: &str,
+    volume: u32,
+    id: u64,
+    service: &[u32; 5],
+) -> Result<HeldParent<'r>, Refusal> {
+    if !permissions::local_disk(root) || !native::ntfs(root) {
+        return Err(Refusal::Unavailable);
+    }
+    HeldParent::hold(root, name, volume, id, service).ok_or(Refusal::Unavailable)
+}
+
+/// Opens the locks' folder in the held top folder. It is not checked or pinned. Cloud
+/// placeholders are exposed only until this returns.
+fn open_coordination(location: &HeldParent<'_>) -> Result<OwnedHandle, Refusal> {
+    let _exposed = Exposure::new().ok_or(Refusal::Unavailable)?;
+    let top = Some(location.folder.as_handle());
+    native::open(top, COORDINATION, Open::FolderAndPermissions).map_err(|_| Refusal::Unavailable)
 }
 
 /// Which folder is held. Decides both how it is opened and what it must match.
@@ -1333,6 +1379,8 @@ mod tests {
             let mut called = false;
             let root = fixture.parent.as_handle();
             let used = with_locked_location(root, name, expected, &SERVICE, |_| called = true);
+            assert_eq!(used, Err(Refusal::Unavailable), "{name}");
+            let used = with_monitor_lock(root, name, expected, ID, &SERVICE, |_| called = true);
             assert_eq!(used, Err(Refusal::Unavailable), "{name}");
             assert!(!called, "{name}");
             // Nothing was created or kept held.

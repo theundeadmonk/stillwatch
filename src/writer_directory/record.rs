@@ -1,5 +1,5 @@
 //! Recording a new storage location in the registry, so that a later process
-//! start can find the same five objects again without being told their IDs, and
+//! start can find the same six objects again without being told their IDs, and
 //! retiring that record, so that no later start uses the location.
 //!
 //! Test-only like its parent, and nothing calls it outside tests. The record is
@@ -21,14 +21,20 @@
 //!
 //! A retired record differs only in its first bytes, so it still says which
 //! objects it was about. It is written only while the location's lock is held.
-//! Every use of a record reads it again under that lock and stops if it changed,
-//! so one read just before it was retired is not used either. Retiring it is not
+//! Every use of a record but a monitor's reads it again under that lock and stops if it
+//! changed, so one read just before it was retired is not used either. Retiring it is not
 //! a reset: nothing in the location is changed or removed. `check_retired_file`
 //! can then look at what the data folder shows, but that permits nothing either.
 //! `remove_retired_file` checks all of it again and removes that one file. Nothing
 //! else is ever removed, and the record stays as it is, retired and naming the file.
 //! If that was interrupted or failed, `observe_retired_file` can tell someone who looks
 //! into it whether the folder now shows that file or nothing, but not why.
+//!
+//! A record also names the monitor lock, which `with_recorded_monitor` takes for a
+//! monitor. In this module, the location's lock always means the owner lock, which a
+//! monitor does not take, so that a writer can use the location meanwhile. A monitor
+//! therefore reads the record again only under its own lock. The owner lock alone keeps
+//! no monitor out, so whoever sets up, binds or resets must see to that.
 //!
 //! A record is trusted for where it is and for its key's owner and rules. It does
 //! not show who made it, that it is recent, or that an ID was not reused. It is
@@ -39,12 +45,14 @@
 
 use super::{
     DATA, ExpectedLocation, HeldDirectory, NT, ONE_PART, ROLE_BYTES, ROLE_UNITS, RetiredContents,
-    SIX_PARTS, TWO_PARTS, contents, each_once, matches_data_file, setup, with_locked_location,
+    SIX_PARTS, TWO_PARTS, contents, each_once, matches_data_file,
+    setup::{self, NewLocation},
+    with_locked_location, with_monitor_lock,
 };
 use crate::{
     inspect,
     native::{self, Exposure, Identity},
-    owner_lock::{ExpectedLock, Refusal},
+    owner_lock::{ExpectedLock, MonitorLock, Refusal},
     writer_token,
 };
 use std::os::windows::io::{AsHandle, BorrowedHandle};
@@ -88,9 +96,10 @@ impl State {
     }
 }
 
-/// A record's version: without and with a file.
-const UNBOUND: u8 = 1;
-const BOUND: u8 = 2;
+/// A record's version: without and with a file. Versions 1 and 2 were the same without
+/// the monitor lock. They are refused, never converted.
+const UNBOUND: u8 = 3;
+const BOUND: u8 = 4;
 
 /// The one inventory file, by its name in the data folder and its file ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +113,7 @@ struct BoundFile<'a> {
 struct Recorded<'a> {
     expected: ExpectedLocation,
     data_id: u64,
+    monitor_id: u64,
     file: Option<BoundFile<'a>>,
 }
 
@@ -116,7 +126,7 @@ type Use<'a, R> = Box<dyn FnOnce(&HeldDirectory<'_>) -> Option<R> + 'a>;
 /// Where the volume, the file IDs and the name start. The service comes first.
 const VOLUME_AT: usize = 24;
 const IDS_AT: usize = 28;
-const NAME_AT: usize = 68;
+const NAME_AT: usize = 76;
 /// Bytes in the longest record: two names, and with the second its file's ID and
 /// two zeros. A UTF-16 unit takes at most three in UTF-8.
 const MAX_BYTES: usize = NAME_AT + 2 * 3 * inspect::MAX_NAME_UNITS + size_of::<u64>() + 2;
@@ -127,11 +137,11 @@ const MAX_BYTES: usize = NAME_AT + 2 * 3 * inspect::MAX_NAME_UNITS + size_of::<u
 ///
 /// The caller must be a trusted, elevated installer that knows this to be the
 /// first installation, which a missing key does not show. It must be the only one
-/// running, with the service stopped. `parent` must be an open key meant for this
-/// alone, not volatile, in the 64-bit view of the local machine's registry. The
-/// caller must have checked that it and the keys above it are protected, and not
-/// links, virtualized or mapped elsewhere: Windows would follow a link here. None
-/// of that is checked.
+/// running, with the service stopped and no monitor running or starting meanwhile.
+/// `parent` must be an open key meant for this alone, not volatile, in the 64-bit view
+/// of the local machine's registry. The caller must have checked that it and the keys
+/// above it are protected, and not links, virtualized or mapped elsewhere: Windows would
+/// follow a link here. None of that is checked.
 ///
 /// `None` gives no reason. It can leave the key behind, empty or even with a
 /// usable record, and the location in part or complete. The same is true if the
@@ -162,17 +172,22 @@ fn install_in_order<K>(
     name: &str,
     service: &[u32; 5],
     reserve: impl FnOnce() -> Option<K>,
-    create: impl FnOnce() -> Option<(ExpectedLocation, u64)>,
+    create: impl FnOnce() -> Option<NewLocation>,
     write: impl FnOnce(&K, &[u8]) -> Option<()>,
 ) -> Option<()> {
     if !inspect::valid_name(name) {
         return None;
     }
     let key = reserve()?;
-    let (expected, data_id) = create()?;
+    let NewLocation {
+        expected,
+        data_id,
+        monitor_id,
+    } = create()?;
     let recorded = Recorded {
         expected,
         data_id,
+        monitor_id,
         file: None,
     };
     write(&key, &encode(State::Active, name, service, recorded)?)
@@ -239,6 +254,82 @@ fn use_in_order<K, R>(
             })
         },
     )
+}
+
+/// Tries once to take the monitor lock of the storage location `name` in `root` that was
+/// recorded in `parent` for `service`, then calls `use_it` with that lock and returns its
+/// result. Everything is released before this returns. Only an active record is used, with
+/// a file or without. It is only read, as is the location.
+///
+/// The key and the record are read again once the lock is held, and must not have changed.
+/// That shows only that both reads were equal. It does not keep the record from changing
+/// right after, or show that it did not change and change back in between. `bind_file` and
+/// `mark_for_reset` take the location's lock, which keeps out writers that take it too, but
+/// not this call, which does not. Nor does the monitor lock keep those two or setup from
+/// changing anything. So the caller must see to it that none of these, and no replacement
+/// or restoring of the location, the key or its record, overlaps with this call. They
+/// demand the same of their callers.
+///
+/// The caller must be the trusted, elevated monitor, which it must have checked itself.
+/// `parent`, `root`, `name` and `service` must be as `with_recorded_location` requires,
+/// with `root`, `parent` and all above them trusted and kept in place throughout. The
+/// caller must also know independently that they belong to this very installation and to
+/// the history whose flag `StartupMark` uses. None of that is checked. What
+/// `MonitorLock::acquire` demands applies here too. `use_it` must be trusted and
+/// contain the whole run, as the lock is released once it returns. It runs at most once,
+/// on this thread, with no key of this function left open.
+///
+/// A writer that uses `with_recorded_location` neither needs nor checks the monitor lock,
+/// so it can work meanwhile, and also if that lock's file is missing or replaced.
+///
+/// `Busy` comes only from a sharing violation on the monitor lock's file. The record is
+/// then not read again. `Unavailable` is anything else, including a missing, unreadable,
+/// unexpected, changed or retired key or record, one written before records named this
+/// lock, and a file at the lock's name that is not the recorded one, even if it has the
+/// right owner and rules. After either, `use_it` was not called, and the run must leave
+/// the flag alone and report that a gap is possible. Neither may lead to repairing,
+/// replacing or adopting anything.
+///
+/// Success alone is no reason to start monitoring. It does not show that setup finished,
+/// that no reset was started, that an ID was not reused, or what is left after a power
+/// loss. The calls to Windows can block.
+pub fn with_recorded_monitor<R>(
+    parent: &Owned<HKEY>,
+    root: BorrowedHandle<'_>,
+    name: &str,
+    service: &[u32; 5],
+    use_it: impl FnOnce(&mut MonitorLock<'_>) -> R,
+) -> Result<R, Refusal> {
+    monitor_in_order(
+        name,
+        service,
+        |access| read(parent, access, service),
+        |expected, monitor_id, unchanged| {
+            with_monitor_lock(root, name, expected, monitor_id, service, |lock| {
+                unchanged().then(|| use_it(lock))
+            })
+        },
+    )
+}
+
+/// Runs the steps of `with_recorded_monitor` in order, stopping at the first that fails.
+/// Unlike in `recheck_in_order`, `hold` takes the monitor lock and nothing of the data.
+/// With the lock held, it must call the check it is given, which reads the record again,
+/// and use the lock only if that returns `true`. Otherwise it returns `None`. Each key is
+/// closed again before the next step, and only ever opened to read.
+fn monitor_in_order<K, R>(
+    name: &str,
+    service: &[u32; 5],
+    read: impl Fn(REG_SAM_FLAGS) -> Option<(K, Value)>,
+    hold: impl FnOnce(ExpectedLocation, u64, &dyn Fn() -> bool) -> Result<Option<R>, Refusal>,
+) -> Result<R, Refusal> {
+    let read = || read(REG_SAM_FLAGS(0)).map(|(_, value)| value);
+    let found = read().ok_or(Refusal::Unavailable)?;
+    let (kind, record) = &found;
+    let recorded =
+        decode(State::Active, *kind, record, name, service).ok_or(Refusal::Unavailable)?;
+    let unchanged = || read().as_ref() == Some(&found);
+    hold(recorded.expected, recorded.monitor_id, &unchanged)?.ok_or(Refusal::Unavailable)
 }
 
 /// Tries once to create the empty inventory file `leaf` in the data folder of the
@@ -360,9 +451,11 @@ fn create_in_order<K, F>(
 ///
 /// The caller must be the trusted, elevated installer, finishing this very first
 /// installation, with the service stopped and kept disabled, the database closed
-/// and no other privileged process writing here. `parent`, `root`, `name` and
-/// `service` must be as `with_recorded_location` requires. `leaf` must be the one
-/// name that this installation fixes for its database.
+/// and no other privileged process writing here. No monitor may be running or start
+/// meanwhile: the location's lock does not keep one out, and `with_recorded_monitor`
+/// relies on the record staying as it is. `parent`, `root`, `name` and `service` must be
+/// as `with_recorded_location` requires. `leaf` must be the one name that this
+/// installation fixes for its database.
 ///
 /// `id` must be what `create_inventory_file` returned when the service newly created
 /// that file in this folder, and have reached the caller in a way it trusts, as
@@ -480,7 +573,9 @@ pub enum Reset {
 ///
 /// The caller must be a trusted, elevated maintenance process that was explicitly
 /// told to reset this very installation, with the service stopped and kept
-/// disabled and the database closed. Windows may let the service itself flush the
+/// disabled and the database closed. No monitor may be running or start meanwhile: the
+/// location's lock does not keep one out, and one that already read the record again
+/// would go on. Windows may let the service itself flush the
 /// key, so that `Confirm` succeeds does not show who asked. `parent`, `root`,
 /// `name` and `service` must be as `with_recorded_location` requires. None of
 /// that is checked.
@@ -1002,11 +1097,11 @@ fn read(
 }
 
 /// The record of a location, all numbers little-endian: the `State`, the version, the
-/// service, the volume, the file IDs of the top folder, the lock's folder, the lock
-/// file, the data folder's parent and the data folder, then the location's name in
-/// UTF-8. With a file, a zero, its ID, its name in UTF-8 and another zero follow,
-/// so that a name cut short is not taken for another. `None` if a name is invalid
-/// or the IDs are unusable or not all different.
+/// service, the volume, the file IDs of the top folder, the locks' folder, the owner
+/// lock's file, the data folder's parent, the data folder and the monitor lock's file,
+/// then the location's name in UTF-8. With a file, a zero, its ID, its name in UTF-8 and
+/// another zero follow, so that a name cut short is not taken for another. `None` if a
+/// name is invalid or the IDs are unusable or not all different.
 fn encode(state: State, name: &str, service: &[u32; 5], recorded: Recorded<'_>) -> Option<Vec<u8>> {
     let Recorded {
         expected:
@@ -1016,6 +1111,7 @@ fn encode(state: State, name: &str, service: &[u32; 5], recorded: Recorded<'_>) 
                 inventory_id,
             },
         data_id,
+        monitor_id,
         file,
     } = recorded;
     let ids = [
@@ -1024,6 +1120,7 @@ fn encode(state: State, name: &str, service: &[u32; 5], recorded: Recorded<'_>) 
         lock.file_id,
         inventory_id,
         data_id,
+        monitor_id,
     ];
     let usable = |(index, id)| ![0, u64::MAX].contains(id) && !ids[..index].contains(id);
     if !inspect::valid_name(name) || !ids.iter().enumerate().all(usable) {
@@ -1062,8 +1159,15 @@ fn decode<'a>(
         return None;
     }
     let volume = u32::from_le_bytes(record.get(VOLUME_AT..IDS_AT)?.try_into().ok()?);
-    let ids: [[u8; 8]; 5] = record.get(IDS_AT..NAME_AT)?.as_chunks().0.try_into().ok()?;
-    let [location_id, parent_id, file_id, inventory_id, data_id] = ids.map(u64::from_le_bytes);
+    let ids: [[u8; 8]; 6] = record.get(IDS_AT..NAME_AT)?.as_chunks().0.try_into().ok()?;
+    let [
+        location_id,
+        parent_id,
+        file_id,
+        inventory_id,
+        data_id,
+        monitor_id,
+    ] = ids.map(u64::from_le_bytes);
     let expected = ExpectedLocation {
         location_id,
         lock: ExpectedLock {
@@ -1087,6 +1191,7 @@ fn decode<'a>(
     let recorded = Recorded {
         expected,
         data_id,
+        monitor_id,
         file,
     };
     // Checks all the rest, including the version and the length.
@@ -1155,7 +1260,7 @@ mod tests {
         Reset, bind_file, check_active_file, check_retired_file, create_inventory_file,
         install_location, mark_for_reset, observe_retired_file, remove_retired_file,
         tests::{Fixture, NAME, OTHER, allow, converted, service_sid, sid},
-        with_recorded_location,
+        with_recorded_location, with_recorded_monitor,
     };
     use std::{
         cell::RefCell,
@@ -1168,7 +1273,7 @@ mod tests {
         },
     };
 
-    /// What `record` holds: the bytes 1 to 64 in order. `bound` goes on to 72.
+    /// What `record` holds: the bytes 1 to 72 in order. `bound` goes on to 80.
     const SERVICE: [u32; 5] = [
         0x0403_0201,
         0x0807_0605,
@@ -1177,24 +1282,39 @@ mod tests {
         0x1413_1211,
     ];
     const VOLUME: u32 = 0x1817_1615;
-    const IDS: [u64; 5] = [
+    const IDS: [u64; 6] = [
         0x201F_1E1D_1C1B_1A19,
         0x2827_2625_2423_2221,
         0x302F_2E2D_2C2B_2A29,
         0x3837_3635_3433_3231,
         0x403F_3E3D_3C3B_3A39,
+        0x4847_4645_4443_4241,
     ];
 
     /// Of the file in the data folder.
-    const FILE_ID: u64 = 0x4847_4645_4443_4241;
+    const FILE_ID: u64 = 0x504F_4E4D_4C4B_4A49;
     /// Where it starts in a record of `NAME`, after the zero.
     const FILE_ID_AT: usize = NAME_AT + NAME.len() + 1;
 
     /// The record of `name`, written without `encode`.
     fn record(name: &str) -> Vec<u8> {
-        let numbers: Vec<u8> = (1..=64).collect();
-        [b"SWR\x01", &numbers[..], name.as_bytes()].concat()
+        let numbers: Vec<u8> = (1..=72).collect();
+        [b"SWR\x03", &numbers[..], name.as_bytes()].concat()
     }
+
+    /// Records of `NAME` as they were before they named the monitor lock, byte for byte:
+    /// without a file, and with `OTHER`.
+    const OLD_UNBOUND: &[u8; 72] = b"SWR\x01\
+        \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\
+        \x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x20\
+        \x21\x22\x23\x24\x25\x26\x27\x28\x29\x2A\x2B\x2C\x2D\x2E\x2F\x30\
+        \x31\x32\x33\x34\x35\x36\x37\x38\x39\x3A\x3B\x3C\x3D\x3E\x3F\x40data";
+    const OLD_BOUND: &[u8; 87] = b"SWR\x02\
+        \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10\
+        \x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F\x20\
+        \x21\x22\x23\x24\x25\x26\x27\x28\x29\x2A\x2B\x2C\x2D\x2E\x2F\x30\
+        \x31\x32\x33\x34\x35\x36\x37\x38\x39\x3A\x3B\x3C\x3D\x3E\x3F\x40data\
+        \0\x41\x42\x43\x44\x45\x46\x47\x48other\0";
 
     /// The same with a file, also written without `encode`.
     fn bound(name: &str, leaf: &str) -> Vec<u8> {
@@ -1202,8 +1322,8 @@ mod tests {
     }
 
     fn bound_bytes(name: &str, leaf: &[u8]) -> Vec<u8> {
-        let numbers: Vec<u8> = (65..=72).collect();
-        let start = [b"SWR\x02", &record(name)[4..]].concat();
+        let numbers: Vec<u8> = (73..=80).collect();
+        let start = [b"SWR\x04", &record(name)[4..]].concat();
         [&start[..], &[0], &numbers[..], leaf, &[0]].concat()
     }
 
@@ -1213,8 +1333,15 @@ mod tests {
     }
 
     /// What `create_location` returns for these, in the order recorded.
-    fn location(volume: u32, ids: [u64; 5]) -> (ExpectedLocation, u64) {
-        let [location_id, parent_id, file_id, inventory_id, data_id] = ids;
+    fn location(volume: u32, ids: [u64; 6]) -> NewLocation {
+        let [
+            location_id,
+            parent_id,
+            file_id,
+            inventory_id,
+            data_id,
+            monitor_id,
+        ] = ids;
         let expected = ExpectedLocation {
             location_id,
             lock: ExpectedLock {
@@ -1224,18 +1351,27 @@ mod tests {
             },
             inventory_id,
         };
-        (expected, data_id)
+        NewLocation {
+            expected,
+            data_id,
+            monitor_id,
+        }
     }
 
     fn encoded(
         state: State,
         name: &str,
-        (volume, ids, file): (u32, [u64; 5], Option<BoundFile<'_>>),
+        (volume, ids, file): (u32, [u64; 6], Option<BoundFile<'_>>),
     ) -> Option<Vec<u8>> {
-        let (expected, data_id) = location(volume, ids);
+        let NewLocation {
+            expected,
+            data_id,
+            monitor_id,
+        } = location(volume, ids);
         let recorded = Recorded {
             expected,
             data_id,
+            monitor_id,
             file,
         };
         encode(state, name, &SERVICE, recorded)
@@ -1246,10 +1382,11 @@ mod tests {
         state: State,
         record: &'a [u8],
         name: &str,
-    ) -> Option<(u32, [u64; 5], Option<BoundFile<'a>>)> {
+    ) -> Option<(u32, [u64; 6], Option<BoundFile<'a>>)> {
         let Recorded {
             expected,
             data_id,
+            monitor_id,
             file,
         } = decode(state, REG_BINARY, record, name, &SERVICE)?;
         let lock = expected.lock;
@@ -1259,6 +1396,7 @@ mod tests {
             lock.file_id,
             expected.inventory_id,
             data_id,
+            monitor_id,
         ];
         Some((lock.volume, ids, file))
     }
@@ -1271,7 +1409,7 @@ mod tests {
     #[test]
     fn a_record_has_one_exact_form() {
         let longest = "\u{754C}".repeat(inspect::MAX_NAME_UNITS);
-        assert_eq!(MAX_BYTES, 1608);
+        assert_eq!(MAX_BYTES, 1616);
         assert_eq!(bound(&longest, &longest).len(), MAX_BYTES);
         let (active, gone) = (State::Active, State::Retired);
         let names = [NAME, "Stillwatch Daten \u{E4}\u{1F512}", &longest];
@@ -1349,6 +1487,35 @@ mod tests {
         }
     }
 
+    /// Nothing is held for one, let alone written or flushed. Nor is one accepted with
+    /// a current version.
+    #[test]
+    fn a_record_from_before_the_monitor_lock_is_refused() {
+        let refused = (Err(Refusal::Unavailable), vec!["read"]);
+        for old in [&OLD_UNBOUND[..], OLD_BOUND] {
+            for record in [old.to_vec(), retired(old)] {
+                for version in [old[3], UNBOUND, BOUND] {
+                    let mut record = record.clone();
+                    record[3] = version;
+                    for state in [State::Active, State::Retired] {
+                        assert_eq!(decoded(state, &record, NAME), None, "{record:?}");
+                    }
+                }
+                let steps = || Steps::unchanged((REG_BINARY, record.clone()));
+                assert_eq!(steps().used(), refused);
+                assert_eq!(steps().bound("new", FILE_ID), refused);
+                for reset in [Reset::Begin, Reset::Confirm] {
+                    assert_eq!(steps().marked(reset), refused, "{reset:?}");
+                }
+                for state in [State::Active, State::Retired] {
+                    assert_eq!(steps().checked(state, OTHER), refused, "{state:?}");
+                }
+                let monitored = (Err(Refusal::Unavailable), vec!["read", "close"]);
+                assert_eq!(steps().monitored(), monitored);
+            }
+        }
+    }
+
     #[test]
     fn a_record_for_another_service_or_name_is_refused() {
         let active = State::Active;
@@ -1380,12 +1547,12 @@ mod tests {
     fn unusable_or_repeated_ids_are_neither_recorded_nor_read() {
         let active = State::Active;
         let all = [&IDS[..], &[FILE_ID]].concat();
-        for index in 0..6 {
-            let others = (0..6).filter(|&other| other != index);
+        for index in 0..7 {
+            let others = (0..7).filter(|&other| other != index);
             for id in others.map(|other| all[other]).chain([0, u64::MAX]) {
                 let (mut ids, mut named) = (IDS, file(OTHER));
                 let mut record = bound(NAME, OTHER);
-                let at = if index < 5 {
+                let at = if index < 6 {
                     ids[index] = id;
                     IDS_AT + index * 8
                 } else {
@@ -1397,7 +1564,7 @@ mod tests {
                 assert_eq!(encoded(active, NAME, holds), None, "{index} {id:#x}");
                 assert_eq!(decoded(active, &record, NAME), None, "{index} {id:#x}");
                 // Without a file, its ID does not matter.
-                if index < 5 && id != FILE_ID {
+                if index < 6 && id != FILE_ID {
                     record[3] = UNBOUND;
                     record.truncate(NAME_AT + NAME.len());
                     let holds = (VOLUME, ids, None);
@@ -1472,7 +1639,7 @@ mod tests {
 
     /// Runs the real sequence with steps that only note that they ran, of which
     /// the one numbered `fails` fails.
-    fn steps(name: &str, ids: [u64; 5], fails: usize) -> (Option<()>, Vec<&'static str>) {
+    fn steps(name: &str, ids: [u64; 6], fails: usize) -> (Option<()>, Vec<&'static str>) {
         let ran = RefCell::new(Vec::new());
         let step = |number, label| {
             ran.borrow_mut().push(label);
@@ -1484,6 +1651,7 @@ mod tests {
             || step(0, "reserve").map(|()| "key"),
             || step(1, "create").map(|()| location(VOLUME, ids)),
             |key, written| {
+                // Each ID has bytes of its own, so none can have another's place.
                 assert_eq!((*key, written), ("key", &record(name)[..]));
                 step(2, "write")
             },
@@ -1499,8 +1667,11 @@ mod tests {
         }
         assert_eq!(steps(NAME, IDS, 3), (Some(()), all.to_vec()));
         // Nothing is written for IDs that could not be read back.
-        let repeated = [IDS[0]; 5];
-        assert_eq!(steps(NAME, repeated, 3), (None, all[..2].to_vec()));
+        let mut same_locks = IDS;
+        same_locks[5] = IDS[2];
+        for repeated in [[IDS[0]; 6], same_locks] {
+            assert_eq!(steps(NAME, repeated, 3), (None, all[..2].to_vec()));
+        }
         // Nothing at all is done for an invalid name.
         assert_eq!(steps("data\\other", IDS, 3), (None, Vec::new()));
     }
@@ -1578,6 +1749,42 @@ mod tests {
                 |expected, data_id, use_it| self.hold(expected, data_id, use_it),
                 |_| {
                     self.step("use");
+                },
+            );
+            (used, self.ran.into_inner())
+        }
+
+        /// As `with_recorded_monitor` does, but with no lock at all, which only an
+        /// administrator could set up as expected.
+        fn monitored(self) -> (Result<(), Refusal>, Vec<&'static str>) {
+            /// Notes when it is closed.
+            struct Key<'a>(&'a Steps);
+            impl Drop for Key<'_> {
+                fn drop(&mut self) {
+                    self.0.step("close");
+                }
+            }
+            let used = monitor_in_order(
+                NAME,
+                &SERVICE,
+                |access| {
+                    assert_eq!(access, REG_SAM_FLAGS(0));
+                    let (_, value) = self.read(access)?;
+                    Some((Key(&self), value))
+                },
+                |expected, monitor_id, unchanged| {
+                    let lock = expected.lock;
+                    let found = [expected.location_id, lock.parent_id, monitor_id];
+                    assert_eq!((lock.volume, found), (VOLUME, [IDS[0], IDS[1], IDS[5]]));
+                    if let Some(refusal) = self.refusal {
+                        return Err(refusal);
+                    }
+                    self.step("hold");
+                    let used = unchanged().then(|| {
+                        self.step("use");
+                    });
+                    self.step("release");
+                    Ok(used)
                 },
             );
             (used, self.ran.into_inner())
@@ -1826,6 +2033,73 @@ mod tests {
         }
         let removed = done(&["read", "hold", "read", "flush", "remove", "release"]);
         assert_eq!(steps(retired_bound_value()).removed(OTHER), removed);
+    }
+
+    /// Each key is closed before anything else is done.
+    #[test]
+    fn a_monitor_uses_an_unchanged_active_record_once_under_its_lock() {
+        let all = ["read", "close", "hold", "read", "close", "use", "release"];
+        // With a file or without.
+        for value in [active_value(), bound_value()] {
+            let monitored = Steps::unchanged(value).monitored();
+            assert_eq!(monitored, (Ok(()), all.to_vec()));
+        }
+    }
+
+    /// The lock is released again, and nothing is used.
+    #[test]
+    fn a_monitor_stops_if_the_record_changed_before_its_lock_was_held() {
+        let ran = ["read", "close", "hold", "read", "close", "release"];
+        let refused = (Err(Refusal::Unavailable), ran.to_vec());
+        let changed = |(kind, mut record): Value, index: usize| {
+            record[index] ^= 1;
+            (kind, record)
+        };
+        for (first, others) in [
+            (active_value(), [retired_value(), bound_value()]),
+            (bound_value(), [retired_bound_value(), active_value()]),
+        ] {
+            let same_bytes = (REG_SZ, first.1.clone());
+            // Each of the six IDs, even those that a monitor does not use.
+            let ids = (0..6).map(|index| changed(first.clone(), IDS_AT + index * 8));
+            for second in others.into_iter().chain([same_bytes]).chain(ids) {
+                let monitored = Steps::new(first.clone(), Some(second.clone())).monitored();
+                assert_eq!(monitored, refused, "{second:?}");
+            }
+            // Gone or unreadable, so there is no second key to close.
+            let ran = vec!["read", "close", "hold", "read", "release"];
+            let monitored = Steps::new(first, None).monitored();
+            assert_eq!(monitored, (Err(Refusal::Unavailable), ran));
+        }
+    }
+
+    #[test]
+    fn a_monitor_is_refused_without_a_usable_record_or_its_lock() {
+        // Nothing is held for a record that is retired or malformed.
+        let (kind, whole) = active_value();
+        let short = whole[..whole.len() - 1].to_vec();
+        let mut same_id = whole.clone();
+        same_id[IDS_AT + 5 * 8..][..8].copy_from_slice(&IDS[2].to_le_bytes());
+        for value in [
+            retired_value(),
+            retired_bound_value(),
+            (REG_SZ, whole),
+            (kind, short),
+            (kind, same_id),
+        ] {
+            let refused = (Err(Refusal::Unavailable), vec!["read", "close"]);
+            assert_eq!(Steps::unchanged(value.clone()).monitored(), refused);
+        }
+        let mut steps = Steps::unchanged(active_value());
+        steps.fails = "read";
+        let refused = (Err(Refusal::Unavailable), vec!["read"]);
+        assert_eq!(steps.monitored(), refused);
+        // Why the lock was not taken is passed on, and nothing is read again.
+        for refusal in [Refusal::Busy, Refusal::Unavailable] {
+            let mut steps = Steps::unchanged(active_value());
+            steps.refusal = Some(refusal);
+            assert_eq!(steps.monitored(), (Err(refusal), vec!["read", "close"]));
+        }
     }
 
     /// Everything `create_inventory_file` does, in order.
@@ -2113,7 +2387,7 @@ mod tests {
             ("empty", REG_BINARY, Vec::new()),
             ("short", REG_BINARY, short),
             ("long", REG_BINARY, long),
-            ("version", REG_BINARY, changed(3, &[2])),
+            ("version", REG_BINARY, changed(3, &[BOUND])),
             ("service", REG_BINARY, changed(4, &[0])),
             ("zero ID", REG_BINARY, changed(IDS_AT, &[0; 8])),
             (
@@ -2148,7 +2422,7 @@ mod tests {
         unsafe { Owned::new(key) }
     }
 
-    /// Calls all nine for real, with a key that exists on every Windows. It is
+    /// Calls all ten for real, with a key that exists on every Windows. It is
     /// volatile, so Windows would refuse to create a lasting key in it even if
     /// setup went on to try. Creating the file already ends at this process's profile,
     /// which is not that of a service, and the others at the missing key.
@@ -2163,6 +2437,8 @@ mod tests {
         assert!(install_location(&parent, root, &nested, &SERVICE).is_none());
         let mut called = false;
         let used = with_recorded_location(&parent, root, NAME, &SERVICE, |_| called = true);
+        assert_eq!(used, Err(Refusal::Unavailable));
+        let used = with_recorded_monitor(&parent, root, NAME, &SERVICE, |_| called = true);
         assert_eq!(used, Err(Refusal::Unavailable));
         assert!(!called);
         for reset in [Reset::Begin, Reset::Confirm] {

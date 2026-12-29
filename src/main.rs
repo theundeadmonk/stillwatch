@@ -44,7 +44,8 @@ mod tree;
 /// its one empty file, send that file's ID from the service to the installer, add the
 /// file, closed, to the record, check that an active one's location holds just that
 /// file, retire the record, check the same for a retired one and then remove the file,
-/// or tell whether it holds that file or nothing. Also test-only.
+/// or tell whether it holds that file or nothing. Can also take the monitor lock that an
+/// active record names. Also test-only.
 #[cfg(test)]
 mod writer_directory;
 /// Checks this process's token against one service profile, also test-only.
