@@ -35,6 +35,9 @@
 //! - The supplier gives up if a replacement would not be safe, and when the caller
 //!   shuts down, as the worker cannot end while it waits there.
 //!
+//! `replace_once` makes a supplier that waits for as long as the caller cannot say
+//! yet that the first writer is gone, and that keeps to the last two of these.
+//!
 //! A writer that is stuck but keeps its streams open holds up the worker for as
 //! long as that lasts. Being slow is no reason to replace it, and nothing here
 //! notices it. A writer that is gone is noticed only with the next row. A reply too
@@ -42,7 +45,10 @@
 //! writers must be trusted.
 
 use super::{super::super::Worker, CAPACITY, HANDLED, Message, Row, UNSENT, encode, send};
-use std::io::{self, PipeReader, PipeWriter, Read};
+use std::{
+    io::{self, PipeReader, PipeWriter, Read},
+    sync::{Arc, Condvar, Mutex},
+};
 
 /// The worker's ends of the two streams of one writer: records, then replies.
 pub type Ends = (PipeWriter, PipeReader);
@@ -137,12 +143,125 @@ pub fn retain(
     })
 }
 
+/// What a `Controller` has said so far.
+#[derive(PartialEq, Eq)]
+enum Stage {
+    Waiting,
+    Permitted,
+    Over,
+}
+
+/// Never locked while anything is started or dropped. A poisoned lock counts as
+/// `Over`.
+struct Gate {
+    stage: Mutex<Stage>,
+    /// Wakes the only supplier.
+    changed: Condvar,
+}
+
+impl Gate {
+    /// Sets `stage` and wakes the supplier, even if the lock is poisoned.
+    fn set(&self, stage: Stage) {
+        if let Ok(mut current) = self.stage.lock() {
+            *current = stage;
+        }
+        self.changed.notify_one();
+    }
+
+    /// Sleeps while nothing is decided. Gives whether there is a permission that
+    /// still holds.
+    fn permitted(&self) -> bool {
+        let Ok(stage) = self.stage.lock() else {
+            return false;
+        };
+        self.changed
+            .wait_while(stage, |stage| *stage == Stage::Waiting)
+            .is_ok_and(|stage| *stage == Stage::Permitted)
+    }
+}
+
+/// Decides whether the one writer it was made for may be replaced.
+///
+/// Dropping it is the shutdown, and the only one. That never waits for a start.
+/// It ends the wait of the supplier and takes back a permission, so it must be
+/// kept until the replacement is connected. It cannot stop a start that is
+/// already running, but then the streams that this gives are closed unused. A
+/// replacement that is connected already is no longer affected.
+///
+/// Without a permission the worker waits, and keeps its rows, until this is
+/// dropped. So drop it too once it is clear that there never can be one.
+#[must_use = "dropping this forbids the replacement"]
+pub struct Controller(Arc<Gate>);
+
+impl Controller {
+    /// Permits the replacement, whether or not it was asked for yet. More calls
+    /// change nothing.
+    ///
+    /// By this the caller vouches for all of the following, for good. Nothing here
+    /// checks any of it, and no delay, timeout, broken stream or failed query
+    /// shows it:
+    ///
+    /// - Exactly the writer that this was made for has exited, in a way that the
+    ///   caller accepts, and any service it ran as says that it stopped.
+    /// - Each call to stop it has returned, and there will be no other one, as that
+    ///   could hit the replacement.
+    /// - Its own ends of the streams are closed. Those of the worker are by the
+    ///   time it asks for a replacement.
+    /// - The caller still is the only owner of the database.
+    pub fn permit(&self) {
+        // Nothing but the drop ends it, so this cannot undo that.
+        self.0.set(Stage::Permitted);
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.0.set(Stage::Over);
+    }
+}
+
+/// Makes a supplier for `retain` that replaces its first writer at most once, and
+/// what permits that. Both are only for that one writer.
+///
+/// When asked for a writer, the supplier waits for the permission and then calls
+/// `start`, on the thread of the worker. It never calls it again, even if that
+/// failed, and refuses any other writer at once.
+///
+/// `start` must check that the caller still is the only owner, and that this is
+/// the same scope and the same database, whose history is trusted. It must begin
+/// the attempt with a known gap, and give two new streams used for nothing else.
+/// If any of this fails, it must reap what it started and give `None`.
+///
+/// It must also end by itself or be released by the caller, as nothing here can
+/// interrupt it. The caller must reap the new writer in any case, even if its
+/// streams were closed unused, and nothing here tells whether they were.
+pub fn replace_once(
+    start: impl FnOnce() -> Option<Ends> + Send + 'static,
+) -> (Controller, impl FnMut() -> Option<Ends> + Send + 'static) {
+    let gate = Arc::new(Gate {
+        stage: Mutex::new(Stage::Waiting),
+        changed: Condvar::new(),
+    });
+    let controller = Controller(Arc::clone(&gate));
+    let mut start = Some(start);
+    let supply = move || {
+        let start = start.take()?;
+        if !gate.permitted() {
+            return None;
+        }
+        let ends = start()?;
+        // The shutdown may have come since. Otherwise it comes too late.
+        gate.permitted().then_some(ends)
+    };
+    (controller, supply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         super::{
             super::{
-                Limits, SURE, Saved, Snapshot, Store, alone, failed,
+                Limits, SURE, Saved, Snapshot, Store, alone, failed, is_busy,
                 session::{self, Attempt, Cause, Refusal, Saver, Status, Versions},
             },
             FINISHED, next_frame, save,
@@ -155,7 +274,7 @@ mod tests {
         inspect::Reason,
         inspection_worker::{
             Offer,
-            tests::{bare, reap},
+            tests::{bare, next, reap, until},
         },
     };
     use std::{
@@ -165,7 +284,10 @@ mod tests {
         iter,
         panic::resume_unwind,
         slice,
-        sync::{Arc, Mutex, mpsc::channel},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc::{Receiver, TryRecvError, channel},
+        },
         thread::{self, JoinHandle},
     };
 
@@ -563,6 +685,210 @@ mod tests {
             let taken = writer.join().unwrap();
             let rows = paths.iter().map(|path| record(&bare(path))[2..].to_vec());
             assert!(taken.into_iter().eq(rows));
+        });
+    }
+
+    /// Replies that are closed in place of the first one, whose row is committed by
+    /// then. The writer still has the database open, and lives on until `held`.
+    struct Lingering {
+        replies: Option<PipeWriter>,
+        held: Receiver<()>,
+    }
+
+    impl Write for Lingering {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            drop(self.replies.take());
+            wait(&self.held);
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_late_exit_keeps_all_rows_until_the_one_replacement_is_permitted() {
+        const C: &str = r"C:\App\c.exe";
+        bounded(|| {
+            let store = Store::in_wal_mode("store-retain-late");
+            let seeded = store.deliver(1, Saver::save, &[version(A, "1.0")]);
+            assert_eq!(seeded, (true, vec![]));
+
+            let pair = store.begin(false).unwrap();
+            let (records, sender) = pipe().unwrap();
+            let (receiver, replies) = pipe().unwrap();
+            let (exit, held) = channel();
+            let lingering = Lingering {
+                replies: Some(replies),
+                held,
+            };
+            let old = thread::spawn(move || save(pair, 1, records, lingering).err());
+
+            // Stands for the call that stops the old writer, which may return late.
+            let stopped = Arc::new(AtomicBool::new(false));
+            let (tell, started) = channel();
+            let (file, limits) = (store.file.clone(), store.limits);
+            let settled = Arc::clone(&stopped);
+            let (controller, mut supply) = replace_once(move || {
+                let settled = settled.load(Ordering::SeqCst);
+                // The gap is passed on as known, although the old attempt that is
+                // still pending would show as one anyway.
+                let (attempt, saver, finisher) = session::begin(&file, limits, true).ok()?;
+                let (records, sender) = pipe().unwrap();
+                let (receiver, replies) = pipe().unwrap();
+                let writer =
+                    thread::spawn(move || save((saver, finisher), 1, records, replies).err());
+                tell.send((settled, attempt, writer)).unwrap();
+                Some((sender, receiver))
+            });
+            let (ask, asked) = channel();
+            let mut worker = retain((sender, receiver), move || {
+                ask.send(()).unwrap();
+                supply()
+            })
+            .unwrap();
+
+            let mut offers = vec![worker.offer(&version(A, "2.0"))];
+            wait(&asked);
+            // The streams are gone, but the old writer is not.
+            offers.push(worker.offer(&version(B, "1.0")));
+            offers.push(worker.offer(&version(C, "1.0")));
+            let beside = store.begin(true).err();
+            exit.send(()).unwrap();
+            let old = old.join().unwrap();
+            // Now it is, but the call to stop it has yet to return.
+            offers.push(worker.offer(&version(B, "2.0")));
+            let early = started.try_recv().err();
+            stopped.store(true, Ordering::SeqCst);
+            controller.permit();
+            // That is enough, without another offer or the end of them.
+            let (settled, attempt, writer) = next(&started);
+            let drained = reap(worker.close());
+            let last = writer.join().unwrap();
+
+            // Checked only now, so that no failure leaves the file in use.
+            assert_eq!(offers, [Offer::Queued; 4]);
+            assert!(beside.as_ref().is_some_and(is_busy), "{beside:?}");
+            assert_eq!(early, Some(TryRecvError::Empty));
+            assert!(settled);
+            assert!(drained);
+            assert_eq!(asked.iter().count(), 0);
+            assert_eq!(started.iter().count(), 0);
+            let uncertain = Some(Cause::Uncertain.into());
+            assert_eq!((&old, &last), (&uncertain, &uncertain));
+            // The first row was saved as 2 already, and is the first one again.
+            let expected = [(3, A, "2.0"), (6, B, "2.0"), (5, C, "1.0")]
+                .map(|(saved, path, text)| alone(saved, Row::of(1, &version(path, text))));
+            let (status, rows) = store.read(attempt);
+            assert_eq!(status, Status::Pending { prior: true });
+            assert_eq!(rows, expected);
+            assert_eq!(store.number(LAST), 6);
+            store.remove();
+        });
+    }
+
+    #[test]
+    fn a_shutdown_ends_the_wait_for_a_permission_without_a_start() {
+        bounded(|| {
+            let (start, started) = channel();
+            let (controller, mut supply) = replace_once(move || {
+                start.send(()).unwrap();
+                None
+            });
+            let (first, _) = scripted(&[]);
+            let (ask, asked) = channel();
+            let mut worker = retain(first, move || {
+                ask.send(()).unwrap();
+                supply()
+            })
+            .unwrap();
+            assert_eq!(worker.offer(&version(A, "1.0")), Offer::Queued);
+            wait(&asked);
+            assert_eq!(worker.offer(&version(A, "2.0")), Offer::Queued);
+            assert!(!worker.lost());
+            drop(controller);
+            // It ends by itself, although more could still be offered.
+            until(|| worker.lost());
+            assert!(!reap(worker.close()));
+            assert_eq!(started.iter().count(), 0);
+        });
+    }
+
+    #[test]
+    fn a_shutdown_during_the_start_closes_both_new_streams_unused() {
+        bounded(|| {
+            let (mut records, sender) = pipe().unwrap();
+            let (receiver, mut replies) = pipe().unwrap();
+            let (start, started) = channel();
+            let (gate, held) = channel();
+            let (controller, supply) = replace_once(move || {
+                start.send(()).unwrap();
+                wait(&held);
+                Some((sender, receiver))
+            });
+            let (first, _) = scripted(&[]);
+            let mut worker = retain(first, supply).unwrap();
+            assert_eq!(worker.offer(&version(A, "1.0")), Offer::Queued);
+            controller.permit();
+            wait(&started);
+            // Returns although the start is held until after it.
+            drop(controller);
+            gate.send(()).unwrap();
+            assert!(!reap(worker.close()));
+            let mut sent = Vec::new();
+            records.read_to_end(&mut sent).unwrap();
+            assert_eq!(sent, []);
+            assert!(replies.write_all(&[HANDLED]).is_err());
+        });
+    }
+
+    #[test]
+    fn an_early_permission_is_good_for_one_start_until_the_shutdown() {
+        bounded(|| {
+            for (shut, works, expected) in [(false, true, 1), (false, false, 1), (true, true, 0)] {
+                let (ends, _records) = scripted(&[]);
+                let (start, started) = channel();
+                let (controller, mut supply) = replace_once(move || {
+                    start.send(()).unwrap();
+                    works.then_some(ends)
+                });
+                controller.permit();
+                let kept = (!shut).then_some(controller);
+                assert_eq!(supply().is_some(), works && !shut, "{shut}, {works}");
+                // Not even another permission allows a second one.
+                if let Some(controller) = &kept {
+                    controller.permit();
+                }
+                assert!(supply().is_none(), "{shut}, {works}");
+                assert_eq!(started.iter().count(), expected, "{shut}, {works}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_poisoned_lock_forbids_the_start_and_a_shutdown_still_ends_the_wait() {
+        bounded(|| {
+            let (start, started) = channel::<()>();
+            let (controller, mut supply) = replace_once(move || {
+                start.send(()).unwrap();
+                None
+            });
+            let (ask, asked) = channel();
+            let supplier = thread::spawn(move || {
+                ask.send(()).unwrap();
+                supply().is_none()
+            });
+            wait(&asked);
+            let gate = Arc::clone(&controller.0);
+            let poisoner = thread::spawn(move || {
+                let _held = gate.stage.lock().unwrap();
+                resume_unwind(Box::new(()));
+            });
+            assert!(poisoner.join().is_err());
+            drop(controller);
+            assert!(supplier.join().unwrap());
+            assert_eq!(started.iter().count(), 0);
         });
     }
 }
