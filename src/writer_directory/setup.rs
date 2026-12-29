@@ -2,15 +2,15 @@
 //! the empty inventory file in its data folder.
 //!
 //! Test-only like its parent, and nothing calls it outside tests. Nothing is
-//! opened if its name is taken. The location's five objects are each created with
+//! opened if its name is taken. The location's six objects are each created with
 //! their final owner and protected rules, never given them afterwards. The file,
 //! which the service creates itself, instead gets the service's default owner and
 //! the rules it inherits. Creating several objects is not atomic, and nothing here
 //! resumes, repairs or removes what an attempt left behind.
 
 use super::{
-    COORDINATION, DATA, ExpectedLocation, INVENTORY, Role, matches, matches_owner_lock,
-    matches_parent, with_locked_location,
+    COORDINATION, DATA, ExpectedLocation, INVENTORY, Role, matches, matches_monitor_lock,
+    matches_owner_lock, matches_parent, with_locked_location, with_monitor_lock,
 };
 use crate::{
     candidates::MARKED,
@@ -57,19 +57,31 @@ use windows::{
 /// What `NtCreateFile` reports for a new file or folder, from `winternl.h`.
 const FILE_CREATED: usize = 2;
 
+/// The objects of a new storage location, as the handles that created them told.
+#[derive(Clone, Copy, Debug)]
+pub struct NewLocation {
+    /// What `with_locked_location` expects.
+    pub expected: ExpectedLocation,
+    /// The file ID of the data folder, high part first.
+    pub data_id: u64,
+    /// The file ID of the monitor lock's file, high part first.
+    pub monitor_id: u64,
+}
+
 /// Tries once to create the storage location `name` directly in `root` for the
-/// service with SID `S-1-5-80-` and then `service`: the top folder, the lock's
-/// folder and empty lock file, and the data folder's parent and empty data
-/// folder. Returns what `with_locked_location` expects and the data folder's file
-/// ID, but only if all five were newly created and then passed its checks and
-/// `hold_data`. Nothing is held once this returns.
+/// service with SID `S-1-5-80-` and then `service`: the top folder, the locks'
+/// folder with the empty files of the owner lock and the monitor lock, and the data
+/// folder's parent and empty data folder. Returns which objects these are, but only if
+/// all six were newly created and then passed the checks of `with_locked_location`,
+/// `hold_data` and `with_monitor_lock`. The two locks are taken for that one after the
+/// other. Nothing is held once this returns.
 ///
 /// The caller must be a trusted, elevated installer that has reserved `name`,
-/// with the service stopped and nothing else privileged changing the location. It
-/// must supply `root` as `with_locked_location` requires, and the service's actual
-/// SID. Of all that, only that `root` is a plain folder on a local NTFS disk and
-/// that `name` is a single valid one are checked. That `name` is free does not
-/// show that nothing was ever installed.
+/// with the service stopped, no monitor running and nothing else privileged changing
+/// or using the location. It must supply `root` as `with_locked_location` requires, and
+/// the service's actual SID. Of all that, only that `root` is a plain folder on a local
+/// NTFS disk and that `name` is a single valid one are checked. That `name` is free does
+/// not show that nothing was ever installed.
 ///
 /// `None` gives no reason and can leave a protected location behind, in part or,
 /// if only the final checks fail, complete. It must never lead to adopting,
@@ -84,24 +96,28 @@ pub fn create_location(
     root: BorrowedHandle<'_>,
     name: &str,
     service: &[u32; 5],
-) -> Option<(ExpectedLocation, u64)> {
-    let (expected, data_id) = create_all(root, name, service)?;
-    // Opens all five again by name, now that the handles that made them are
+) -> Option<NewLocation> {
+    let created = create_all(root, name, service)?;
+    let NewLocation {
+        expected,
+        data_id,
+        monitor_id,
+    } = created;
+    // Opens all six again by name, now that the handles that made them are
     // closed. Only the IDs read through those handles are accepted.
-    with_locked_location(root, name, expected, service, |location| {
+    let data = with_locked_location(root, name, expected, service, |location| {
         location.hold_data(DATA, data_id).is_some()
-    })
-    .ok()?
-    .then_some((expected, data_id))
+    });
+    if data != Ok(true) {
+        return None;
+    }
+    with_monitor_lock(root, name, expected, monitor_id, service, |_| ()).ok()?;
+    Some(created)
 }
 
-/// Creates all five objects, each in its held parent, stopping at the first that
+/// Creates all six objects, each in its held parent, stopping at the first that
 /// fails. Every handle is closed before this returns.
-fn create_all(
-    root: BorrowedHandle<'_>,
-    name: &str,
-    service: &[u32; 5],
-) -> Option<(ExpectedLocation, u64)> {
+fn create_all(root: BorrowedHandle<'_>, name: &str, service: &[u32; 5]) -> Option<NewLocation> {
     let _exposed = Exposure::new()?;
     if !permissions::local_disk(root) || !native::ntfs(root) {
         return None;
@@ -116,7 +132,8 @@ fn create_all(
     };
     let (top, location_id) = create_checked(New::Parent, root, name, volume, service)?;
     let (coordination, parent_id) = add(New::LockFolder, &top, COORDINATION)?;
-    let (_lock, file_id) = add(New::LockFile, &coordination, owner_lock::NAME)?;
+    let (_owner, file_id) = add(New::OwnerLock, &coordination, owner_lock::NAME)?;
+    let (_monitor, monitor_id) = add(New::MonitorLock, &coordination, owner_lock::MONITOR_NAME)?;
     let (inventory, inventory_id) = add(New::Parent, &top, INVENTORY)?;
     let (_data, data_id) = add(New::Data, &inventory, DATA)?;
     let expected = ExpectedLocation {
@@ -128,7 +145,11 @@ fn create_all(
         },
         inventory_id,
     };
-    Some((expected, data_id))
+    Some(NewLocation {
+        expected,
+        data_id,
+        monitor_id,
+    })
 }
 
 /// Creates `name` in `parent` and returns it with its file ID, if it is on
@@ -144,15 +165,16 @@ fn create_checked(
     let handle = object.as_handle();
     let found = native::identity(handle).ok()?;
     let id = found.id;
+    let plain_file = || {
+        found.attributes & (FILE_ATTRIBUTE_DIRECTORY.0 | MARKED) == 0
+            && found.volume == volume
+            && ![0, u64::MAX].contains(&id)
+    };
     let matched = match new {
         New::Parent => matches_parent(Role::DataParent, handle, volume, id, service),
         New::LockFolder => matches_parent(Role::LockFolder, handle, volume, id, service),
-        New::LockFile => {
-            found.attributes & (FILE_ATTRIBUTE_DIRECTORY.0 | MARKED) == 0
-                && found.volume == volume
-                && ![0, u64::MAX].contains(&id)
-                && matches_owner_lock(handle, service)
-        }
+        New::OwnerLock => plain_file() && matches_owner_lock(handle, service),
+        New::MonitorLock => plain_file() && matches_monitor_lock(handle),
         New::Data => matches(handle, volume, id, service),
     };
     matched.then_some((object, id))
@@ -163,17 +185,20 @@ fn create_checked(
 enum New {
     /// The top folder or the data folder's parent, which have the same rules.
     Parent,
-    /// The folder that holds the lock file.
+    /// The folder that holds both lock files.
     LockFolder,
-    /// The lock file.
-    LockFile,
+    /// The owner lock's file.
+    OwnerLock,
+    /// The monitor lock's file.
+    MonitorLock,
     /// The data folder.
     Data,
 }
 
 impl New {
     /// The owner, Administrators, and the protected rules that the checks in the
-    /// parent module require, as text that `service` only adds numbers to.
+    /// parent module require, as text that `service` only adds numbers to. The
+    /// monitor lock's rules do not name the service.
     fn rules(self, service: &[u32; 5]) -> String {
         let [a, b, c, d, e] = service;
         let sid = format!("S-1-5-80-{a}-{b}-{c}-{d}-{e}");
@@ -182,7 +207,8 @@ impl New {
                 format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a0;;;{sid})")
             }
             New::LockFolder => format!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120080;;;{sid})"),
-            New::LockFile => format!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120081;;;{sid})"),
+            New::OwnerLock => format!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120081;;;{sid})"),
+            New::MonitorLock => "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)".to_string(),
             New::Data => format!(
                 "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x120082;;;{sid})\
                  (A;OIIO;0x13019f;;;{sid})(A;OIIO;0x100000;;;OW)"
@@ -227,11 +253,11 @@ fn create(
     // stays under its name while open.
     let right = match new {
         New::Parent | New::LockFolder => FILE_TRAVERSE,
-        New::LockFile => FILE_READ_DATA,
+        New::OwnerLock | New::MonitorLock => FILE_READ_DATA,
         New::Data => FILE_ADD_FILE,
     };
     let (share, options) = match new {
-        New::LockFile => (
+        New::OwnerLock | New::MonitorLock => (
             FILE_SHARE_MODE(0),
             FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
         ),
@@ -338,7 +364,7 @@ mod tests {
     use crate::{
         native::{Identity, Open},
         writer_directory::{
-            fits, read_descriptor, role_fits,
+            fits, monitor_fits, read_descriptor, role_fits,
             tests::{Fixture, NAME, OTHER, SERVICE, converted},
         },
     };
@@ -347,7 +373,13 @@ mod tests {
         ERROR_SHARING_VIOLATION, STATUS_FILE_IS_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
     };
 
-    const ALL: [New; 4] = [New::Parent, New::LockFolder, New::LockFile, New::Data];
+    const ALL: [New; 5] = [
+        New::Parent,
+        New::LockFolder,
+        New::OwnerLock,
+        New::MonitorLock,
+        New::Data,
+    ];
 
     /// The descriptor for `new` laid out as Windows reports that of an open
     /// folder or file, owner first, and its size in bytes.
@@ -367,7 +399,8 @@ mod tests {
                 let accepted = match new {
                     New::Parent => role(Role::DataParent),
                     New::LockFolder => role(Role::LockFolder),
-                    New::LockFile => role(Role::LockFile),
+                    New::OwnerLock => role(Role::LockFile),
+                    New::MonitorLock => monitor_fits(bytes, units[..].try_into().unwrap()),
                     New::Data => {
                         let folder = FILE_ATTRIBUTE_DIRECTORY.0;
                         fits(folder, bytes, units[..].try_into().unwrap(), &service)
@@ -392,7 +425,7 @@ mod tests {
     /// Tries to create each object as `name`, then an inventory file, which must be
     /// refused as a lock file is, and a whole location. Returns why the objects were
     /// refused.
-    fn refusals(fixture: &Fixture, name: &str) -> [Option<NTSTATUS>; 4] {
+    fn refusals(fixture: &Fixture, name: &str) -> [Option<NTSTATUS>; 5] {
         let parent = fixture.parent.as_handle();
         let refused = ALL.map(|new| create(new, parent, name, &SERVICE).err());
         assert_eq!(create_file(parent, name).err(), refused[2], "{name}");
@@ -414,7 +447,7 @@ mod tests {
             fs::write(&kept, b"kept").unwrap();
             let before = state(&fixture);
             let taken = ALL.map(|new| match new {
-                New::LockFile if folder => Some(STATUS_FILE_IS_A_DIRECTORY),
+                New::OwnerLock | New::MonitorLock if folder => Some(STATUS_FILE_IS_A_DIRECTORY),
                 _ => Some(STATUS_OBJECT_NAME_COLLISION),
             });
             assert_eq!(refusals(&fixture, NAME), taken, "folder: {folder}");
@@ -464,7 +497,7 @@ mod tests {
         fs::create_dir(fixture.path(NAME).join(OTHER)).unwrap();
         for inside in [OTHER, NAME] {
             let nested = format!("{NAME}\\{inside}");
-            let invalid = [Some(STATUS_OBJECT_NAME_INVALID); 4];
+            let invalid = [Some(STATUS_OBJECT_NAME_INVALID); 5];
             assert_eq!(refusals(&fixture, &nested), invalid, "{nested}");
         }
         assert_eq!(fs::read_dir(fixture.path(NAME)).unwrap().count(), 1);
