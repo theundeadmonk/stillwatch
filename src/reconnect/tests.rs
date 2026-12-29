@@ -5,7 +5,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows::Win32::{
+    Foundation::ERROR_ACCESS_DENIED,
+    System::Diagnostics::Etw::{
+        EVENT_TRACE_FILE_MODE_SEQUENTIAL, EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN,
+    },
+};
 
 const ID: GUID = GUID::from_u128(0x7d1c_0a52_93be_4c06_8f5a_21e4_b6d0_3978);
 const OTHER: GUID = GUID::from_u128(0x7d1c_0a52_93be_4c06_8f5a_21e4_b6d0_3979);
@@ -16,17 +21,28 @@ const INSTALLATION: Installation = Installation {
     name: "Stillwatch Service",
     id: ID,
     clock: 1,
+    // As Windows reported it for a trace created with both flags.
+    mode: 0x0080_0100,
 };
 
-/// The adapter calls up to opening, and then up to processing.
+/// The adapter calls of the first observation, and all up to the warning.
 const BEFORE: [&str; 2] = ["session", "rows"];
 const OPENED: [&str; 6] = ["session", "rows", "now", "open", "session", "rows"];
 
 const SESSION: Session = Session {
-    mode: EVENT_TRACE_REAL_TIME_MODE,
+    mode: INSTALLATION.mode,
     id: ID,
     handle: LOGGER as u64,
 };
+
+/// Modes close to the expected one.
+const WRONG_MODES: [u32; 5] = [
+    EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN,
+    INSTALLATION.mode | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN,
+    EVENT_TRACE_PERSIST_ON_HYBRID_SHUTDOWN,
+    INSTALLATION.mode | EVENT_TRACE_FILE_MODE_SEQUENTIAL,
+];
 
 fn row(instance_flags: u32) -> Row {
     Row {
@@ -57,14 +73,8 @@ fn seen() -> Observed {
 fn refused() -> Vec<Observed> {
     let session = |session| (Some(session), Some(vec![row(0)]));
     let rows = |rows| (Some(SESSION), Some(rows));
-    vec![
+    let mut refused = vec![
         (None, Some(vec![row(0)])),
-        session(Session { mode: 0, ..SESSION }),
-        // Real-time mode combined with another one.
-        session(Session {
-            mode: EVENT_TRACE_REAL_TIME_MODE | 1,
-            ..SESSION
-        }),
         session(Session {
             id: OTHER,
             ..SESSION
@@ -91,7 +101,9 @@ fn refused() -> Vec<Observed> {
         rows(vec![row(0), changed(|row| row.MatchAllKeyword = 0x10)]),
         // One more than the count can hold.
         rows(vec![row(0); 0x1_0000]),
-    ]
+    ];
+    refused.extend(WRONG_MODES.map(|mode| session(Session { mode, ..SESSION })));
+    refused
 }
 
 /// How processing gets its cancellation, if at all.
@@ -288,9 +300,13 @@ fn does_nothing_without_a_guard() {
 
 #[test]
 fn refuses_an_unusable_installation() {
-    for installation in [
+    let mut installations = vec![
         Installation {
             name: "",
+            ..INSTALLATION
+        },
+        Installation {
+            name: "Stillwatch\0Service",
             ..INSTALLATION
         },
         // Trace names ignore case.
@@ -315,7 +331,12 @@ fn refuses_an_unusable_installation() {
             clock: 3,
             ..INSTALLATION
         },
-    ] {
+    ];
+    installations.extend(WRONG_MODES.map(|mode| Installation {
+        mode,
+        ..INSTALLATION
+    }));
+    for installation in installations {
         let attempt = attempt(|_| ());
         assert_eq!(
             attempt.run(Some(()), installation),
@@ -430,22 +451,47 @@ fn reports_a_refused_consumer_that_did_not_close() {
 fn cancelling_before_processing_never_processes() {
     let early = attempt(|_| ());
     early.cancel();
-    assert_refused(&early, Refusal::Cancelled, &BEFORE);
-    // During the first observation.
-    for call in 0..2 {
+    assert_refused(&early, Refusal::Cancelled, &OPENED[..3]);
+    // During the first observation or while sampling the cutoff.
+    for call in 0..3 {
         let attempt = attempt(|fake| fake.stop = Stop::At(call));
-        assert_refused(&attempt, Refusal::Cancelled, &BEFORE);
+        assert_refused(&attempt, Refusal::Cancelled, &OPENED[..3]);
     }
-    // While sampling the cutoff or opening, before there is a consumer to
-    // close. The run then closes it.
-    for call in 2..4 {
-        let attempt = attempt(|fake| fake.stop = Stop::At(call));
-        assert_refused(&attempt, Refusal::Cancelled, &closed_after(&OPENED));
-    }
+    // While opening, before there is a consumer to close. The run then closes
+    // it.
+    let opening = attempt(|fake| fake.stop = Stop::At(3));
+    assert_refused(&opening, Refusal::Cancelled, &closed_after(&OPENED));
     // During the second observation, which closes the consumer at once.
     let attempt = attempt(|fake| fake.stop = Stop::At(4));
     let calls = [&OPENED[..5], &["close", "closed", "rows"]].concat();
     assert_refused(&attempt, Refusal::Cancelled, &calls);
+}
+
+#[test]
+fn cancelling_during_the_warning_never_processes() {
+    for close in [ERROR_SUCCESS, ERROR_CTX_CLOSE_PENDING, ERROR_INVALID_HANDLE] {
+        let attempt = attempt(|fake| {
+            fake.close = close;
+            fake.stop = Stop::At(6);
+        });
+        let outcome = run(&attempt);
+        // Pending is not enough here either.
+        let end = if close == ERROR_SUCCESS {
+            End::Requested
+        } else {
+            End::Unavailable {
+                process: None,
+                close,
+            }
+        };
+        assert_eq!(outcome, Outcome::Admitted(end));
+        assert_eq!(outcome.warning(), ADMITTED);
+        assert!(!attempt.accepts_launch(i64::MAX));
+        attempt.cancel();
+        let log = attempt.adapter.log.lock().unwrap();
+        let end = ["warn", "close", "closed", "released"];
+        assert_eq!(*log, [&OPENED[..], &end].concat());
+    }
 }
 
 #[test]
@@ -483,7 +529,7 @@ fn an_unrequested_end_is_unavailable_even_if_successful() {
         assert_eq!(
             outcome,
             Outcome::Admitted(End::Unavailable {
-                process,
+                process: Some(process),
                 close: ERROR_SUCCESS
             })
         );
@@ -516,7 +562,10 @@ fn a_requested_end_with_an_error_is_unavailable() {
         });
         assert_eq!(
             run(&attempt),
-            Outcome::Admitted(End::Unavailable { process, close })
+            Outcome::Admitted(End::Unavailable {
+                process: Some(process),
+                close
+            })
         );
     }
 }
@@ -566,6 +615,7 @@ fn only_an_admission_mentions_cleanup() {
     }
     assert!(!UNAVAILABLE.contains("trace"));
     assert!(ADMITTED.starts_with("Some saves may be missing. The trace may remain"));
+    assert!(ADMITTED.contains("Fast Startup is not a restart and may leave it recording."));
     assert!(ADMITTED.contains("only after independently confirming"));
     assert!(ADMITTED.ends_with("If in doubt, leave it."));
 }

@@ -10,6 +10,8 @@
 //!   the startup warning lock. Every cooperating version and all maintenance
 //!   must respect it.
 //! - A trusted [`Installation`].
+//! - A process that opens no other ETW consumer during the whole attempt, so
+//!   that its closed handle cannot come to mean another one.
 //!
 //! Windows opens a trace by name. The checks around that cannot exclude an
 //! identical replacement, another privileged controller, a filter or a change
@@ -26,7 +28,8 @@ use windows::{
             WIN32_ERROR,
         },
         System::Diagnostics::Etw::{
-            EVENT_TRACE_REAL_TIME_MODE, TRACE_ENABLE_INFO, TRACE_LEVEL_INFORMATION,
+            EVENT_TRACE_PERSIST_ON_HYBRID_SHUTDOWN, EVENT_TRACE_REAL_TIME_MODE, TRACE_ENABLE_INFO,
+            TRACE_LEVEL_INFORMATION,
         },
     },
     core::GUID,
@@ -37,6 +40,10 @@ use windows::{
 /// `TRACE_LOGFILE_HEADER.ReservedFlags`.
 const QPC: u32 = 1;
 
+/// The only accepted `LogFileMode`. A creator must request both flags, as
+/// Windows otherwise chooses what a hybrid shutdown does to the trace.
+const MODE: u32 = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_PERSIST_ON_HYBRID_SHUTDOWN;
+
 /// The console's own trace, which is never reconnected to.
 const CONSOLE: &str = "Stillwatch";
 
@@ -45,6 +52,8 @@ const UNCONFIRMED: &str = "Monitoring is unavailable because its trace could not
                            Leave any existing trace alone.";
 const ADMITTED: &str = "Some saves may be missing. The trace may remain, and Windows may buffer \
                         its events to disk until it is cleaned up manually or Windows restarts. \
+                        Shutting down with Fast Startup is not a restart and may leave it \
+                        recording. \
                         Clean it up only after independently confirming that it belongs to this \
                         installation and that no monitor remains. If in doubt, leave it.";
 
@@ -57,6 +66,8 @@ pub struct Installation<'a> {
     pub id: GUID,
     /// The clock its creator explicitly set.
     pub clock: u32,
+    /// All of the `LogFileMode` its creator explicitly set.
+    pub mode: u32,
 }
 
 /// What Windows says about the trace that has the name now.
@@ -96,7 +107,8 @@ pub trait Adapter {
     /// Opens a real-time consumer with raw timestamps by this name. It must
     /// leave nothing open when it returns `None`.
     fn open(&self, name: &str) -> Option<Opened>;
-    /// Passes on the warning due before processing.
+    /// Passes on the warning due before processing. Nothing is processed if
+    /// the attempt is cancelled by the time this returns.
     fn warn(&self, warning: &'static str);
     /// Processes events until `ProcessTrace` returns, and returns its status.
     /// The callback must ask [`Attempt::accepts_launch`] before it decodes
@@ -135,11 +147,15 @@ pub enum Refusal {
 /// How an admitted attempt ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    /// Cancelled, processed and closed as expected.
+    /// A cancellation was seen once processing had returned or was skipped,
+    /// and everything closed as expected. If it came just as processing ended
+    /// by itself, this does not say which of them ended it.
     Requested,
-    /// It ended by itself, even if successfully, or did not end cleanly.
+    /// It ended with no cancellation seen by then, even if successfully, or
+    /// did not end cleanly.
     Unavailable {
-        process: WIN32_ERROR,
+        /// `None` if a cancellation during the warning left it unprocessed.
+        process: Option<WIN32_ERROR>,
         close: WIN32_ERROR,
     },
 }
@@ -150,7 +166,8 @@ pub enum Outcome {
     Unavailable,
     /// The guard was held, but the trace was not admitted. Leave it alone.
     Unconfirmed(Refusal),
-    /// The trace was read. Saves may be missing however that ended.
+    /// The trace was admitted, and read unless cancelled during the warning.
+    /// Saves may be missing however that ended.
     Admitted(End),
 }
 
@@ -179,7 +196,7 @@ struct Evidence {
 impl Evidence {
     /// Accepts only the expected session and settings, without a conflict.
     fn new(session: Session, id: GUID, rows: &[Row]) -> Option<Self> {
-        if session.mode != EVENT_TRACE_REAL_TIME_MODE || session.id != id || session.handle == 0 {
+        if session.mode != MODE || session.id != id || session.handle == 0 {
             return None;
         }
         let mut evidence = Self {
@@ -301,19 +318,26 @@ impl<A: Adapter> Attempt<A> {
             }
         };
         self.adapter.warn(ADMITTED);
-        self.cutoff.store(cutoff, SeqCst);
-        let process = self.adapter.process(consumer);
-        // Read before closing: a later request did not cause this end.
+        let process = (!self.cancelled.load(SeqCst)).then(|| {
+            self.cutoff.store(cutoff, SeqCst);
+            self.adapter.process(consumer)
+        });
+        // Only a request seen here counts, not one after this boundary. One
+        // concurrent with the actual end may fall on either side.
         let requested = self.cancelled.load(SeqCst);
         let close = self.close().unwrap_or(ERROR_INVALID_HANDLE);
-        // A close during processing is pending until ProcessTrace returns,
-        // which it has. It returns an invalid handle if closed just before.
         let clean = requested
-            && matches!(close, ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING)
-            && matches!(
-                process,
-                ERROR_SUCCESS | ERROR_CANCELLED | ERROR_INVALID_HANDLE
-            );
+            && match process {
+                // A close during processing is pending until ProcessTrace
+                // returns, which it has. It returns an invalid handle if
+                // closed just before.
+                Some(ERROR_SUCCESS | ERROR_CANCELLED | ERROR_INVALID_HANDLE) => {
+                    matches!(close, ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING)
+                }
+                Some(_) => false,
+                // Nothing was processed that could complete a pending close.
+                None => close == ERROR_SUCCESS,
+            };
         Outcome::Admitted(if clean {
             End::Requested
         } else {
@@ -324,23 +348,31 @@ impl<A: Adapter> Attempt<A> {
     /// Opens the consumer between two matching observations. Returns it with
     /// the cutoff, or leaves closing it to `run`.
     fn admit(&self, installation: Installation) -> Result<(u64, i64), Refusal> {
-        let Installation { name, id, clock } = installation;
+        let Installation {
+            name,
+            id,
+            clock,
+            mode,
+        } = installation;
+        // Windows would read a name only up to a NUL.
         if name.is_empty()
+            || name.contains('\0')
             || name.eq_ignore_ascii_case(CONSOLE)
             || id == GUID::zeroed()
             || clock != QPC
+            || mode != MODE
         {
             return Err(Refusal::Installation);
         }
         let before = self.observe(name, id).ok_or(Refusal::Before)?;
-        if self.cancelled.load(SeqCst) {
-            return Err(Refusal::Cancelled);
-        }
         let cutoff = self
             .adapter
             .now()
             .filter(|now| *now > 0)
             .ok_or(Refusal::Cutoff)?;
+        if self.cancelled.load(SeqCst) {
+            return Err(Refusal::Cancelled);
+        }
         let opened = self.adapter.open(name).ok_or(Refusal::Open)?;
         // Published before the check below, so a cancellation either finds
         // the consumer or is seen there.
