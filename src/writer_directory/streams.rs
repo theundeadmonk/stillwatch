@@ -244,9 +244,11 @@ impl PreparedStreams {
     /// complete.
     ///
     /// This tells what is known now. After a later loss, the monitor must not send
-    /// `End` in this attempt, and must pass `true` to the next start. If it ends before
-    /// an attempt begun with what it knows is committed, only a `StartupMark` that is
-    /// still set tells the next run that there may be a gap.
+    /// `End` in this attempt, and must pass `true` to the next start. The database warns
+    /// by itself of an attempt that began and did not finish, also after a `StartupMark`
+    /// was cleared, and of any gap that an earlier attempt was told of. If the monitor
+    /// ends before the database tells of a gap in either way, only a `StartupMark` that
+    /// is still set can tell the next run.
     ///
     /// Pass exactly these three to `StartServiceW`, without the service's name: Windows
     /// put that before them for the service measured, which had its own process. Keep

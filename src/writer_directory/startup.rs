@@ -102,8 +102,8 @@ impl<'k> StartupMark<'k> {
 
     /// Tries once to set the flag back to 0, and returns whether that worked. If not,
     /// the caller must warn and not try again: the next run may then report a gap that
-    /// the database already tells of. Without an `armed` mark, nothing is written and
-    /// this is false.
+    /// the database already tells of, or one that never was, even after a clean finish.
+    /// Without an `armed` mark, nothing is written and this is false.
     ///
     /// Save `known_gap` for the rest of the run before calling this.
     ///
@@ -115,8 +115,11 @@ impl<'k> StartupMark<'k> {
     ///   ended. It does not show that the row was saved. If anything is lost that the
     ///   attempt was not told of, before or after this call, the monitor must never send
     ///   `End` in it. It then stays pending, which tells the next run.
-    /// - A valid `FINISHED` for that attempt. Monitoring must have stopped before its
-    ///   `End` was sent, with no such loss, and must not go on in this run.
+    /// - A valid `FINISHED` for that attempt, whose `End` was sent with no such loss.
+    ///
+    /// With either proof, monitoring must stop before `End` is sent in that attempt, and
+    /// may resume only in a new run, after its own `arm`. Otherwise a later loss could be
+    /// silent, as the flag is 0 and the attempt has finished.
     ///
     /// A service that runs, a connection, a timeout, the writer's exit, or a reply that
     /// is late, unexpected or from another attempt is no proof. Without proof, drop this
