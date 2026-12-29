@@ -34,7 +34,8 @@
 //! monitor. In this module, the location's lock always means the owner lock, which a
 //! monitor does not take, so that a writer can use the location meanwhile. A monitor
 //! therefore reads the record again only under its own lock. The owner lock alone keeps
-//! no monitor out, so whoever sets up, binds or resets must see to that.
+//! no monitor out, so whoever sets up, binds or resets must see to that. The guard that
+//! `acquire_observation_guard` returns is separate from both locks.
 //!
 //! A record is trusted for where it is and for its key's owner and rules. It does
 //! not show who made it, that it is recent, or that an ID was not reused. It is
@@ -44,8 +45,9 @@
 //! a usable record alone must never decide that the service can be enabled.
 
 use super::{
-    DATA, ExpectedLocation, HeldDirectory, NT, ONE_PART, ROLE_BYTES, ROLE_UNITS, RetiredContents,
-    SIX_PARTS, TWO_PARTS, contents, each_once, matches_data_file,
+    DATA, ExpectedLocation, HeldDirectory, NT, ONE_PART, ObservationGuard, ROLE_BYTES, ROLE_UNITS,
+    RetiredContents, SIX_PARTS, TWO_PARTS, contents, each_once, hold_observation,
+    matches_data_file,
     setup::{self, NewLocation},
     with_locked_location, with_monitor_lock,
 };
@@ -314,11 +316,60 @@ pub fn with_recorded_monitor<R>(
     )
 }
 
-/// Runs the steps of `with_recorded_monitor` in order, stopping at the first that fails.
-/// Unlike in `recheck_in_order`, `hold` takes the monitor lock and nothing of the data.
-/// With the lock held, it must call the check it is given, which reads the record again,
-/// and use the lock only if that returns `true`. Otherwise it returns `None`. Each key is
-/// closed again before the next step, and only ever opened to read.
+/// Tries once to take the observation guard of the storage location `name` in `root` that
+/// was recorded in `parent` for `service`, and returns it. Only an active record is used,
+/// with a file or without. It is only read, as is the location. Neither lock is needed or
+/// looked at, so other processes may hold both.
+///
+/// The key and the record are read again once the folder is held, and must not have
+/// changed, which shows no more than it does for `with_recorded_monitor`. No key of this
+/// function is left open. Nothing keeps the record from changing while the guard is held.
+///
+/// The caller must be the trusted, elevated monitor. `parent`, `root`, `name` and `service`
+/// must be as `with_recorded_monitor` requires, known independently to belong to this very
+/// installation. No setup, binding, reset or other maintenance, and no replacement of the
+/// location, its folders, the key or its record, may overlap with this call or the guard.
+/// None of that is checked.
+///
+/// The guard must be taken before any trace is created or attached to and before trying
+/// the monitor lock. If that lock is refused while the guard is held, what
+/// `StartupMark::refused` describes still applies. The guard must be held until the trace's
+/// consumer is closed and processing has returned, and released before waiting for a
+/// writer's last reply.
+///
+/// Every refusal is `Unavailable`, never `Busy`. It gives no reason and does not show that
+/// another monitor runs: any conflicting handle, or a damaged folder or record, has the
+/// same effect. The caller must then not observe, leave the startup flag alone, not try
+/// again in this run and give no advice to clean up. It must never lead to repairing,
+/// replacing or adopting anything.
+///
+/// Success alone is no reason to monitor, start a writer or change a trace. What
+/// `ObservationGuard` says about its limits applies, above all that another installation
+/// or a moved location may have a separate guard. The calls to Windows can block.
+pub fn acquire_observation_guard<'r>(
+    parent: &Owned<HKEY>,
+    root: BorrowedHandle<'r>,
+    name: &str,
+    service: &[u32; 5],
+) -> Result<ObservationGuard<'r>, Refusal> {
+    monitor_in_order(
+        name,
+        service,
+        |access| read(parent, access, service),
+        |expected, _, unchanged| {
+            let guard = hold_observation(root, name, expected, service)?;
+            Ok(unchanged().then_some(guard))
+        },
+    )
+}
+
+/// Runs the steps of `with_recorded_monitor` or `acquire_observation_guard` in order,
+/// stopping at the first that fails. Unlike in `recheck_in_order`, `hold` takes the monitor
+/// lock, whose file ID it is given, or the observation guard, which ignores that ID, and
+/// nothing of the data. With that held, it must call the check it is given, which reads the
+/// record again, and use or return what it holds only if that returns `true`. Otherwise it
+/// releases it and returns `None`. Each key is closed again before the next step, and only
+/// ever opened to read.
 fn monitor_in_order<K, R>(
     name: &str,
     service: &[u32; 5],
@@ -1259,8 +1310,9 @@ fn key_fits(bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> b
 mod tests {
     use super::*;
     use crate::writer_directory::{
-        Reset, bind_file, check_active_file, check_retired_file, create_inventory_file,
-        install_location, mark_for_reset, observe_retired_file, remove_retired_file,
+        Reset, acquire_observation_guard, bind_file, check_active_file, check_retired_file,
+        create_inventory_file, install_location, mark_for_reset, observe_retired_file,
+        remove_retired_file,
         tests::{Fixture, NAME, OTHER, allow, converted, service_sid, sid},
         with_recorded_location, with_recorded_monitor,
     };
@@ -2424,7 +2476,7 @@ mod tests {
         unsafe { Owned::new(key) }
     }
 
-    /// Calls all ten for real, with a key that exists on every Windows. It is
+    /// Calls all eleven for real, with a key that exists on every Windows. It is
     /// volatile, so Windows would refuse to create a lasting key in it even if
     /// setup went on to try. Creating the file already ends at this process's profile,
     /// which is not that of a service, and the others at the missing key.
@@ -2443,6 +2495,8 @@ mod tests {
         let used = with_recorded_monitor(&parent, root, NAME, &SERVICE, |_| called = true);
         assert_eq!(used, Err(Refusal::Unavailable));
         assert!(!called);
+        let guard = acquire_observation_guard(&parent, root, NAME, &SERVICE);
+        assert_eq!(guard.err(), Some(Refusal::Unavailable));
         for reset in [Reset::Begin, Reset::Confirm] {
             let marked = mark_for_reset(&parent, root, NAME, &SERVICE, reset);
             assert_eq!(marked, Err(Refusal::Unavailable), "{reset:?}");
