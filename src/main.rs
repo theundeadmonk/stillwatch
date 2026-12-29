@@ -35,6 +35,9 @@ mod packages;
 mod pe;
 mod permissions;
 mod processes;
+/// Decides whether to read a trace an earlier monitor left, also test-only.
+#[cfg(test)]
+mod reconnect;
 mod registry;
 mod tree;
 /// Checks the owner and rules of a data folder, its parent, a data file, the
