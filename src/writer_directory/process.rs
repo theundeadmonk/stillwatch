@@ -146,7 +146,6 @@ pub(super) mod tests {
     use super::*;
     use crate::{delivery::worker::tests::PATIENCE, writer_directory::WriterProcess};
     use std::{
-        cell::Cell,
         env,
         io::{self, Read},
         process::{Child, Command, Stdio},
@@ -157,8 +156,16 @@ pub(super) mod tests {
 
     /// A process that always runs, and is neither this one nor a child.
     const SYSTEM: u32 = 4;
-    /// Set only for a child, to the code it must exit with.
+    /// Tells a child the code it must exit with. Anyone may have set it, so alone it
+    /// makes no process a child.
     const CHILD: &str = "STILLWATCH_TEST_WRITER_EXIT_CODE";
+    /// All arguments of a child: the full name of the one test it runs, then a filter
+    /// that matches no test, so that running only that test by hand is not a child.
+    const ARGUMENTS: [&str; 3] = [
+        "--exact",
+        "writer_directory::process::tests::a_child_waits_until_its_input_is_closed",
+        "only-as-a-child-of-the-writer-tests",
+    ];
     /// Neither a test program's own code, 0 or 101, nor that of a running process.
     const EXIT: u32 = 86;
 
@@ -166,11 +173,16 @@ pub(super) mod tests {
     /// input or is gone, then exits with the code that shows that this test ran.
     #[test]
     fn a_child_waits_until_its_input_is_closed() {
-        let Some(code) = env::var(CHILD).ok().and_then(|code| code.parse().ok()) else {
+        if !env::args_os().skip(1).eq(ARGUMENTS) {
+            return;
+        }
+        let given = env::var_os(CHILD).unwrap_or_default();
+        let mut codes = [EXIT, ACTIVE].into_iter();
+        let Some(code) = codes.find(|code| given == *code.to_string()) else {
             return;
         };
         let _ = io::stdin().read(&mut [0]);
-        process::exit(code);
+        process::exit(code as i32);
     }
 
     /// A child that runs until `end`, or until this is dropped.
@@ -186,10 +198,7 @@ pub(super) mod tests {
 
         fn exiting_with(code: u32) -> Self {
             let child = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "writer_directory::process::tests::a_child_waits_until_its_input_is_closed",
-                ])
+                .args(ARGUMENTS)
                 .env(CHILD, code.to_string())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -248,12 +257,12 @@ pub(super) mod tests {
 
     /// Whether `open` succeeds with these answers, and how many it asked for.
     fn asked(image: &[u16], answers: [Option<u32>; 2]) -> (bool, usize) {
-        let count = Cell::new(0);
+        let mut count = 0;
         let opened = WriterProcess::open(image, || {
-            let at = count.replace(count.get() + 1);
-            answers[at]
+            count += 1;
+            answers[count - 1]
         });
-        (opened.is_some(), count.get())
+        (opened.is_some(), count)
     }
 
     #[test]

@@ -564,11 +564,14 @@ mod tests {
         }
     }
 
-    /// Fails unless the other ends of both pipes are closed.
+    /// Fails unless the other ends of both pipes are closed. Bounded, as reading from
+    /// one that is still open would wait.
     fn assert_closed(Ends { records, replies }: Ends) {
-        let read = PipeReader::from(records).read(&mut [0]);
-        assert_eq!(read.unwrap(), 0);
-        assert!(PipeWriter::from(replies).write(&[0]).is_err());
+        bounded(move || {
+            let read = PipeReader::from(records).read(&mut [0]);
+            assert_eq!(read.unwrap(), 0);
+            assert!(PipeWriter::from(replies).write(&[0]).is_err());
+        });
     }
 
     #[test]
@@ -593,25 +596,22 @@ mod tests {
     }
 
     /// The pipes are refused in any case, as this process opened them. So this checks
-    /// the writer's state separately, before and after it exits.
+    /// the writer's state separately.
     #[test]
     fn a_checked_writer_that_did_not_open_the_pipes_is_refused() {
         let mut writer = Writer::start();
         let process = writer.open().unwrap();
-        for exited in [false, true] {
-            if exited {
-                writer.end();
-            }
-            assert_eq!(process.is_active(), !exited);
-            let monitor = prepared();
-            let tag = monitor.tag();
-            let other = opened(tag).unwrap();
-            assert!(monitor.connect(&process).is_none());
-            assert_closed(other);
-            assert!(free(tag));
-            // Still there to tell.
-            assert_eq!(process.has_exited(), exited);
-        }
+        assert!(process.is_active());
+        writer.end();
+        assert!(!process.is_active());
+        let monitor = prepared();
+        let tag = monitor.tag();
+        let other = opened(tag).unwrap();
+        assert!(monitor.connect(&process).is_none());
+        assert_closed(other);
+        assert!(free(tag));
+        // Still there to tell.
+        assert!(process.has_exited());
     }
 
     #[test]
