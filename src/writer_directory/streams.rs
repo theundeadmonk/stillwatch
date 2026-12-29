@@ -236,13 +236,12 @@ impl PreparedStreams {
     ///
     /// `known_gap` is whether the monitor knows or suspects that something it observed
     /// for this same trusted history was not saved, also over failed starts, or whether
-    /// `StartupMark::known_gap` was true for this run, or the run has no such mark, as
-    /// when it was refused the `MonitorLock`. Once that is so, it stays `true` for that
-    /// history for the rest of the monitor's run, as neither a ready service nor a
-    /// connection shows that `session::begin` committed it. A replacement for `retain`
-    /// always gets `true`. A restart of the computer or a slow start is no gap by
-    /// itself. `false` only means that none is reported, not that the history is
-    /// complete.
+    /// `StartupMark::known_gap` was true for this run, as it always is for a mark that is
+    /// `refused` or not `armed`. Once that is so, it stays `true` for that history for the
+    /// rest of the monitor's run, as neither a ready service nor a connection shows that
+    /// `session::begin` committed it. A replacement for `retain` always gets `true`. A
+    /// restart of the computer or a slow start is no gap by itself. `false` only means
+    /// that none is reported, not that the history is complete.
     ///
     /// This tells what is known now. After a later loss, the monitor must not send
     /// `End` in this attempt, and must pass `true` to the next start. The database warns
