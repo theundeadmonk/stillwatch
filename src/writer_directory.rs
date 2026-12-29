@@ -1,11 +1,12 @@
 //! Checking that a data folder, a data file made inside it, the data folder's
-//! parent, the owner lock or the separate folder that holds the lock has the one
-//! owner and set of access rules proposed for it and a future inventory writer,
-//! and holding such a data folder and its parent in place, also together with
-//! the lock in one storage location.
+//! parent, the owner lock, the monitor lock or the separate folder that holds both
+//! locks has the one owner and set of access rules proposed for it, and holding such
+//! a data folder and its parent in place, also together with the owner lock in one
+//! storage location.
 //!
 //! This module is test-only. The binary declares it behind `#[cfg(test)]`. Only
-//! `create_location` creates such folders and the lock file, all new and empty.
+//! `create_location` creates such folders and the owner lock's file, all new and
+//! empty. Nothing creates the monitor lock's file yet.
 //! Only `install_location` calls it and records the result in the registry, where
 //! `with_recorded_location` finds it after a restart of the process, until
 //! `mark_for_reset` retires that record. Only `create_inventory_file` creates the
@@ -22,7 +23,8 @@
 //! knows of a gap, and whose process the monitor must hold as a `WriterProcess`. They
 //! touch no storage. `StartupMark` sets one registry flag, apart from that record, for
 //! a run of the monitor and tells whether an earlier run left it set, so that a run
-//! that ended before a writer began is noticed.
+//! that ended before a writer began is noticed. The monitor must hold its
+//! `MonitorLock` for that.
 //! Nothing calls any of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
@@ -71,7 +73,7 @@ pub use record::{
 pub use startup::StartupMark;
 pub use streams::{PreparedStreams, open_streams, parse_start_arguments};
 
-/// The names of the lock's folder and the data folder's parent in a location.
+/// The names of the locks' folder and the data folder's parent in a location.
 const COORDINATION: &str = "coordination";
 const INVENTORY: &str = "inventory";
 /// The data folder's name in its parent.
@@ -87,6 +89,9 @@ const FILE_UNITS: usize = FILE_BYTES / size_of::<u32>();
 /// Bytes and units in the only descriptor accepted for each `Role`.
 const ROLE_BYTES: usize = 128;
 const ROLE_UNITS: usize = ROLE_BYTES / size_of::<u32>();
+/// Bytes and units in the only descriptor accepted for the monitor lock.
+const MONITOR_BYTES: usize = 88;
+const MONITOR_UNITS: usize = MONITOR_BYTES / size_of::<u32>();
 
 /// The first two units of a SID hold its revision, 1, then how many parts
 /// follow, then its authority in six big-endian bytes. These are the first
@@ -273,8 +278,8 @@ impl Drop for HeldDirectory<'_> {
     fn drop(&mut self) {}
 }
 
-/// Which existing folders and lock file make up one storage location, all on the
-/// volume of its lock.
+/// Which existing folders and owner lock file make up one storage location, all on
+/// the volume of that lock. The monitor lock is not part of this.
 ///
 /// These must come from one trusted source outside the location that says they
 /// belong together. Reading them from the location would make any one match.
@@ -282,14 +287,14 @@ impl Drop for HeldDirectory<'_> {
 pub struct ExpectedLocation {
     /// The file ID of the location's top folder, high part first.
     pub location_id: u64,
-    /// The volume, and the lock's folder and file.
+    /// The volume, and the owner lock's folder and file.
     pub lock: ExpectedLock,
     /// The file ID of the data folder's parent, high part first.
     pub inventory_id: u64,
 }
 
 /// Tries once to hold the existing storage location `name` directly in `root`,
-/// take its lock and hold its data folder's parent, then calls `use_it` with both
+/// take its owner lock and hold its data folder's parent, then calls `use_it` with both
 /// and returns its result. Everything is released before this returns.
 ///
 /// The top folder `name` must have the owner and rules that `HeldParent` requires,
@@ -439,8 +444,8 @@ fn hold_found(
 /// Whether `handle` is the plain folder with file ID `id` on the volume with
 /// serial number `volume`, owned by Administrators, whose protected rules are
 /// exactly those proposed for the data folder of the service with SID
-/// `S-1-5-80-` and then `service`. The data folder's parent and the owner lock's
-/// folder each have other rules.
+/// `S-1-5-80-` and then `service`. The data folder's parent and the locks' folder
+/// each have other rules.
 ///
 /// The caller must supply a synchronous handle with `READ_CONTROL` and
 /// `FILE_READ_ATTRIBUTES` to a folder on a local NTFS disk. It must have opened
@@ -502,8 +507,9 @@ pub fn matches_data_file(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool
 
 /// Whether `handle` is the plain folder with file ID `id` on the volume with
 /// serial number `volume`, owned by Administrators, whose protected rules are
-/// exactly those proposed for the folder that holds nothing but the owner lock
-/// of the service with SID `S-1-5-80-` and then `service`. They grant that
+/// exactly those proposed for the folder meant for nothing but the owner lock of the
+/// service with SID `S-1-5-80-` and then `service`, and the monitor lock. What is
+/// in the folder is not checked. The rules grant that
 /// service only reading the folder's attributes and permissions, and
 /// synchronizing. A data folder has other rules, which `matches` checks.
 ///
@@ -556,6 +562,16 @@ fn matches_parent(
 pub fn matches_owner_lock(handle: BorrowedHandle<'_>, service: &[u32; 5]) -> bool {
     read_descriptor(handle)
         .is_some_and(|(descriptor, bytes)| role_fits(Role::LockFile, bytes, &descriptor, service))
+}
+
+/// Whether `handle` is owned by Administrators and has exactly the protected rules
+/// proposed for the monitor lock: full access for SYSTEM and Administrators, and
+/// nothing for the service or anyone else.
+///
+/// Only the owner and rules are checked. The caller must supply the handle that
+/// holds the lock, just as for `matches_owner_lock`. The call can block.
+pub fn matches_monitor_lock(handle: BorrowedHandle<'_>) -> bool {
+    read_descriptor(handle).is_some_and(|(descriptor, bytes)| monitor_fits(bytes, &descriptor))
 }
 
 /// Reads the owner and rules of `handle`, and the size reported for them in
@@ -674,12 +690,13 @@ fn file_fits(bytes: u32, descriptor: &[u32; FILE_UNITS], service: &[u32; 5]) -> 
 }
 
 /// What is set up with one rule each for SYSTEM, Administrators and the service.
-/// Only the service's rights and what is inherited differ.
+/// Only the service's rights and what is inherited differ. The monitor lock has no
+/// rule for the service, so `monitor_fits` checks it instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
-    /// The folder that holds the lock file.
+    /// The folder that holds the lock files.
     LockFolder,
-    /// The lock file itself.
+    /// The owner lock's file.
     LockFile,
     /// The folder that holds the data folder.
     DataParent,
@@ -703,9 +720,9 @@ fn parent_fits(
 /// Whether the descriptor, reported as `bytes` long, is that of `role` set up
 /// for `service`.
 fn role_fits(role: Role, bytes: u32, descriptor: &[u32; ROLE_UNITS], service: &[u32; 5]) -> bool {
-    // The service may read attributes and permissions, and synchronize. The lock
-    // file also lets its data be read, with the bit that would allow listing on a
-    // folder. The data folder's parent also lets the service pass through it.
+    // The service may read attributes and permissions, and synchronize. The owner
+    // lock's file also lets its data be read, with the bit that would allow listing
+    // on a folder. The data folder's parent also lets the service pass through it.
     //
     // Only that parent has its rules for SYSTEM and Administrators inherited, by
     // everything, so that something made in it by mistake would have them. The
@@ -757,6 +774,37 @@ fn three_rules(
     descriptor
         .strip_prefix(&header)
         .is_some_and(|rules| each_once(rules, &mut expected))
+}
+
+/// Whether the descriptor, reported as `bytes` long, is that of the monitor lock.
+fn monitor_fits(bytes: u32, descriptor: &[u32; MONITOR_UNITS]) -> bool {
+    let header = [
+        // Revision 1 and control 0x9004: self-relative, with a protected DACL.
+        0x9004_0001,
+        // Offsets of the owner, group, SACL and DACL. Never followed.
+        20,
+        0,
+        0,
+        36,
+        // The owner, BUILTIN\Administrators.
+        TWO_PARTS,
+        NT,
+        32,
+        544,
+        // The DACL: revision 2, 52 bytes and 2 rules.
+        0x0034_0002,
+        2,
+    ];
+    // Laid out as a data folder's, without flags.
+    let mut expected: [&[u32]; 2] = [
+        // SYSTEM and Administrators: full access.
+        &[0x0014_0000, 0x001F_01FF, ONE_PART, NT, 18],
+        &[0x0018_0000, 0x001F_01FF, TWO_PARTS, NT, 32, 544],
+    ];
+    bytes as usize == MONITOR_BYTES
+        && descriptor
+            .strip_prefix(&header)
+            .is_some_and(|rules| each_once(rules, &mut expected))
 }
 
 /// Whether `rules` are exactly the `expected` ones, in any order. All of them
@@ -1605,6 +1653,78 @@ mod tests {
                     "{role:?} {bytes} bytes"
                 );
             }
+        }
+    }
+
+    /// The rules proposed for the monitor lock: SYSTEM, Administrators.
+    fn monitor_rules() -> [Vec<u8>; 2] {
+        [
+            allow(0, FILE_ALL_ACCESS.0, &sid(5, &[18])),
+            allow(0, FILE_ALL_ACCESS.0, &sid(5, &[32, 544])),
+        ]
+    }
+
+    /// The monitor lock's descriptor holding `rules`, as `encode` returns it.
+    fn monitor_descriptor(rules: &[Vec<u8>]) -> ([u32; MONITOR_UNITS], u32) {
+        encode(0x9004, &sid(5, &[32, 544]), rules)
+    }
+
+    #[test]
+    fn accepts_the_monitor_lock_as_measured_and_with_its_rules_reordered() {
+        // Windows makes the same owner and rules from the text used to measure them.
+        let (control, owner, dacl) = converted("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+        let units = [&[control, 20, 0, 0, 36], &owner[..], &dacl].concat();
+        let [system, administrators] = monitor_rules();
+        let measured = monitor_descriptor(&[system.clone(), administrators.clone()]);
+        assert_eq!((&measured.0[..], measured.1), (&units[..], 88));
+        let reordered = monitor_descriptor(&[administrators, system]);
+        for (units, bytes) in [measured, reordered] {
+            assert!(monitor_fits(bytes, &units));
+        }
+    }
+
+    /// Covers the protection, the owner, and every right and flag of both rules.
+    #[test]
+    fn every_bit_and_the_size_of_the_monitor_lock_descriptor_count() {
+        let (units, bytes) = monitor_descriptor(&monitor_rules());
+        for bit in 0..MONITOR_BYTES * 8 {
+            let mut changed = units;
+            changed[bit / 32] ^= 1 << (bit % 32);
+            assert!(!monitor_fits(bytes, &changed), "bit {bit}");
+        }
+        for bytes in [0, 84, 87, 89, 92, 128, u32::MAX] {
+            assert!(!monitor_fits(bytes, &units), "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn the_monitor_lock_needs_both_rules_and_allows_no_other() {
+        let [system, administrators] = monitor_rules();
+        let service = allow(0, role_rights(Role::LockFile).0, &service_sid(SERVICE));
+        let (complete, size) = monitor_descriptor(&monitor_rules());
+        for rules in [
+            vec![],
+            vec![system.clone()],
+            vec![administrators.clone()],
+            vec![system.clone(); 2],
+            vec![administrators.clone(); 2],
+            vec![system.clone(), service.clone()],
+        ] {
+            let (mut units, bytes) = monitor_descriptor(&rules);
+            assert!(!monitor_fits(bytes, &units), "{rules:?}");
+            // Nor if the header and size are those of the complete descriptor.
+            units[..11].copy_from_slice(&complete[..11]);
+            assert!(!monitor_fits(size, &units), "{rules:?}");
+        }
+        // A third rule, wherever it is, even if the header leaves it out.
+        for place in 0..3 {
+            let mut rules = monitor_rules().to_vec();
+            rules.insert(place, service.clone());
+            let (mut units, bytes) = monitor_descriptor(&rules);
+            assert_eq!(bytes, 128);
+            assert!(!monitor_fits(bytes, &units), "{place}");
+            units[..11].copy_from_slice(&complete[..11]);
+            assert!(!monitor_fits(bytes, &units), "{place}");
         }
     }
 }

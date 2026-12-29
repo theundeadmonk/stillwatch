@@ -103,7 +103,8 @@ pub enum Open {
     /// As `DataAndPermissions`, but asks to share the data with no one. If this
     /// user may only read the file, Windows can still let others open it who
     /// share reading. Other streams, attributes and links are not covered. Only
-    /// for the test-only owner lock and for checking a closed data file.
+    /// for the test-only owner and monitor locks and for checking a closed data
+    /// file.
     #[cfg(test)]
     UnsharedData,
     /// As `UnsharedData`, also allowed to delete the file, which opening it does not

@@ -7,12 +7,18 @@
 //! flag only says that an earlier run did not get to clear it. That run may have missed
 //! nothing, and which observations are missing, if any, is not known.
 //!
+//! Only a monitor that holds the `MonitorLock` can use the flag. Otherwise one that is
+//! still finishing could clear it after the next one had set it. A monitor that was
+//! refused the lock must leave the flag alone, and take a gap as known for its whole
+//! run and warn of it by its own means.
+//!
 //! The flag is the value `Armed`, a `REG_DWORD` of 0 or 1. It must exist already.
 //! Nothing here creates, repairs or removes it, or changes any other value of the key.
 //! It decides nothing but that warning: it is no permission to use, retry, recover,
 //! reset or delete anything. It is not flushed, so nothing is promised after a power
 //! loss or a crash of Windows.
 
+use crate::owner_lock::MonitorLock;
 use windows::{
     Win32::{
         Foundation::ERROR_SUCCESS,
@@ -24,7 +30,9 @@ use windows::{
 /// The key's only value that is used.
 const VALUE: PCWSTR = w!("Armed");
 
-/// The flag of one trusted history, for one run of the monitor.
+/// The flag of one trusted history, for one run of the monitor. As long as this may
+/// still be used, the `MonitorLock` it was armed with cannot be released by dropping
+/// it, nor used for another mark.
 ///
 /// Dropping this changes nothing: a flag that was set stays set for the next run.
 #[must_use = "the run must use its known gap, and warn if it is not armed"]
@@ -37,7 +45,8 @@ pub struct StartupMark<'k> {
 impl<'k> StartupMark<'k> {
     /// Reads the flag in `key` once and then sets it, also if it was set already. A
     /// missing, unreadable or unexpected flag is left as it is. Pass `None` if there is
-    /// no key to use.
+    /// no key to use. Without a lock, this cannot be called: see `MonitorLock::acquire`
+    /// for what the run must do then.
     ///
     /// Call this once per run, before monitoring starts, and not again for another
     /// writer. If the result is not `armed`, the caller must warn about that by its own
@@ -51,19 +60,21 @@ impl<'k> StartupMark<'k> {
     /// and that it belongs to this history. The installer must have written the 0, once,
     /// for a history that it knew to be new.
     ///
-    /// The borrow only keeps this one handle from being used elsewhere. From before this
-    /// call until after the last possible `clear_after_begin`, the caller must also be
-    /// the only one to use the flag through any handle or process, and neither the key
-    /// nor the history may be reset or replaced. None of all that is checked.
+    /// `_lock` must be the lock for this same history, taken before this run touched the
+    /// flag or started monitoring. It is borrowed until after the last possible
+    /// `clear_after_begin`, but the caller must keep it for the whole run, also once this
+    /// mark is gone. It keeps out only monitors that take it too. Nobody else may use the
+    /// flag meanwhile through any handle or process, and neither the key nor the history
+    /// may be reset or replaced. None of all that is checked.
     ///
     /// The calls to Windows can block, here and in `clear_after_begin`, so neither
     /// belongs where events are handled or under a lock of the streams.
-    pub fn arm(key: Option<&'k mut Owned<HKEY>>) -> Self {
+    pub fn arm(_lock: &'k mut MonitorLock<'_>, key: Option<&'k mut Owned<HKEY>>) -> Self {
         Self::arm_in_order(key, read, set)
     }
 
-    /// Does what `arm` does with the given steps. Nothing is set unless `read` gives
-    /// what the flag was.
+    /// Does what `arm` does with the given steps, but does not ask for the lock, so only
+    /// `arm` and tests may call it. Nothing is set unless `read` gives what the flag was.
     fn arm_in_order(
         key: Option<&'k mut Owned<HKEY>>,
         read: impl FnOnce(&Owned<HKEY>) -> Option<bool>,
@@ -288,7 +299,8 @@ mod tests {
         let mut key = no_key();
         assert!(read(&key).is_none() && !set(&key, true));
         for key in [None, Some(&mut key)] {
-            let mark = StartupMark::arm(key);
+            // As `arm` does, which needs a lock that only an administrator could set up.
+            let mark = StartupMark::arm_in_order(key, read, set);
             assert_eq!((mark.armed(), mark.known_gap()), (false, true));
             assert!(!mark.clear_after_begin());
         }
