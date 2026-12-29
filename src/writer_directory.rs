@@ -11,8 +11,8 @@
 //! `mark_for_reset` retires that record. From the same record, `with_recorded_monitor`
 //! takes the monitor lock, also while a writer holds the location, and
 //! `acquire_observation_guard` returns an `ObservationGuard`, also while both locks are
-//! held. Only
-//! `create_inventory_file` creates the inventory file, new and empty, and returns its
+//! held. To retire the record, `mark_for_reset` takes that guard and both locks itself.
+//! Only `create_inventory_file` creates the inventory file, new and empty, and returns its
 //! ID. Only
 //! `create_and_send_inventory_file` calls it and sends that ID to the installer's
 //! `FileIdReceiver`. The installer must then pass it to `bind_file`, which alone adds
@@ -282,8 +282,8 @@ impl Drop for HeldDirectory<'_> {
 }
 
 /// Which existing folders and owner lock file make up one storage location, all on
-/// the volume of that lock. The monitor lock is not part of this, as those who use the
-/// location neither need nor check it.
+/// the volume of that lock. The monitor lock is not part of this, as a writer neither
+/// needs nor checks it.
 ///
 /// These must come from one trusted source outside the location that says they
 /// belong together. Reading them from the location would make any one match.
@@ -366,8 +366,9 @@ pub fn with_locked_location<R>(
 /// The top folder is held and the locks' folder opened as `with_locked_location` does,
 /// with the same demands on the caller and the same limits. The owner lock and the data
 /// folder's parent are neither needed nor looked at, so another process may hold them
-/// meanwhile. Nothing is created, listed, changed or repaired. What
-/// `MonitorLock::acquire` demands applies here too.
+/// meanwhile, or `use_it` may take them, as when a reset begins. Nothing is created,
+/// listed, changed or repaired. What `MonitorLock::acquire` demands applies here too,
+/// for each caller according to why it takes the lock.
 ///
 /// `Busy` comes only from opening the monitor lock's file. `Unavailable` is anything
 /// else.
@@ -390,7 +391,8 @@ fn with_monitor_lock<R>(
     Ok(use_it(&mut lock))
 }
 
-/// The only one of its kind for one locks' folder, taken by a monitor to observe alone.
+/// The only one of its kind for one locks' folder, taken by a monitor to observe alone, or
+/// by `mark_for_reset` to begin a reset while no such monitor observes.
 ///
 /// While this is held, taking another for the same folder is refused, as is an ordinary
 /// rename of that folder, as measured on a local NTFS disk. Neither lock in the folder is
@@ -401,11 +403,13 @@ fn with_monitor_lock<R>(
 /// a location that was moved, copied or made again elsewhere, may have its own folder and
 /// so its own guard, and both could then be held at once. It excludes only processes that
 /// ask for it too: not older versions, the console, or an administrator who interferes.
-/// Maintenance does not ask for it yet, so it must keep monitors out in another way.
+/// Of all maintenance, only beginning a reset asks for it, before both locks. Setup,
+/// binding a file and all that needs a retired record do not. Each of these, beginning a
+/// reset included, must still keep monitors out in another way.
 ///
 /// It is no permission to monitor, to start a writer or to start, change or stop a trace,
 /// and does not show that no trace or other reader exists.
-#[must_use = "another monitor may observe once this is dropped"]
+#[must_use = "a monitor may observe, or a reset begin, once this is dropped"]
 pub struct ObservationGuard<'r> {
     // Dropped in this order.
     _coordination: OwnedHandle,

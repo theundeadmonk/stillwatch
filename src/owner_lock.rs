@@ -5,14 +5,16 @@
 //!
 //! `OwnerLock` is for whoever uses the inventory, such as its writer. `MonitorLock`
 //! is for the monitor, which holds it while that writer holds the other. Each is a
-//! file of its own, and holding one says nothing about the other.
+//! file of its own, and holding one says nothing about the other. Only beginning a
+//! reset, as `mark_for_reset` does with `Begin`, takes both, the monitor lock first, to
+//! keep out whoever takes either.
 //!
 //! The locks have a folder of their own on a local NTFS disk, separate from the
 //! replaceable data. Which folder it is, its owner and its rules are checked
 //! before a file is opened, but not where the folder is. The caller must know
 //! from elsewhere which folder and file these are and which service they are
 //! for, and must check separately that it runs as that service, or as the trusted,
-//! elevated monitor: the rules do not show who is asking.
+//! elevated monitor or maintenance process: the rules do not show who is asking.
 //!
 //! The folder and the file are told apart from others by their volume's serial
 //! number and their 64-bit file IDs, which is enough on NTFS but not on every
@@ -158,10 +160,11 @@ impl Drop for OwnerLock<'_> {
 }
 
 /// The held monitor lock, which `StartupMark::arm` requires, so that monitors that
-/// overlap do not clear each other's warning. Dropping it, or the end of the process,
-/// releases it.
+/// overlap do not clear each other's warning. Beginning a reset takes it too, only so
+/// that no such monitor may still clear its warning meanwhile. Dropping it, or the end of
+/// the process, releases it.
 ///
-/// It only excludes monitors that take it for the same history. It is not the owner
+/// It only excludes those that take it for the same history. It is not the owner
 /// lock and keeps no writer out. Getting it does not show that no other monitor or
 /// writer is running, or how an earlier one ended.
 #[must_use = "the lock is released when this is dropped"]
@@ -179,15 +182,25 @@ impl<'p> MonitorLock<'p> {
     /// may be allowed to open. `with_recorded_monitor` opens `parent` and takes
     /// `expected` from an installation's record.
     ///
-    /// The caller must be the trusted, elevated monitor. It must take this once per
-    /// run, before it touches the flag of `StartupMark` or starts monitoring, and
-    /// keep it for the whole run. That includes the time after monitoring has
-    /// stopped in which it may still clear the flag. The file must belong to the
-    /// same history as the flag, and none of these may be set up, reset or replaced
-    /// meanwhile. None of this is checked.
+    /// The caller must be trusted and elevated. What else it must do depends on why it
+    /// takes this. None of it is checked.
     ///
-    /// After either refusal, this run must leave the flag alone, not try again, and
-    /// use `StartupMark::refused`, which says how to monitor and warn without the lock.
+    /// A monitor must take this once per run, before it touches the flag of
+    /// `StartupMark` or starts monitoring, and keep it for the whole run. That includes
+    /// the time after monitoring has stopped in which it may still clear the flag. The
+    /// file must belong to the same history as the flag, and none of these may be set
+    /// up, reset or replaced meanwhile. After either refusal, its run must leave the flag
+    /// alone, not try again, and use `StartupMark::refused`, which says how to monitor and
+    /// warn without the lock.
+    ///
+    /// Maintenance takes this only to begin a reset, in `mark_for_reset`, and only to keep
+    /// monitors out. It must already hold the observation guard, so that no monitor that
+    /// was let in to observe is refused this lock because of it, and keep both until the
+    /// record is retired and flushed or that failed. It must never use `StartupMark` or its
+    /// flag, and either refusal ends the attempt. Binding a file and all that needs a
+    /// retired record do not take this. Setup only checks with it that a new, unused lock
+    /// can be taken, and releases it at once.
+    ///
     /// Neither getting the lock nor a refusal permits monitoring, starting a writer or
     /// anything else, or shows whether another monitor is running.
     ///
