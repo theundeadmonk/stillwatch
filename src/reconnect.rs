@@ -295,7 +295,8 @@ impl<A: Adapter> Attempt<A> {
     ///
     /// `guard` is the observation guard, or `None` if it was missing, busy or
     /// untrusted. It is released last, once any close by another thread has
-    /// finished as well.
+    /// finished as well. A guard that is only lent, as `with_guarded_monitor`
+    /// does, stays held for the rest of the monitor's run.
     pub fn run<G>(&self, guard: Option<G>, installation: Installation) -> Outcome {
         let Some(guard) = guard else {
             return Outcome::Unavailable;
