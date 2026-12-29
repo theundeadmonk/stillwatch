@@ -2,10 +2,11 @@
 //! one way, replies the other.
 //!
 //! Test-only like its parent, and nothing calls it outside tests. The monitor
-//! prepares both pipes for one attempt and starts the service with their tag and its
-//! own process ID. The service opens them with `open_streams`. Once the service says
-//! that it is running and ready, the monitor takes its ends with `connect`. There are
-//! two pipes because one blocking handle could not read and write at the same time.
+//! prepares both pipes for one attempt and starts the service with their
+//! `start_arguments`: their tag and its own process ID. The service reads these with
+//! `parse_start_arguments` and opens the pipes with `open_streams`. Once the service
+//! says that it is running and ready, the monitor takes its ends with `connect`. There
+//! are two pipes because one blocking handle could not read and write at the same time.
 //!
 //! Each side checks, for both pipes, that Administrators own it, that only SYSTEM,
 //! Administrators and that service may open it, and which process is at the other
@@ -202,8 +203,8 @@ impl PreparedStreams {
     /// leaves nothing behind.
     ///
     /// The caller must be the trusted, elevated monitor. It must know that no earlier
-    /// writer is left, then start the service exactly once, with this `tag`, its own
-    /// process ID and otherwise trusted arguments. None of that is checked.
+    /// writer is left, then start the service exactly once, with `start_arguments` and
+    /// nothing else. None of that is checked.
     pub fn prepare(service: &[u32; 5]) -> Option<Self> {
         let prepared = Self::create(service, |stream| rules(stream.rights(), service))?;
         prepared.ends.protected(service).then_some(prepared)
@@ -228,6 +229,18 @@ impl PreparedStreams {
         self.tag
     }
 
+    /// The two strings to start the service with, for `parse_start_arguments`: the tag,
+    /// then the ID of this process. They are for this attempt only and must not be
+    /// stored, logged or used again.
+    ///
+    /// Pass exactly these two to `StartServiceW`, without the service's name: Windows
+    /// put that before them for the service measured, which had its own process. Keep
+    /// this and the strings until the call returns, and this until `connect`. The call
+    /// can block, and its success does not show that the service is ready.
+    pub fn start_arguments(&self) -> [HSTRING; 2] {
+        arguments(self.tag, process::id())
+    }
+
     /// Returns the streams to send records and to receive replies, in this order, if
     /// the process `writer` opened both pipes and they still have the right owner and
     /// rules. Never waits for that. `None` gives no reason and closes both pipes, so
@@ -248,6 +261,37 @@ impl PreparedStreams {
     }
 }
 
+/// The only accepted text for `tag` and `monitor`: 32 lowercase hexadecimal digits, as
+/// in the pipes' names, and a decimal number without leading zeros.
+fn arguments(tag: u128, monitor: u32) -> [HSTRING; 2] {
+    [format!("{tag:032x}"), monitor.to_string()].map(HSTRING::from)
+}
+
+/// Reads what `start_arguments` wrote, and returns the `tag` and `monitor` for
+/// `open_streams`, neither of them zero. `None` gives no reason. The service must then
+/// report a failure and stop, and must not try other values.
+///
+/// `arguments` are the two strings after the service's name, both without their final
+/// NUL. The caller must have received exactly three strings with that name, and must
+/// not look for the NUL beyond 33 units in the first of the two and 11 in the second.
+///
+/// This only checks how they are written. They may be left over from an earlier
+/// attempt, and do not show who started the service.
+pub fn parse_start_arguments(arguments: &[&[u16]]) -> Option<(u128, u32)> {
+    let &[tag, monitor] = arguments else {
+        return None;
+    };
+    // Bounds the work before anything is converted.
+    if tag.len() != 32 || !(1..=10).contains(&monitor.len()) {
+        return None;
+    }
+    let id = u128::from_str_radix(&String::from_utf16(tag).ok()?, 16).ok()?;
+    let process = String::from_utf16(monitor).ok()?.parse().ok()?;
+    // Parsing also takes capitals, signs and leading zeros.
+    let [first, second] = self::arguments(id, process);
+    (id != 0 && process != 0 && *first == *tag && *second == *monitor).then_some((id, process))
+}
+
 /// Tries once to open the pipes of the `PreparedStreams` that has `tag`, and returns
 /// the streams to receive records and to send replies, in this order. Requires that
 /// `writer_token::matches` accepts this process for `service`, before anything is
@@ -255,8 +299,8 @@ impl PreparedStreams {
 /// the right owner and rules. What `writer_token::matches` demands of its caller
 /// applies here too.
 ///
-/// `tag` and `monitor` must come from the monitor that started this service, as
-/// trusted arguments, and `monitor` must still run. That neither is zero and that
+/// `tag` and `monitor` must come from the monitor that started this service, through
+/// `parse_start_arguments`, and `monitor` must still run. That neither is zero and that
 /// `monitor` is not this process is checked, but nothing else about them.
 ///
 /// `None` gives no reason and leaves nothing open. The attempt is then used up and
@@ -296,7 +340,7 @@ mod tests {
     use super::*;
     use crate::{
         delivery::worker::tests::bounded,
-        writer_directory::{PreparedStreams, open_streams, tests::SERVICE},
+        writer_directory::{PreparedStreams, open_streams, parse_start_arguments, tests::SERVICE},
     };
     use std::{
         io::{Read, Write},
@@ -334,6 +378,94 @@ mod tests {
         let [first, second] = [prepared(), prepared()];
         assert_ne!(first.tag(), 0);
         assert_ne!(first.tag(), second.tag());
+    }
+
+    fn parsed(arguments: &[&str]) -> Option<(u128, u32)> {
+        let units: Vec<Vec<u16>> = arguments
+            .iter()
+            .map(|text| text.encode_utf16().collect())
+            .collect();
+        parse_start_arguments(&units.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn start_arguments_have_one_exact_text_that_is_read_back() {
+        for (tag, monitor, texts) in [
+            (1, 1, ["00000000000000000000000000000001", "1"]),
+            (
+                0x0123_4567_89AB_CDEF_0011_2233_4455_6677,
+                1_234_567_890,
+                ["0123456789abcdef0011223344556677", "1234567890"],
+            ),
+            (
+                u128::MAX,
+                u32::MAX,
+                ["ffffffffffffffffffffffffffffffff", "4294967295"],
+            ),
+        ] {
+            assert_eq!(arguments(tag, monitor), texts.map(HSTRING::from));
+            assert_eq!(parsed(&texts), Some((tag, monitor)));
+        }
+    }
+
+    /// Compares without printing, as these are a real tag and process ID.
+    #[test]
+    fn start_arguments_are_the_tag_and_then_this_process() {
+        let prepared = prepared();
+        let [tag, monitor] = prepared.start_arguments();
+        let read = parse_start_arguments(&[&tag, &monitor]);
+        assert!(read == Some((prepared.tag(), process::id())));
+    }
+
+    #[test]
+    fn start_arguments_in_any_other_form_are_refused() {
+        const TAG: &str = "0123456789abcdef0011223344556677";
+        assert_eq!(parsed(&[TAG, "10"]).map(|(_, monitor)| monitor), Some(10));
+        for wrong in [
+            &[][..],
+            &[TAG],
+            &["10", TAG],
+            &["service", TAG, "10"],
+            &[TAG, "10", ""],
+        ] {
+            assert_eq!(parsed(wrong), None, "{wrong:?}");
+        }
+        for tag in [
+            "",
+            "123456789abcdef0011223344556677",
+            "00123456789abcdef0011223344556677",
+            "00000000000000000000000000000000",
+            "0123456789ABCDEF0011223344556677",
+            "+123456789abcdef0011223344556677",
+            "0x23456789abcdef0011223344556677",
+            " 123456789abcdef0011223344556677",
+            "0123456789abcdef001122334455667g",
+            "0123456789abcdef001122334455667\0",
+            "0123456789abcdef001122334455667\u{ff17}",
+        ] {
+            assert_eq!(parsed(&[tag, "10"]), None, "{tag:?}");
+        }
+        for monitor in [
+            "",
+            "0",
+            "010",
+            "+10",
+            "-10",
+            " 10",
+            "10 ",
+            "a",
+            "10\0",
+            "1\u{ff10}",
+            "4294967296",
+            "9999999999",
+            "10000000000",
+        ] {
+            assert_eq!(parsed(&[TAG, monitor]), None, "{monitor:?}");
+        }
+        // Half of a surrogate pair, which no `str` can hold.
+        let [tag, monitor] = arguments(1, 1);
+        assert_eq!(parse_start_arguments(&[&[0xD800; 32], &monitor]), None);
+        assert_eq!(parse_start_arguments(&[&tag, &[0xD800]]), None);
     }
 
     /// Without the rights to set the owner, this only shows that nothing is prepared.
