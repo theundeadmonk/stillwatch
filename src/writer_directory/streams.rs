@@ -235,16 +235,20 @@ impl PreparedStreams {
     /// for this attempt only and must not be stored, logged or used again.
     ///
     /// `known_gap` is whether the monitor knows or suspects that something it observed
-    /// for this same trusted history was not saved, also over failed starts. Once that
-    /// is so, it stays `true` for that history for the rest of the monitor's run, as
-    /// neither a ready service nor a connection shows that `session::begin` committed
-    /// it. A replacement for `retain` always gets `true`. A restart of the computer or
-    /// a slow start is no gap by itself. `false` only means that none is reported, not
-    /// that the history is complete.
+    /// for this same trusted history was not saved, also over failed starts, or whether
+    /// `StartupMark::known_gap` was true for this run. Once that is so, it stays `true`
+    /// for that history for the rest of the monitor's run, as neither a ready service
+    /// nor a connection shows that `session::begin` committed it. A replacement for
+    /// `retain` always gets `true`. A restart of the computer or a slow start is no gap
+    /// by itself. `false` only means that none is reported, not that the history is
+    /// complete.
     ///
     /// This tells what is known now. After a later loss, the monitor must not send
-    /// `End` in this attempt, and must pass `true` to the next start. What it knows is
-    /// lost if it ends before an attempt begun with it is committed.
+    /// `End` in this attempt, and must pass `true` to the next start. The database warns
+    /// by itself of an attempt that began and did not finish, also after a `StartupMark`
+    /// was cleared, and of any gap that an earlier attempt was told of. If the monitor
+    /// ends before the database tells of a gap in either way, only a `StartupMark` that
+    /// is still set can tell the next run.
     ///
     /// Pass exactly these three to `StartServiceW`, without the service's name: Windows
     /// put that before them for the service measured, which had its own process. Keep

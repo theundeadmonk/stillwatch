@@ -20,7 +20,9 @@
 //! folder. `PreparedStreams` and `open_streams` connect the monitor to a running
 //! writer, which `parse_start_arguments` tells what to open and whether the monitor
 //! knows of a gap, and whose process the monitor must hold as a `WriterProcess`. They
-//! touch no storage.
+//! touch no storage. `StartupMark` sets one registry flag, apart from that record, for
+//! a run of the monitor and tells whether an earlier run left it set, so that a run
+//! that ended before a writer began is noticed.
 //! Nothing calls any of them outside tests.
 //!
 //! A match describes what was read at that moment and nothing else. It is no
@@ -28,8 +30,8 @@
 //! who had access before, what anyone can effectively do now, or that files
 //! inside a folder are protected or safe. A refusal gives no reason and must
 //! never lead to replacing data: only the encodings measured on Windows are
-//! accepted, so an equivalent one may be refused. Apart from that one record,
-//! nothing read is kept.
+//! accepted, so an equivalent one may be refused. Apart from that one record
+//! and that flag, nothing is kept for a later process start.
 
 use crate::{
     candidates::MARKED,
@@ -55,6 +57,7 @@ mod handoff;
 mod process;
 mod record;
 mod setup;
+mod startup;
 mod streams;
 
 pub use contents::RetiredContents;
@@ -65,6 +68,7 @@ pub use record::{
     install_location, mark_for_reset, observe_retired_file, remove_retired_file,
     with_recorded_location,
 };
+pub use startup::StartupMark;
 pub use streams::{PreparedStreams, open_streams, parse_start_arguments};
 
 /// The names of the lock's folder and the data folder's parent in a location.
