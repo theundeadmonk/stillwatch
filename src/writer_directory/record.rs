@@ -286,9 +286,11 @@ fn use_in_order<K, R>(
 /// then not read again. `Unavailable` is anything else, including a missing, unreadable,
 /// unexpected, changed or retired key or record, one written before records named this
 /// lock, and a file at the lock's name that is not the recorded one, even if it has the
-/// right owner and rules. After either, `use_it` was not called, and the run must leave
-/// the flag alone and report that a gap is possible. Neither may lead to repairing,
-/// replacing or adopting anything.
+/// right owner and rules. After either, `use_it` was not called. The caller must leave
+/// the flag alone, not try again in this run, and handle the refusal outside this call as
+/// `StartupMark::refused` describes. Neither refusal permits monitoring or rules out
+/// maintenance or a retired record, so the caller must check for those separately. Neither
+/// may lead to repairing, replacing or adopting anything.
 ///
 /// Success alone is no reason to start monitoring. It does not show that setup finished,
 /// that no reset was started, that an ID was not reused, or what is left after a power

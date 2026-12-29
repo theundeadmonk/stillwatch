@@ -9,8 +9,7 @@
 //!
 //! Only a monitor that holds the `MonitorLock` can use the flag. Otherwise one that is
 //! still finishing could clear it after the next one had set it. A monitor that was
-//! refused the lock must leave the flag alone, and take a gap as known for its whole
-//! run and warn of it by its own means.
+//! refused the lock must leave the flag alone and use `StartupMark::refused`.
 //!
 //! The flag is the value `Armed`, a `REG_DWORD` of 0 or 1. It must exist already.
 //! Nothing here creates, repairs or removes it, or changes any other value of the key.
@@ -32,7 +31,7 @@ const VALUE: PCWSTR = w!("Armed");
 
 /// The flag of one trusted history, for one run of the monitor. As long as this may
 /// still be used, the `MonitorLock` it was armed with cannot be released by dropping
-/// it, nor used for another mark.
+/// it, nor used for another mark. A `refused` mark has no lock and no flag.
 ///
 /// Dropping this changes nothing: a flag that was set stays set for the next run.
 #[must_use = "the run must use its known gap, and warn if it is not armed"]
@@ -45,8 +44,7 @@ pub struct StartupMark<'k> {
 impl<'k> StartupMark<'k> {
     /// Reads the flag in `key` once and then sets it, also if it was set already. A
     /// missing, unreadable or unexpected flag is left as it is. Pass `None` if there is
-    /// no key to use. Without a lock, this cannot be called: see `MonitorLock::acquire`
-    /// for what the run must do then.
+    /// no key to use. Without a lock, this cannot be called: use `refused` then.
     ///
     /// Call this once per run, before monitoring starts, and not again for another
     /// writer. If the result is not `armed`, the caller must warn about that by its own
@@ -73,6 +71,27 @@ impl<'k> StartupMark<'k> {
         Self::arm_in_order(key, read, set)
     }
 
+    /// The mark of a run that was refused the `MonitorLock`, either way: not `armed`,
+    /// with a known gap and nothing to clear. Such a run must not read or change the
+    /// flag, or try again to take the lock or to `arm`.
+    ///
+    /// A refusal neither permits nor forbids monitoring. If the caller knows
+    /// independently that it may monitor, with its own checks for maintenance and for a
+    /// retired or replaced history, it should try to start the usual trace once, without
+    /// waiting for the lock. If that fails, as when another monitor has the trace, it
+    /// must not say that it is monitoring. Once it listens, it must warn for the whole
+    /// run that "Some saves may be missing", apart from any warning that saving fails
+    /// now. Every writer start, each permitted independently too, gets the known gap.
+    ///
+    /// The next run may still miss the warning: the lock's holder may clear the flag, and
+    /// this run may end before a writer's database has recorded the gap.
+    pub fn refused() -> Self {
+        Self {
+            key: None,
+            known_gap: true,
+        }
+    }
+
     /// Does what `arm` does with the given steps, but does not ask for the lock, so only
     /// `arm` and tests may call it. Nothing is set unless `read` gives what the flag was.
     fn arm_in_order(
@@ -89,10 +108,7 @@ impl<'k> StartupMark<'k> {
                 key: Some(key),
                 known_gap: before,
             },
-            None => Self {
-                key: None,
-                known_gap: true,
-            },
+            None => Self::refused(),
         }
     }
 
@@ -304,6 +320,15 @@ mod tests {
             assert_eq!((mark.armed(), mark.known_gap()), (false, true));
             assert!(!mark.clear_after_begin());
         }
+    }
+
+    #[test]
+    fn a_refused_run_knows_of_a_gap_and_never_writes_the_flag() {
+        let flag = Flag::new(Some(true), true);
+        let mark = StartupMark::refused();
+        assert_eq!((mark.armed(), mark.known_gap()), (false, true));
+        assert!(!flag.clear(mark));
+        assert!(flag.steps.take().is_empty());
     }
 
     #[test]

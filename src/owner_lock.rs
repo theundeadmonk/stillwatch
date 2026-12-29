@@ -186,10 +186,10 @@ impl<'p> MonitorLock<'p> {
     /// same history as the flag, and none of these may be set up, reset or replaced
     /// meanwhile. None of this is checked.
     ///
-    /// Either refusal means that this run must leave the flag alone. It must take a
-    /// gap as known for the whole run and warn by its own means, as nothing may tell
-    /// the next run of anything that this one loses. Whether to monitor at all while
-    /// the lock is busy is not decided here.
+    /// After either refusal, this run must leave the flag alone, not try again, and
+    /// use `StartupMark::refused`, which says how to monitor and warn without the lock.
+    /// Neither getting the lock nor a refusal permits monitoring, starting a writer or
+    /// anything else, or shows whether another monitor is running.
     ///
     /// The calls to Windows can block, so this does not belong where events are
     /// handled.
