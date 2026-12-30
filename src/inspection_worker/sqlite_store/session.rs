@@ -529,7 +529,9 @@ pub struct Facts {
 }
 
 /// The versions and names one complete inspection found, where `None` is one the
-/// file does not have. The version texts say nothing about the numbers.
+/// file does not have or, if a text, a blank one. The version texts say nothing
+/// about the numbers. In a file saved by an earlier build, one that equals them
+/// may have been made from them.
 ///
 /// All of it is only what the file claims. The names do not show who made it,
 /// and anything that displays them must treat them as untrusted text.

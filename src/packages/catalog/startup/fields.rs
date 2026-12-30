@@ -56,7 +56,7 @@
 //!
 //! - `path` is where the launched file was seen, not proof that the package
 //!   owns it.
-//! - `product_version` and `file_version` are each what inspection kept, not raw
+//! - `product_version` and `file_version` are each what a row displays, not raw
 //!   resource text: the cleaned and perhaps shortened text of that version or,
 //!   without any, the fixed numeric product or file version respectively. An
 //!   empty cell means that the file had neither or that its inspection was
@@ -137,6 +137,7 @@ mod tests {
         delivery::{self, Limits, Owner, Reads, Refusal},
         inspect::{Change, Launch, Metadata, Mode},
         package_match::Flags,
+        pe::FixedVersions,
     };
 
     const YES: Option<bool> = Some(true);
@@ -309,14 +310,25 @@ mod tests {
     /// The five cells of one launch with their line break.
     fn launch_row(startup_id: NonZeroU64, launch: &Launch) -> String {
         let path = escape(&launch.path);
-        let Metadata {
-            product_version,
-            file_version,
-            ..
-        } = &launch.metadata;
-        let [product_version, file_version] = [product_version, file_version]
-            .map(|version| version.as_deref().map(escape).unwrap_or_default());
+        let [product_version, file_version] = [
+            launch.metadata.display_product_version(),
+            launch.metadata.display_file_version(),
+        ]
+        .map(|version| version.as_deref().map(escape).unwrap_or_default());
         format!("swlaunch1\ts{startup_id}\t{path}\t{product_version}\t{file_version}\n")
+    }
+
+    #[test]
+    fn launch_versions_without_texts_are_the_fixed_ones() {
+        let mut launch = launch(None, None);
+        launch.metadata.fixed = Some(FixedVersions {
+            file: [1, 2, 3, 4],
+            product: [5, 6, 7, 8],
+        });
+        assert_eq!(
+            launch_row(NonZeroU64::MIN, &launch),
+            "swlaunch1\ts1\tC:\\\\Contoso\\\\example.exe\t5.6.7.8\t1.2.3.4\n"
+        );
     }
 
     #[test]

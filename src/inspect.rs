@@ -25,6 +25,7 @@ use crate::{
     permissions::{self, Permissions, Replacement},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs::File,
     io::{self, Read, Seek, Write},
@@ -531,8 +532,9 @@ fn status_reason(status: NTSTATUS, op: Op) -> Reason {
     }
 }
 
-/// Image details for a process start, all but `fixed` printed. `None` means
-/// missing or unreadable.
+/// Image details for a process start. `None` means missing, blank or unreadable.
+/// The version texts and `fixed` are independent, so what is printed as a
+/// version comes from `display_product_version` and `display_file_version`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Metadata {
     pub arch: Option<String>,
@@ -541,6 +543,25 @@ pub struct Metadata {
     pub product_version: Option<String>,
     pub file_version: Option<String>,
     pub fixed: Option<pe::FixedVersions>,
+}
+
+impl Metadata {
+    /// The product version text or, without one, the fixed product version.
+    pub fn display_product_version(&self) -> Option<Cow<'_, str>> {
+        display_version(&self.product_version, self.fixed.map(|fixed| fixed.product))
+    }
+
+    /// The file version text or, without one, the fixed file version.
+    pub fn display_file_version(&self) -> Option<Cow<'_, str>> {
+        display_version(&self.file_version, self.fixed.map(|fixed| fixed.file))
+    }
+}
+
+fn display_version(text: &Option<String>, fixed: Option<[u16; 4]>) -> Option<Cow<'_, str>> {
+    match text {
+        Some(text) => Some(Cow::Borrowed(text)),
+        None => fixed.map(|[a, b, c, d]| Cow::Owned(format!("{a}.{b}.{c}.{d}"))),
+    }
 }
 
 fn machine_name(machine: u16) -> String {
@@ -703,7 +724,8 @@ fn observe<F: Read + Seek>(
 pub enum Change {
     /// First launch of this path seen in the session.
     New,
-    /// The file changed since the previous launch of this path; file versions when known.
+    /// The file changed since the previous launch of this path; file versions as
+    /// displayed, when known.
     Changed {
         old: Option<String>,
         new: Option<String>,
@@ -902,6 +924,7 @@ fn record_usn(bytes: &[u8]) -> Option<i64> {
 /// The last version seen at a path.
 struct Seen {
     stamp: Stamp,
+    /// As displayed, so it may be the fixed one.
     file_version: Option<String>,
     /// An offer of this version was refused for lack of room, which is a reason
     /// to read the file again at a later sighting. Never set without a worker.
@@ -967,15 +990,16 @@ impl Inventory {
         if !tracked {
             return Ok(Some((found, Some(Change::Uncached))));
         }
+        let file_version = || found.metadata.display_file_version().map(Cow::into_owned);
         let seen = Seen {
             stamp: found.stamp,
-            file_version: found.metadata.file_version.clone(),
+            file_version: file_version(),
             missed: false,
         };
         let change = match self.seen.insert(key, seen) {
             Some(previous) => Change::Changed {
                 old: previous.file_version,
-                new: found.metadata.file_version.clone(),
+                new: file_version(),
             },
             None => Change::New,
         };
@@ -2359,6 +2383,32 @@ mod tests {
             file_version: Some(file_version.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn displayed_versions_are_the_text_or_else_the_fixed_numbers() {
+        let displayed = |metadata: &Metadata| {
+            [
+                metadata.display_product_version(),
+                metadata.display_file_version(),
+            ]
+            .map(|version| version.map(Cow::into_owned))
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(displayed(&Metadata::default()), [None, None]);
+        assert_eq!(displayed(&version("1 (b)")), [None, some("1 (b)")]);
+        // Zeros are a version, and components use all their bits.
+        let numbered = Metadata {
+            fixed: Some(pe::FixedVersions {
+                file: [32769, 2, 3, 65535],
+                product: [0; 4],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            displayed(&numbered),
+            [some("0.0.0.0"), some("32769.2.3.65535")]
+        );
     }
 
     fn stamp(size: u64) -> Stamp {
