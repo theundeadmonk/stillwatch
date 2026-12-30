@@ -1,0 +1,727 @@
+//! What is known about each source, and how each pass over it changes that.
+//!
+//! Everything here runs on one thread and reaches Windows only through `Live` and
+//! `Host`, so tests use an in-memory registry and their own clock.
+
+use crate::{
+    cell::escape,
+    registry::{
+        COMPONENT, Field, MAX_KEYS, NAME_UNITS, Problem, Registry, SOURCES, Source, TEXT_FIELDS,
+        component_value, key_name, text_value,
+    },
+};
+use std::{
+    cmp::Ordering,
+    mem::{swap, take},
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+            ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR,
+        },
+        Globalization::{CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal},
+        System::Registry::*,
+    },
+    core::{Result, w},
+};
+
+/// The keys that lead to `ROOT`, opened one at a time.
+const PARENTS: [&str; 4] = ["SOFTWARE", "Microsoft", "Windows", "CurrentVersion"];
+const ROOT: &str = "Uninstall";
+
+/// The scope and source shown for each of `SOURCES`.
+const LABELS: [[&str; 2]; 3] = [
+    ["machine", "registry64"],
+    ["machine", "registry32"],
+    ["current", "registry-user"],
+];
+
+/// Holds the target of a registry link.
+const LINK: Field = Field {
+    name: w!("SymbolicLinkValue"),
+    limit: 0,
+    #[cfg(test)]
+    label: "SymbolicLinkValue",
+};
+
+/// Bytes of key names and values kept per source.
+const MAX_TEXT: usize = 8 << 20;
+/// Bytes of the longest value read here, with a final NUL.
+const DATA_BYTES: usize = (512 + 1) * 2;
+/// From the first sign of a change to the pass that reads it.
+const SETTLE: Duration = Duration::from_millis(150);
+/// The same while passes fail, and the first delay before a retry.
+const RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(60);
+/// Passes in a row that changes overlap before that is a gap.
+const OVERLAPS: u32 = 3;
+
+/// The registry calls that monitoring needs beyond those of the one-shot list.
+pub trait Live: Registry {
+    /// Set once, by the first change after it was armed.
+    type Signal;
+    /// Opens the direct child `name` of `parent`, or of the source's hive without one.
+    /// A registry link is opened as the link itself.
+    fn open(
+        &self,
+        parent: Option<&Self::Key>,
+        source: &Source,
+        name: &str,
+        access: REG_SAM_FLAGS,
+    ) -> std::result::Result<Self::Key, WIN32_ERROR>;
+    /// Watches the names of the direct children of `key` or, with `tree`, all names and
+    /// values below it.
+    fn arm(&self, key: &Self::Key, tree: bool) -> Result<Self::Signal>;
+    /// True also if this cannot be told.
+    fn signaled(&self, signal: &Self::Signal) -> bool;
+}
+
+/// Where the output goes, the clock, and what may end the work.
+pub trait Host {
+    fn now(&self) -> Instant;
+    fn cancelled(&self) -> bool;
+    /// Writes one whole line. If that fails, `cancelled` is true from then on.
+    fn row(&mut self, line: &str);
+    fn notice(&mut self, line: &str);
+}
+
+/// The values that are compared and shown, not yet escaped.
+#[derive(PartialEq, Eq)]
+struct Details {
+    name: Box<str>,
+    publisher: Box<str>,
+    version: Box<str>,
+    component: Box<str>,
+}
+
+/// One registration. Without details it is known to exist but was never read.
+struct Entry {
+    /// A name that `key_name` accepts, with its final NUL.
+    key: Vec<u16>,
+    details: Option<Details>,
+}
+
+impl Entry {
+    fn units(&self) -> &[u16] {
+        &self.key[..self.key.len() - 1]
+    }
+
+    /// Orders as registry names compare, ignoring case.
+    fn order(&self, other: &Self) -> Ordering {
+        // Both slices are valid for the call, which only reads them.
+        match unsafe { CompareStringOrdinal(self.units(), other.units(), true) } {
+            CSTR_LESS_THAN => Ordering::Less,
+            CSTR_EQUAL => Ordering::Equal,
+            CSTR_GREATER_THAN => Ordering::Greater,
+            // Only for invalid parameters, which these are not.
+            _ => self.key.cmp(&other.key),
+        }
+    }
+}
+
+/// Bytes of text kept for a key with these details.
+fn size(key: &[u16], details: Option<&Details>) -> usize {
+    size_of_val(key)
+        + details.map_or(0, |d| {
+            d.name.len() + d.publisher.len() + d.version.len() + d.component.len()
+        })
+}
+
+/// One output line. `old` is `None` for an added key and `new` for a removed one.
+fn line(labels: [&str; 2], old: Option<&Entry>, new: Option<&Entry>) -> String {
+    let kind = match (old, new) {
+        (None, _) => "added",
+        (_, None) => "removed",
+        _ => "changed",
+    };
+    let key = |entry: Option<&Entry>| {
+        entry.map_or_else(String::new, |entry| {
+            escape(&String::from_utf16_lossy(entry.units()))
+        })
+    };
+    let details = |entry: Option<&Entry>, value: fn(&Details) -> &str| {
+        let details = entry.and_then(|entry| entry.details.as_ref());
+        details.map_or_else(String::new, |details| escape(value(details)))
+    };
+    let last = new.or(old);
+    [
+        "software",
+        kind,
+        labels[0],
+        labels[1],
+        &key(old),
+        &key(new),
+        &details(last, |d| &d.name),
+        &details(last, |d| &d.publisher),
+        &details(old, |d| &d.version),
+        &details(new, |d| &d.version),
+        &details(last, |d| &d.component),
+    ]
+    .join("\t")
+        + "\n"
+}
+
+/// Why a listed key has no details.
+enum Unread {
+    /// Malformed, denied or a registry link: likely the same until it is changed.
+    Bad,
+    /// Deleted meanwhile, or a failure that may pass.
+    Missed,
+}
+
+impl From<WIN32_ERROR> for Unread {
+    fn from(status: WIN32_ERROR) -> Self {
+        match status {
+            ERROR_ACCESS_DENIED | ERROR_MORE_DATA => Self::Bad,
+            _ => Self::Missed,
+        }
+    }
+}
+
+/// How listing a source ended.
+#[derive(Default, PartialEq, Eq)]
+enum End {
+    #[default]
+    Complete,
+    /// It holds more than may be kept.
+    Limit,
+    Failed,
+}
+
+/// What one pass read.
+#[derive(Default)]
+struct Pass {
+    /// In order, each key once.
+    found: Vec<Entry>,
+    end: End,
+    /// A key was listed twice, or appeared where there was none.
+    unstable: bool,
+    /// A key name could not be decoded, so it is unknown which key that is.
+    unnamed: bool,
+    /// A key was `Unread::Bad`.
+    bad: bool,
+    /// A key was `Unread::Missed`.
+    missed: bool,
+}
+
+/// What to do about one key.
+#[derive(Clone, Copy)]
+enum Step {
+    /// Known and not listed, but not shown to be gone.
+    Keep,
+    /// Known and gone.
+    Remove,
+    /// Known and listed.
+    Update,
+    /// New and read.
+    Add,
+    /// New but unusable: kept without a row, and filled in without one later.
+    Remember,
+    /// New and not read, but another pass follows.
+    Skip,
+}
+
+/// What a pass means for the next one.
+enum Next {
+    /// Wait for a change.
+    Wait { gap: bool },
+    /// Something changed during the pass.
+    Overlapped,
+    /// Something failed that may work later.
+    Failed,
+}
+
+/// An armed key. The key is closed first, since closing it can set the signal.
+struct Watch<L: Live> {
+    key: L::Key,
+    signal: L::Signal,
+}
+
+struct State<L: Live> {
+    watch: Option<Watch<L>>,
+    /// The signal was seen set, so it says nothing more.
+    spent: bool,
+    /// When to read the source next, if that is planned.
+    due: Option<Instant>,
+    /// Passes in a row that failed or were overlapped.
+    retries: u32,
+    /// In order. `None` until the source was read completely once.
+    entries: Option<Vec<Entry>>,
+    /// The source was announced as ready.
+    ready: bool,
+    /// The source was last announced as incomplete.
+    incomplete: bool,
+}
+
+/// What is known about the three sources.
+pub struct Inventory<L: Live>([State<L>; 3]);
+
+impl<L: Live> Inventory<L> {
+    /// Knows nothing yet and reads every source at `now`.
+    pub fn new(now: Instant) -> Self {
+        Self([(); 3].map(|()| State {
+            watch: None,
+            spent: false,
+            due: Some(now),
+            retries: 0,
+            entries: None,
+            ready: false,
+            incomplete: false,
+        }))
+    }
+
+    /// Reads each source, then again only after it changed or a pass did not work out,
+    /// until cancelled. `wait` returns true to stop, or false once one of the signals
+    /// is set or the time, if any, is over.
+    pub fn run(
+        &mut self,
+        live: &L,
+        host: &mut impl Host,
+        mut wait: impl FnMut(&[&L::Signal], Option<Duration>) -> Result<bool>,
+    ) -> Result<()> {
+        while !host.cancelled() {
+            // Every signal is looked at, and every due source is read once, before any
+            // source gets another turn.
+            for state in &mut self.0 {
+                state.notice_change(live, host.now());
+            }
+            for (at, state) in self.0.iter_mut().enumerate() {
+                if state.due.is_some_and(|due| due <= host.now()) {
+                    state.pass(live, at, host);
+                }
+                if host.cancelled() {
+                    return Ok(());
+                }
+            }
+            let due = self.0.iter().filter_map(|state| state.due).min();
+            let armed: Vec<_> = (self.0.iter().filter(|state| !state.spent))
+                .filter_map(|state| state.watch.as_ref())
+                .map(|watch| &watch.signal)
+                .collect();
+            let timeout = due.map(|due| due.saturating_duration_since(host.now()));
+            if wait(&armed, timeout)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<L: Live> State<L> {
+    /// Plans a pass if the source changed since the last one.
+    fn notice_change(&mut self, live: &L, now: Instant) {
+        if let Some(watch) = &self.watch
+            && !self.spent
+            && live.signaled(&watch.signal)
+        {
+            self.spent = true;
+            // Changes cannot speed up the passes over a failing source much.
+            let due = now + if self.retries == 0 { SETTLE } else { RETRY };
+            self.due = Some(self.due.map_or(due, |planned| planned.min(due)));
+        }
+    }
+
+    /// Reads the source, reports what changed and plans the next pass.
+    fn pass(&mut self, live: &L, at: usize, host: &mut impl Host) {
+        self.watch = None;
+        self.spent = false;
+        self.due = None;
+        let next = self.read(live, at, host);
+        if host.cancelled() {
+            return;
+        }
+        let delay = match next {
+            Next::Wait { gap } => {
+                self.retries = 0;
+                self.announce(gap, at, host);
+                return;
+            }
+            Next::Overlapped if self.retries + 1 < OVERLAPS => SETTLE,
+            Next::Overlapped => backoff(self.retries + 1 - OVERLAPS),
+            Next::Failed => backoff(self.retries),
+        };
+        // At the longest delay, more retries make no difference.
+        self.retries = (self.retries + 1).min(16);
+        if delay != SETTLE {
+            self.announce(true, at, host);
+        }
+        self.due = Some(host.now() + delay);
+    }
+
+    /// Prints a notice if the source became complete or incomplete.
+    fn announce(&mut self, gap: bool, at: usize, host: &mut impl Host) {
+        let text = match (gap, self.ready) {
+            (true, _) if !self.incomplete => "information incomplete",
+            (false, false) => "baseline ready",
+            (false, true) if self.incomplete => "information restored",
+            _ => return,
+        };
+        self.incomplete = gap;
+        self.ready |= !gap;
+        let [scope, source] = LABELS[at];
+        host.notice(&format!(
+            "Stillwatch: software {text} ({scope}/{source}).\n"
+        ));
+    }
+
+    /// Arms the source and only then reads it, so that no later change is missed.
+    fn read(&mut self, live: &L, at: usize, host: &mut impl Host) -> Next {
+        let source = &SOURCES[at];
+        let Some((key, exists)) = locate(live, source) else {
+            return Next::Failed;
+        };
+        let Ok(signal) = live.arm(&key, exists) else {
+            return Next::Failed;
+        };
+        let watch = Watch { key, signal };
+        let pass = if exists {
+            list(live, source, &watch.key, host)
+        } else {
+            // The key may have been created before its parent was armed.
+            match live.open(Some(&watch.key), source, ROOT, KEY_QUERY_VALUE) {
+                Err(status) if missing(status) => Pass::default(),
+                Ok(_) => Pass {
+                    unstable: true,
+                    ..Pass::default()
+                },
+                Err(_) => Pass {
+                    end: End::Failed,
+                    ..Pass::default()
+                },
+            }
+        };
+        let next = self.apply(live, at, pass, &watch, exists, host);
+        self.watch = Some(watch);
+        next
+    }
+
+    /// Reports how `pass` differs from what is known, and keeps the result. Without
+    /// `exists`, the pass found that the source has no `ROOT`.
+    fn apply(
+        &mut self,
+        live: &L,
+        at: usize,
+        pass: Pass,
+        watch: &Watch<L>,
+        exists: bool,
+        host: &mut impl Host,
+    ) -> Next {
+        let stable = pass.end == End::Complete && !pass.unstable && !live.signaled(&watch.signal);
+        let mut failed = pass.end == End::Failed || pass.missed;
+        let mut steps = Vec::new();
+        if let Some(entries) = &self.entries
+            && pass.end != End::Limit
+        {
+            steps = compare(entries, &pass.found);
+            let mut old = entries.iter();
+            for step in &mut steps {
+                match step {
+                    Step::Remove => {
+                        // Not listed, so it must not open either. Any other failure
+                        // than its absence proves nothing.
+                        let gone = old.next().is_some_and(|entry| {
+                            stable
+                                && !pass.unnamed
+                                && !host.cancelled()
+                                && (!exists || {
+                                    let child =
+                                        live.open_child(&watch.key, &SOURCES[at], &entry.key);
+                                    let gone = child.is_err_and(missing);
+                                    failed |= !gone;
+                                    gone
+                                })
+                        });
+                        if !gone {
+                            *step = Step::Keep;
+                        }
+                    }
+                    // Left to the pass that follows, which may read it.
+                    Step::Remember if !stable || pass.missed => *step = Step::Skip,
+                    Step::Update => {
+                        old.next();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Looked at last, so that the keys not found above are gone for good. A change
+        // also explains any failure, so it comes first.
+        self.spent = live.signaled(&watch.signal);
+        let next = if self.spent || pass.unstable {
+            Next::Overlapped
+        } else if failed {
+            Next::Failed
+        } else {
+            let gap = pass.unnamed || pass.bad || pass.end == End::Limit;
+            Next::Wait { gap }
+        };
+        if pass.end == End::Limit {
+            return next;
+        }
+        let Some(entries) = &mut self.entries else {
+            // What is there at first was not just installed, so it has no rows.
+            if stable && !self.spent {
+                self.entries = Some(pass.found);
+            }
+            return next;
+        };
+        if self.spent {
+            for step in &mut steps {
+                match step {
+                    Step::Remove => *step = Step::Keep,
+                    Step::Remember => *step = Step::Skip,
+                    _ => {}
+                }
+            }
+        }
+        if !fits(entries, &pass.found, &steps) {
+            return match next {
+                Next::Wait { .. } => Next::Wait { gap: true },
+                next => next,
+            };
+        }
+        commit(entries, pass.found, &steps, LABELS[at], host);
+        next
+    }
+}
+
+/// The delay before a retry after `retries` others: 1, 2, 4 and up to 60 seconds.
+fn backoff(retries: u32) -> Duration {
+    (RETRY * (1 << retries.min(6))).min(MAX_RETRY)
+}
+
+fn missing(status: WIN32_ERROR) -> bool {
+    matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+}
+
+/// Whether an open key is a registry link, whose target is never opened.
+pub fn linked<L: Live>(live: &L, key: &L::Key) -> std::result::Result<bool, WIN32_ERROR> {
+    match live.query(key, &LINK, &mut [0; 2]) {
+        (ERROR_FILE_NOT_FOUND, ..) => Ok(false),
+        (ERROR_SUCCESS, kind, _) => Ok(kind == REG_LINK),
+        // Includes the target of a link, which does not fit.
+        (status, ..) => Err(status),
+    }
+}
+
+/// Opens the `ROOT` of a source, or the last of `PARENTS` and false if only `ROOT` does
+/// not exist. `None` if any key on the way cannot be opened or could be a link.
+pub fn locate<L: Live>(live: &L, source: &Source) -> Option<(L::Key, bool)> {
+    let plain = |key: L::Key| matches!(linked(live, &key), Ok(false)).then_some(key);
+    let mut parent = None;
+    for name in PARENTS {
+        // Only the last may have to be watched.
+        let access = if name == PARENTS[PARENTS.len() - 1] {
+            KEY_QUERY_VALUE | KEY_NOTIFY
+        } else {
+            KEY_QUERY_VALUE
+        };
+        let key = live.open(parent.as_ref(), source, name, access).ok()?;
+        parent = Some(plain(key)?);
+    }
+    let access = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_NOTIFY;
+    match live.open(parent.as_ref(), source, ROOT, access) {
+        Ok(root) => Some((plain(root)?, true)),
+        Err(status) if missing(status) => Some((parent?, false)),
+        Err(_) => None,
+    }
+}
+
+/// Reads the direct children of `root`. Ends early once cancelled.
+fn list<L: Live>(live: &L, source: &Source, root: &L::Key, host: &impl Host) -> Pass {
+    let mut pass = Pass::default();
+    let mut name = [0; NAME_UNITS];
+    let mut text = 0;
+    // The call at MAX_KEYS only checks for the end.
+    for index in 0..=MAX_KEYS {
+        name.fill(0);
+        let len = match live.enumerate(root, index, &mut name) {
+            Ok(len) if !host.cancelled() => len,
+            Err(ERROR_NO_MORE_ITEMS) => break,
+            _ => {
+                pass.end = End::Failed;
+                break;
+            }
+        };
+        if index == MAX_KEYS {
+            pass.end = End::Limit;
+            break;
+        }
+        if key_name(&name, len).is_none() {
+            pass.unnamed = true;
+            continue;
+        }
+        let key = name[..=len].to_vec();
+        let details = match describe(live, source, root, &key) {
+            Ok(details) => Some(details),
+            Err(Unread::Bad) => {
+                pass.bad = true;
+                None
+            }
+            Err(Unread::Missed) => {
+                pass.missed = true;
+                None
+            }
+        };
+        text += size(&key, details.as_ref());
+        if text > MAX_TEXT {
+            pass.end = End::Limit;
+            break;
+        }
+        pass.found.push(Entry { key, details });
+    }
+    pass.found.sort_by(Entry::order);
+    // Of a key that was listed twice, the later reading stays.
+    pass.found.dedup_by(|later, kept| {
+        let same = later.order(kept) == Ordering::Equal;
+        if same {
+            swap(later, kept);
+            pass.unstable = true;
+        }
+        same
+    });
+    pass
+}
+
+/// Reads one registration. One unusable value makes all of it unusable, so that no
+/// value that is known is replaced with a blank.
+fn describe<L: Live>(
+    live: &L,
+    source: &Source,
+    root: &L::Key,
+    key: &[u16],
+) -> std::result::Result<Details, Unread> {
+    let child = live.open_child(root, source, key)?;
+    if linked(live, &child)? {
+        return Err(Unread::Bad);
+    }
+    let mut data = [0; DATA_BYTES];
+    let mut text = |field: &Field| {
+        let data = &mut data[..(field.limit + 1) * 2];
+        data.fill(0);
+        let (status, kind, len) = live.query(&child, field, data);
+        usable(status, text_value(status, kind, len, data, field.limit))
+    };
+    let [name, publisher, version, _] = &TEXT_FIELDS;
+    let (name, publisher, version) = (text(name)?, text(publisher)?, text(version)?);
+    let mut data = [0; 4];
+    let (status, kind, len) = live.query(&child, &COMPONENT, &mut data);
+    let component = usable(status, component_value(status, kind, len, &data))?;
+    Ok(Details {
+        name,
+        publisher,
+        version,
+        component,
+    })
+}
+
+/// A decoded value, or why there is none.
+fn usable(
+    status: WIN32_ERROR,
+    value: std::result::Result<String, Problem>,
+) -> std::result::Result<Box<str>, Unread> {
+    match value {
+        Ok(text) => Ok(text.into()),
+        // It was read, but holds something else.
+        Err(_) if status == ERROR_SUCCESS => Err(Unread::Bad),
+        Err(_) => Err(status.into()),
+    }
+}
+
+/// Merges two ordered lists into one step per key, in order. It takes every key that is
+/// not listed as removed and every new one without details as one to remember.
+fn compare(old: &[Entry], new: &[Entry]) -> Vec<Step> {
+    let mut steps = Vec::with_capacity(old.len().max(new.len()));
+    let (mut old, mut new) = (old.iter().peekable(), new.iter().peekable());
+    loop {
+        let order = match (old.peek(), new.peek()) {
+            (None, None) => return steps,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(old), Some(new)) => old.order(new),
+        };
+        let listed = if order.is_ge() { new.next() } else { None };
+        if order.is_le() {
+            old.next();
+        }
+        steps.push(match order {
+            Ordering::Less => Step::Remove,
+            Ordering::Equal => Step::Update,
+            Ordering::Greater if listed.is_some_and(|entry| entry.details.is_some()) => Step::Add,
+            Ordering::Greater => Step::Remember,
+        });
+    }
+}
+
+/// Whether the result of `steps` is within the limits of a source.
+fn fits(old: &[Entry], new: &[Entry], steps: &[Step]) -> bool {
+    let (mut old, mut new) = (old.iter(), new.iter());
+    let (mut keys, mut text) = (0, 0);
+    for step in steps {
+        let (known, listed) = match step {
+            Step::Keep => (old.next(), None),
+            Step::Update => (old.next(), new.next()),
+            Step::Add | Step::Remember => (None, new.next()),
+            Step::Remove => {
+                old.next();
+                continue;
+            }
+            Step::Skip => {
+                new.next();
+                continue;
+            }
+        };
+        let kept = [listed, known].into_iter().flatten();
+        let kept = kept.filter_map(|entry| entry.details.as_ref()).next();
+        if let Some(entry) = listed.or(known) {
+            keys += 1;
+            text += size(&entry.key, kept);
+        }
+    }
+    keys <= MAX_KEYS as usize && text <= MAX_TEXT
+}
+
+/// Prints a row for each key added, changed or removed, in order, and keeps the result.
+/// Ends early once cancelled, as nothing is compared after that.
+fn commit(
+    entries: &mut Vec<Entry>,
+    found: Vec<Entry>,
+    steps: &[Step],
+    labels: [&str; 2],
+    host: &mut impl Host,
+) {
+    let mut old = take(entries).into_iter();
+    let mut new = found.into_iter();
+    entries.reserve_exact(steps.len());
+    for step in steps {
+        if host.cancelled() {
+            return;
+        }
+        match step {
+            Step::Keep => entries.extend(old.next()),
+            Step::Remove => host.row(&line(labels, old.next().as_ref(), None)),
+            Step::Update => {
+                let (Some(old), Some(mut new)) = (old.next(), new.next()) else {
+                    return;
+                };
+                if new.details.is_none() {
+                    new.details = old.details;
+                } else if old.details.is_some() && old.details != new.details {
+                    host.row(&line(labels, Some(&old), Some(&new)));
+                }
+                entries.push(new);
+            }
+            Step::Add => {
+                let entry = new.next();
+                host.row(&line(labels, None, entry.as_ref()));
+                entries.extend(entry);
+            }
+            Step::Remember => entries.extend(new.next()),
+            Step::Skip => {
+                new.next();
+            }
+        }
+    }
+}

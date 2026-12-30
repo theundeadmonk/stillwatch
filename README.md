@@ -2,7 +2,8 @@
 
 A Windows x64 prototype that prints details of the executables of running
 processes at startup, then of processes started from new or changed
-executables. It uses a real-time ETW session and stores no event history.
+executables, and reports changes to desktop app registrations while it runs.
+It uses a real-time ETW session and stores no event history.
 
 Build in an ordinary PowerShell terminal with stable Rust (MSVC target),
 Visual Studio C++ Build Tools and the Windows SDK. The proposed minimum is
@@ -27,6 +28,10 @@ waits. In a second terminal, run cmd.exe /c exit and look for cmd.exe and its
 PID in the listener within a few seconds; if a cmd.exe was already running at
 startup it was printed then and this start prints nothing. Run it again: the
 repeat prints nothing, because cmd.exe has not changed.
+
+While it runs without arguments, Stillwatch also prints a line when a desktop
+app registration is added, changed or removed. See
+[Software changes](#software-changes).
 
 To report executable paths without opening the files, run:
 
@@ -82,7 +87,9 @@ message and exits with an error before any work starts.
 Press Ctrl+C or Ctrl+Break to stop. Stillwatch also tries to release its ETW
 session when Windows sends a console close signal. Windows limits the time
 available for cleanup. Output is synchronous, so a stalled pipe can delay
-process exit even after the session has stopped.
+process exit even after the session has stopped. Without arguments,
+Stillwatch also waits up to 5 seconds for
+[software monitoring](#software-changes) to end once the session has stopped.
 
 If startup reports an existing session, Stillwatch leaves it alone. Another
 instance may be running, or a crash or forced termination may have left the
@@ -124,7 +131,9 @@ changes is reported only when it is started again.
 Each running process at startup and each process start from a new or changed
 local executable prints one tab-separated line to stdout (see
 [Executable inventory](#executable-inventory)); other process starts print
-nothing there. Diagnostics, including sampled
+nothing there. Without arguments, lines that start with `software` instead of
+a PID are mixed in between, with [columns of their own](#software-changes).
+Diagnostics, including sampled
 [failed checks](#failed-checks) and [lost events](#lost-events), go to
 stderr only. In [file-permissions mode](#file-permissions-mode), each line on
 stdout also has a tenth column, which can hold a warning, and in
@@ -714,6 +723,103 @@ time. If stdout cannot be written, Stillwatch stops at once, prints
 `Stillwatch: could not write the registration list.` and exits with 1, as
 it does for a usage error. Output is synchronous, so a stalled pipe delays
 the exit.
+
+## Software changes
+
+Run without arguments, Stillwatch also watches the desktop app registrations
+that [`--registered`](#registered-software) lists, and prints one line to
+stdout for each one that is added, changed or removed while it runs. The
+switches do not include this: `--paths-only`, `--file-permissions` and
+`--permissions` print launches only. The lines are mixed with the launch
+lines, always whole, and have these eleven tab-separated columns:
+
+    software  change  scope  source  old key  new key  name  publisher  old version  new version  component
+
+For example (tabs shown as spaces, blank cells as `""`):
+
+    software  changed  machine  registry64  ExampleApp  ExampleApp  Example App  Example Ltd  1.0  1.1  ""
+
+The first column tells them apart from launch lines, which start with a PID.
+`change` is `added`, `changed` or `removed`. The three sources are `machine`
+`registry64` and `machine` `registry32`, the machine key in both registry
+views, and `current` `registry-user`, the key of the account running
+Stillwatch. If you elevate with the credentials of another account, that is
+the other account, not the one signed in. No other account is watched.
+
+- The keys are the names of the registration's subkey. An added line has no
+  old key or version and a removed line no new ones. A removed line shows the
+  name, publisher and component last read. A new spelling of a key that
+  differs only in letter case is the same registration and prints nothing by
+  itself.
+- A change of the name, publisher, version or component prints a line, so
+  `changed` can show the same version twice. All direct registrations are
+  included, also those marked as components. Other values, such as the
+  install location, are not read.
+- Cells hold the same values, limits and escapes as in
+  [Registered software](#registered-software). A blank cell means that the
+  value is absent or empty. In a removed line, blank name, publisher, version
+  and component cells can also mean that Stillwatch never managed to read
+  that registration.
+- The lines name software being installed and removed, which is private. Share
+  them with care. Stillwatch stores nothing, sends nothing, and never writes to
+  the registry, runs a command it finds or loads another user's registry.
+
+What was registered at startup is never printed. Each source is first read in
+silence, and stderr says when it is known:
+
+    Stillwatch: watching software for the account running Stillwatch and machine-wide registrations.
+    Stillwatch: software baseline ready (machine/registry64).
+
+A source that cannot be read fully, or keeps changing while it is read, is
+reported once as incomplete, and once as restored when that is over:
+
+    Stillwatch: software information incomplete (machine/registry64).
+    Stillwatch: software information restored (machine/registry64).
+
+Meanwhile the registrations that can be read are still followed, but nothing
+is reported as removed unless a complete list, read while nothing changed,
+no longer has it and its key no longer opens. Until a source was read
+completely once, it prints no lines at all.
+
+- Windows tells Stillwatch when a source changes. It then waits 150 ms and
+  reads that source again. There is no polling: a source that is complete is
+  not read until it changes. Errors that may pass are retried after 1 second,
+  then less and less often, at least once a minute.
+- A registration with a malformed or unreadable value, or one that is a
+  registry link, keeps the values last read, if any. The source stays
+  incomplete until a later change makes it readable; it is not retried
+  without one. Regaining permission to read a key is not such a change.
+- A registration that could not be read when it was first seen is filled in
+  without a line once it can be. If it appeared while Stillwatch was running,
+  its `added` line is therefore never printed.
+- While a source has a subkey name that cannot be decoded, removals from that
+  source are not reported.
+- Each source keeps at most 8,192 registrations and 8 MiB of text. Past
+  either limit, the source is incomplete and its changes are not reported
+  until it is within them again.
+- Each key on the way to a source is opened separately and must not be a
+  registry link. Otherwise that source is incomplete.
+
+Limits:
+
+- A line describes what the registry held when it was read. It does not prove
+  that an installer succeeded or finished, that files exist, or when exactly
+  the change happened, and it is not matched to any launch. One installation
+  can print several lines, for example an `added` line with blank cells
+  followed by a `changed` line.
+- Only differences between two readings are seen. A registration that is
+  added and removed again, or changed and changed back, in between is missed.
+  Changes made while Stillwatch is not running are never reported.
+- Programs that do not register themselves, app packages and other accounts
+  are not covered.
+- The software lines share stdout and stderr with the rest. If a reader
+  stops reading either, both kinds of lines can stall, launches can be lost
+  and exit can be delayed. If stdout is closed, Stillwatch stops.
+- If this part fails, launches are still monitored and stderr has one of these:
+
+      Stillwatch: software monitoring unavailable.
+      Stillwatch: software monitoring stopped unexpectedly.
+      Stillwatch: software monitoring did not stop within 5 seconds.
 
 ## App packages
 

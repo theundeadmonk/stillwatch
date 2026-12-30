@@ -22,26 +22,26 @@ const HEADER: &str = "scope\tview\tkey\tname\tpublisher\tregistered_version\t\
                       install_location\tsystem_component\n";
 
 /// Names returned per source before one more call checks for the end.
-const MAX_KEYS: u32 = 8192;
+pub const MAX_KEYS: u32 = 8192;
 /// Bytes of complete data rows written per source.
 const MAX_OUTPUT: usize = 8 << 20;
 /// A key name of at most 255 UTF-16 units and its terminator.
-const NAME_UNITS: usize = 256;
+pub const NAME_UNITS: usize = 256;
 /// The largest text limit, plus one unit for an optional final NUL.
 const DATA_BYTES: usize = (2048 + 1) * 2;
 
 const WRITE_FAILED: &str = "Stillwatch: could not write the registration list.\n";
 
 /// One place registrations are read from, with fixed output labels.
-struct Source {
+pub struct Source {
     scope: &'static str,
     view: &'static str,
-    root: HKEY,
+    pub root: HKEY,
     /// The registry view, repeated on every open of the source.
-    flag: REG_SAM_FLAGS,
+    pub flag: REG_SAM_FLAGS,
 }
 
-const SOURCES: [Source; 3] = [
+pub const SOURCES: [Source; 3] = [
     Source {
         scope: "machine",
         view: "64",
@@ -64,12 +64,12 @@ const SOURCES: [Source; 3] = [
 ];
 
 /// A registry value read from each registration.
-struct Field {
-    name: PCWSTR,
+pub struct Field {
+    pub name: PCWSTR,
     /// Accepted UTF-16 units, excluding an optional final NUL.
-    limit: usize,
+    pub limit: usize,
     #[cfg(test)]
-    label: &'static str,
+    pub label: &'static str,
 }
 
 macro_rules! field {
@@ -83,18 +83,18 @@ macro_rules! field {
     };
 }
 
-const TEXT_FIELDS: [Field; 4] = [
+pub const TEXT_FIELDS: [Field; 4] = [
     field!("DisplayName", 512),
     field!("Publisher", 512),
     field!("DisplayVersion", 128),
     field!("InstallLocation", 2048),
 ];
 
-const COMPONENT: Field = field!("SystemComponent", 0);
+pub const COMPONENT: Field = field!("SystemComponent", 0);
 
 /// The registry calls one scan makes, replaced by an in-memory registry in
-/// tests. A key closes when dropped.
-trait Registry {
+/// tests. A key closes when dropped. Software monitoring needs a few more.
+pub trait Registry {
     type Key;
     fn open_root(&self, source: &Source) -> Result<Self::Key, WIN32_ERROR>;
     /// Opens a direct child by its nul-terminated name.
@@ -121,12 +121,12 @@ trait Registry {
 }
 
 /// The Windows registry of the calling identity.
-struct System;
+pub struct System;
 
 /// Opens `path` under `parent` with `REG_OPTION_OPEN_LINK` and takes
 /// ownership of the new handle. A registry link at the final key is opened
 /// as the link itself. Windows still resolves earlier parts of `path`.
-fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
+pub fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
     let mut key = HKEY::default();
     // `parent` is a predefined or open key, `path` is nul-terminated and
     // `key` is written only on success.
@@ -233,7 +233,7 @@ struct Report {
 
 /// Why a value has no cell.
 #[derive(Debug, PartialEq, Eq)]
-enum Problem {
+pub enum Problem {
     /// Unusable: wrong type, size or encoding, or a failed read.
     Bad,
     /// The key was deleted, so the whole registration is dropped.
@@ -374,7 +374,7 @@ fn list<R: Registry>(registry: &R, source: &Source, out: &mut impl Write) -> io:
 /// Decodes a child name of `len` units returned by enumeration. `None`
 /// unless it is nonempty, terminated, free of NUL and backslash, and valid
 /// UTF-16, so a lossy or truncated name is never opened.
-fn key_name(buffer: &[u16; NAME_UNITS], len: usize) -> Option<String> {
+pub fn key_name(buffer: &[u16; NAME_UNITS], len: usize) -> Option<String> {
     if len == 0 || len >= NAME_UNITS || buffer[len] != 0 {
         return None;
     }
@@ -440,7 +440,7 @@ fn returned(status: WIN32_ERROR, len: usize, data: &[u8]) -> Result<Option<&[u8]
 }
 
 /// A string value taken literally, or empty when absent.
-fn text_value(
+pub fn text_value(
     status: WIN32_ERROR,
     kind: REG_VALUE_TYPE,
     len: usize,
@@ -458,7 +458,7 @@ fn text_value(
 
 /// A `SystemComponent` DWORD in decimal, or empty when absent or an empty
 /// string.
-fn component_value(
+pub fn component_value(
     status: WIN32_ERROR,
     kind: REG_VALUE_TYPE,
     len: usize,
