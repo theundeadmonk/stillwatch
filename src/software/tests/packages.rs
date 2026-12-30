@@ -413,7 +413,7 @@ fn a_malformed_package_of_the_same_family_leaves_a_version_change_open() {
     let bad = unread("A", "3", Unusable::Malformed);
     shop.set(&[package("A", "2"), bad]);
     assert_eq!(shop.rows(), NONE);
-    // Both were left out, so they are still new.
+    // Neither had a row, so both are still new.
     shop.set(&[package("A", "2"), package("A", "3")]);
     assert_eq!(
         shop.rows(),
@@ -528,6 +528,65 @@ fn a_package_that_was_not_read_at_first_may_be_another_version() {
     let [old, other, new] = split;
     assert_eq!(shop.rows(), [old, unknown, other, new]);
     assert_eq!(shop.notices(), [READY]);
+}
+
+#[test]
+fn a_version_that_was_not_read_beside_another_does_not_replace_it() {
+    let bad = |version| unread("A", version, Unusable::Malformed);
+    // Also if it had no name then.
+    for beside in [bad("2"), unnamed(Unusable::Malformed)] {
+        let mut shop = Shop::new(&[package("A", "1"), package("B", "1")]);
+        shop.set(&[package("A", "1"), package("B", "1"), beside.clone()]);
+        assert_eq!(shop.rows(), NONE);
+        shop.set(&[package("A", "2"), package("B", "1")]);
+        assert_eq!(shop.rows(), [removed("A", "1"), added("A", "2")]);
+        // Now it is known like any other.
+        shop.set(&[package("A", "3"), package("B", "1")]);
+        assert_eq!(shop.rows(), [changed("A", "2", "3")]);
+    }
+
+    // Nor if it is gone, which has no row as nothing was said about it.
+    let mut shop = Shop::new(&[package("A", "1")]);
+    shop.set(&[package("A", "1"), bad("2")]);
+    shop.set(&[package("A", "3")]);
+    assert_eq!(shop.rows(), [removed("A", "1"), added("A", "3")]);
+    shop.set(&[package("A", "3"), bad("4")]);
+    shop.set(&[package("A", "3")]);
+    assert_eq!(shop.rows(), NONE);
+    shop.set(&[package("A", "5")]);
+    assert_eq!(shop.rows(), [changed("A", "3", "5")]);
+
+    // Beside each other, each may be the one that replaced the old one.
+    shop.set(&[bad("6"), bad("7")]);
+    shop.set(&[package("A", "6")]);
+    assert_eq!(shop.rows(), [removed("A", "5"), added("A", "6")]);
+}
+
+#[test]
+fn a_new_version_that_is_read_late_still_replaces_the_only_other() {
+    let mut shop = Shop::new(&[package("A", "1")]);
+    // The old one was gone when it appeared.
+    shop.set(&[unread("A", "2", Unusable::Malformed)]);
+    assert_eq!(shop.rows(), NONE);
+    shop.set(&[package("A", "2")]);
+    assert_eq!(shop.rows(), [changed("A", "1", "2")]);
+}
+
+#[test]
+fn new_packages_that_were_not_read_count_towards_the_limit_once() {
+    let many = |range: std::ops::Range<u32>| range.map(|i| package(&format!("P{i}"), "1"));
+    let bad = || unread("New", "1", Unusable::Malformed);
+    let first: Vec<_> = many(0..MAX_KEYS - 1).collect();
+    let mut shop = Shop::new(&first);
+    shop.set(&[&first[..], &[bad()]].concat());
+    // Kept with the one that is gone, there is no room for another.
+    let moved: Vec<_> = many(1..MAX_KEYS).chain([bad()]).collect();
+    shop.set(&moved);
+    assert_eq!(shop.rows(), NONE);
+    // Read, it takes no more room than before.
+    shop.set(&[&first[..], &[package("New", "1")]].concat());
+    assert_eq!(shop.rows(), [added("New", "1")]);
+    assert_eq!(shop.notices(), [INCOMPLETE, RESTORED]);
 }
 
 #[test]
@@ -686,22 +745,82 @@ fn a_failed_subscription_is_replaced_and_the_packages_read_again() {
     assert_eq!((log.lists, log.attempts), (vec![1000], vec![1000]));
     assert_eq!(shop.rows(), [changed("A", "1", "2")]);
     assert_eq!(shop.notices(), [INCOMPLETE, RESTORED]);
-    // One that fails again and again slows down, and so do the lists that follow.
-    let mut lists = 0;
-    for _ in 0..60 {
+    // One that fails again and again slows down, but the packages are read at once after
+    // each one that works.
+    let delays = [2, 4, 8, 16, 32, 60, 60];
+    for (at, delay) in delays.into_iter().enumerate() {
+        shop.store.quietly(&[package("A", &at.to_string())]);
         shop.store.fail();
-        lists += shop.run(Duration::from_secs(10)).lists.len();
+        let log = shop.run(Duration::from_secs(delay));
+        assert_eq!(log.lists, [u128::from(delay) * 1000]);
+        assert_eq!(log.lists, log.attempts);
+        assert_eq!(shop.rows().len(), 1);
+        assert_eq!(shop.notices(), [INCOMPLETE, RESTORED]);
     }
-    // Only after the first of them the packages are read at once.
-    assert_eq!(lists, 1);
-    assert_eq!(shop.rows(), NONE);
-    assert_eq!(shop.notices(), [INCOMPLETE, RESTORED, INCOMPLETE]);
-    // Once one lasts, the packages are read again.
-    let log = shop.run(MINUTE * 2);
-    assert_eq!(
-        (log.lists.len(), shop.notices()),
-        (1, vec![RESTORED.into()])
-    );
+    // Once one lasts, it starts over.
+    shop.run(MINUTE);
+    shop.store.fail();
+    assert_eq!(shop.run(MINUTE).lists, [1000]);
+}
+
+/// Something that makes a list unusable.
+type Trouble = fn(&mut Shelf);
+
+const TROUBLES: [Trouble; 4] = [
+    |shelf| shelf.broken = true,
+    |shelf| shelf.busy = u32::MAX,
+    |shelf| shelf.packages.clear(),
+    |shelf| {
+        let many = (0..=MAX_KEYS).map(|i| package(&format!("P{i}"), "1"));
+        shelf.packages = many.collect();
+    },
+];
+
+#[test]
+fn an_unusable_list_does_not_put_off_the_next_check() {
+    let quarter = QUARTER.as_millis();
+    for trouble in TROUBLES {
+        for lost in [false, true] {
+            // Read completely when it began.
+            let mut shop = Shop::unread(&[package("A", "1")]);
+            shop.run(MINUTE * 14);
+            trouble(&mut shop.store.0.borrow_mut());
+            shop.store.0.borrow_mut().unsteady = lost;
+            shop.store.hint();
+            shop.run(Duration::from_millis(350));
+            assert_eq!(shop.store.0.borrow().lists, 2);
+            shop.store.0.borrow_mut().disabled = true;
+            shop.store.fail();
+            // It is still made 15 minutes after the first list, and the next one after
+            // that although this one is of no use either.
+            let log = shop.run(MINUTE * 32);
+            let past = (MINUTE * 14).as_millis() + 350;
+            let lists: Vec<_> = log.lists.iter().map(|ms| ms + past).collect();
+            assert_eq!(lists, [quarter, quarter * 2, quarter * 3]);
+            assert_eq!(shop.rows(), NONE);
+            assert_eq!(shop.notices(), [READY, INCOMPLETE]);
+        }
+    }
+}
+
+#[test]
+fn an_unusable_check_is_repeated_only_at_its_own_pace() {
+    // How often the packages are read in the minute from when a check is due.
+    for (trouble, lists) in TROUBLES.into_iter().zip([6, 8, 6, 1]) {
+        let mut shop = Shop::unread(&[package("A", "1")]);
+        shop.run(MINUTE * 14);
+        trouble(&mut shop.store.0.borrow_mut());
+        let log = shop.run(MINUTE * 2);
+        assert_eq!(log.lists[0], MINUTE.as_millis());
+        assert_eq!(log.attempts, [MINUTE.as_millis()]);
+        assert_eq!(log.lists.len(), lists);
+        // The next one is due as usual, with a new subscription.
+        let log = shop.run(MINUTE * 14);
+        assert_eq!(log.attempts, [(MINUTE * 14).as_millis()]);
+        assert_eq!(log.lists.last(), log.attempts.last());
+        assert_eq!(shop.rows(), NONE);
+        assert_eq!(shop.notices(), [READY, INCOMPLETE]);
+    }
 }
 
 #[test]
@@ -755,7 +874,6 @@ fn without_a_subscription_nothing_speeds_up_the_next_list() {
 #[test]
 fn a_lost_subscription_cancels_the_lists_that_were_planned() {
     let ms = Duration::from_millis;
-    type Trouble = fn(&mut Shelf);
     let losses: [(Trouble, Duration); 4] = [
         // After a hint, a failed list, an overlapped one, and three of them.
         (|_| {}, ms(100)),
@@ -824,8 +942,8 @@ fn a_list_that_turned_empty_is_not_believed() {
     let mut shop = Shop::new(&[package("A", "1")]);
     shop.store.set(&[]);
     let log = shop.run(QUARTER);
-    // Retried like a failure, but not for long.
-    assert_eq!(log.lists.len(), 8);
+    // Retried like a failure, but not for long. The last one is the ordinary check.
+    assert_eq!(log.lists.len(), 9);
     assert_eq!(
         (shop.rows(), shop.notices()),
         (vec![], vec![INCOMPLETE.into()])
