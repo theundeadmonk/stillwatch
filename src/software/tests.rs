@@ -888,6 +888,45 @@ fn a_child_that_may_be_readable_later_is_retried_and_then_added() {
 }
 
 #[test]
+fn a_child_that_may_be_readable_later_holds_up_no_other_unread_one() {
+    let failing = |key, status| {
+        let mut child = app(key, "1");
+        child.query = status;
+        child
+    };
+    let old = failing("Old", ERROR_NO_SYSTEM_RESOURCES);
+    let mut trial = Trial::new(std::slice::from_ref(&old));
+    trial.notices();
+    trial.fake.set(
+        M64,
+        &[
+            malformed("Bad"),
+            failing("Denied", ERROR_ACCESS_DENIED),
+            malformed("GoneBad"),
+            failing("GoneDenied", ERROR_ACCESS_DENIED),
+            failing("Later", ERROR_NO_SYSTEM_RESOURCES),
+            old,
+        ],
+    );
+    trial.run(Duration::from_secs(2));
+    assert_eq!(trial.rows(), NONE);
+    // The bad and denied keys were remembered although another one may be read later.
+    let later = failing("Later", ERROR_NO_SYSTEM_RESOURCES);
+    let read = [app("Bad", "1"), app("Denied", "1"), later, app("Old", "1")];
+    trial.fake.set(M64, &read);
+    trial.run(Duration::from_secs(2));
+    let gone = |key| format!("software\tremoved\tmachine\tregistry64\t{key}\t\t\t\t\t\t");
+    assert_eq!(trial.rows(), [gone("GoneBad"), gone("GoneDenied")]);
+    assert_eq!(trial.notices(), NONE);
+    // That one is still retried, and added once it is read.
+    quietly(&trial, |children| children[2] = app("Later", "1"));
+    trial.run(Duration::from_secs(60));
+    assert_eq!(trial.rows(), [row("added", "", "Later", ["", "1"])]);
+    assert_eq!(trial.notices(), [READY]);
+    assert_eq!(trial.run(HOUR), [None]);
+}
+
+#[test]
 fn a_missing_root_is_empty_only_below_its_parent() {
     let missing = |name| Some((name, ERROR_FILE_NOT_FOUND));
     let fake = Fake::new();

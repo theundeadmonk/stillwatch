@@ -795,7 +795,9 @@ completely once, it prints no lines at all.
   changes.
 - A registration that could not be read when it was first seen is filled in
   without a line once it can be. If it appeared while Stillwatch was running,
-  its `added` line is therefore never printed.
+  its `added` line is therefore never printed. Only after an error that may
+  pass, other than denied access, is it left out and still reported as added
+  once it can be read.
 - While a source has a subkey name that cannot be decoded, removals from that
   source are not reported.
 - Each source keeps at most 8,192 registrations and 8 MiB of text. Past

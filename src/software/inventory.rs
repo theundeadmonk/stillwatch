@@ -86,11 +86,12 @@ struct Details {
     component: Box<str>,
 }
 
-/// One registration. Without details it is known to exist but was never read.
+/// One registration.
 struct Entry {
     /// A name that `key_name` accepts, with its final NUL.
     key: Vec<u16>,
-    details: Option<Details>,
+    /// If a kept entry has none, it is known to exist but was never read.
+    details: std::result::Result<Details, Unread>,
 }
 
 impl Entry {
@@ -132,7 +133,7 @@ fn line(labels: [&str; 2], old: Option<&Entry>, new: Option<&Entry>) -> String {
         })
     };
     let details = |entry: Option<&Entry>, value: fn(&Details) -> &str| {
-        let details = entry.and_then(|entry| entry.details.as_ref());
+        let details = entry.and_then(|entry| entry.details.as_ref().ok());
         details.map_or_else(String::new, |details| escape(value(details)))
     };
     let last = new.or(old);
@@ -212,9 +213,9 @@ enum Step {
     Update,
     /// New and read.
     Add,
-    /// New but unusable: kept without a row, and filled in without one later.
+    /// New but bad or denied: kept without a row, and filled in without one later.
     Remember,
-    /// New and not read, but another pass follows.
+    /// New and not read, but left to another pass, which may still add it.
     Skip,
 }
 
@@ -437,9 +438,6 @@ impl<L: Live> State<L> {
                             *step = Step::Keep;
                         }
                     }
-                    // Left to the pass that follows, which may read it. That is unlikely
-                    // for a denied key, which holds up nothing here.
-                    Step::Remember if !stable || pass.missed => *step = Step::Skip,
                     Step::Update => {
                         old.next();
                     }
@@ -469,7 +467,7 @@ impl<L: Live> State<L> {
             }
             return next;
         };
-        if spent {
+        if !stable || spent {
             for step in &mut steps {
                 match step {
                     Step::Remove => *step = Step::Keep,
@@ -556,22 +554,14 @@ fn list<L: Live>(live: &L, source: &Source, root: &L::Key, host: &impl Host) -> 
             continue;
         }
         let key = name[..=len].to_vec();
-        let details = match describe(live, source, root, &key) {
-            Ok(details) => Some(details),
-            Err(Unread::Bad) => {
-                pass.bad = true;
-                None
-            }
-            Err(Unread::Denied) => {
-                pass.denied = true;
-                None
-            }
-            Err(Unread::Missed) => {
-                pass.missed = true;
-                None
-            }
-        };
-        text += size(&key, details.as_ref());
+        let details = describe(live, source, root, &key);
+        match details {
+            Ok(_) => {}
+            Err(Unread::Bad) => pass.bad = true,
+            Err(Unread::Denied) => pass.denied = true,
+            Err(Unread::Missed) => pass.missed = true,
+        }
+        text += size(&key, details.as_ref().ok());
         if text > MAX_TEXT {
             pass.end = End::Limit;
             break;
@@ -641,7 +631,7 @@ fn usable(
 }
 
 /// Merges two ordered lists into one step per key, in order. It takes every key that is
-/// not listed as removed and every new one without details as one to remember.
+/// not listed as removed, and skips only the new ones that the next pass may read.
 fn compare(old: &[Entry], new: &[Entry]) -> Vec<Step> {
     let mut steps = Vec::with_capacity(old.len().max(new.len()));
     let (mut old, mut new) = (old.iter().peekable(), new.iter().peekable());
@@ -656,11 +646,12 @@ fn compare(old: &[Entry], new: &[Entry]) -> Vec<Step> {
         if order.is_le() {
             old.next();
         }
-        steps.push(match order {
-            Ordering::Less => Step::Remove,
-            Ordering::Equal => Step::Update,
-            Ordering::Greater if listed.is_some_and(|entry| entry.details.is_some()) => Step::Add,
-            Ordering::Greater => Step::Remember,
+        steps.push(match (order, listed.map(|entry| &entry.details)) {
+            (Ordering::Less, _) => Step::Remove,
+            (Ordering::Equal, _) => Step::Update,
+            (_, Some(Ok(_))) => Step::Add,
+            (_, Some(Err(Unread::Missed))) => Step::Skip,
+            _ => Step::Remember,
         });
     }
 }
@@ -684,7 +675,7 @@ fn fits(old: &[Entry], new: &[Entry], steps: &[Step]) -> bool {
             }
         };
         let kept = [listed, known].into_iter().flatten();
-        let kept = kept.filter_map(|entry| entry.details.as_ref()).next();
+        let kept = kept.filter_map(|entry| entry.details.as_ref().ok()).next();
         if let Some(entry) = listed.or(known) {
             keys += 1;
             text += size(&entry.key, kept);
@@ -716,10 +707,12 @@ fn commit(
                 let (Some(old), Some(mut new)) = (old.next(), new.next()) else {
                     return;
                 };
-                if new.details.is_none() {
-                    new.details = old.details;
-                } else if old.details.is_some() && old.details != new.details {
-                    host.row(&line(labels, Some(&old), Some(&new)));
+                match (&old.details, &new.details) {
+                    (_, Err(_)) => new.details = old.details,
+                    (Ok(known), Ok(read)) if known != read => {
+                        host.row(&line(labels, Some(&old), Some(&new)));
+                    }
+                    _ => {}
                 }
                 entries.push(new);
             }
