@@ -846,24 +846,28 @@ publisher name is not used. The notices are the same as above, with
   `component` is always blank.
 - An update replaces one full name with another. It is one `changed` line if
   the old version was the only one of its family, package types, architecture
-  and resource ID, and the new one is too. Otherwise, there is a line for
-  each version that was added or removed.
+  and resource ID, and the new one is too. Otherwise, or if another version
+  that Stillwatch never managed to read may have been there too, there is a
+  line for each version that was added or removed.
 - Windows writes events about deployments of any account to the
   `Microsoft-Windows-AppXDeploymentServer/Operational` log. Stillwatch
   subscribes to new ones and takes each only as a hint to read its own
   packages again. It does not read what an event says and never changes the
   log. It reads the packages once there was no hint for 350 ms, or 2 seconds
   after the first one.
-- Hints can be missing. So 15 minutes after the last complete list, Stillwatch
+- Hints can be missing. So after 15 minutes without a list, Stillwatch
   subscribes anew and reads the packages again. Time that the computer sleeps
   can delay this. Registrations are not read again like this.
 - If the log is disabled or the subscription fails, the source is incomplete.
   Stillwatch tries to subscribe again after 1 second, then less and less
   often, at least once a minute, and reads the packages as soon as that works.
-  Until then it only reads them every 15 minutes. New packages are still
+  Until then it only reads them at startup and every 15 minutes, even if a list
+  fails. If the subscription keeps failing within a minute, the packages are
+  read again once it has lasted that long. New packages are still
   reported then, but removed or replaced ones only after hints are back, as
   the list may have been read in the middle of a change.
-- A list that ends with an error, or during which there was a hint, is not
+- The shorter delays below only apply while the subscription works. A list that
+  ends with an error, or during which there was a hint, is not
   used at all. After an error, it is read again after 1 second, then less and
   less often, at least once a minute. After three lists in a row with a hint,
   the source is incomplete and the next ones are delayed in the same way.
@@ -874,10 +878,11 @@ publisher name is not used. The notices are the same as above, with
   again up to 7 times within about 2 minutes, otherwise after the next hint or
   15 minutes.
 - If a package has no usable full name, version changes of others wait too. If
-  that was so in the first list, no package is reported as added until a list
-  had full data for all, as it could be the one that had no name.
-- If there were packages before, an empty list is not believed. The source is
-  then incomplete and keeps what it had.
+  that was so in the first list, new packages are recorded without a line until
+  a list had full data for all, as any could be the one that had no name. For
+  the same reason, an update then only shows the old version as removed.
+- If Windows listed any package before, an empty list is not believed. The
+  source is then incomplete and keeps what it had.
 - At most 8,192 packages are kept. Past that, the source is incomplete and its
   changes are not reported until it is within the limit again.
 - A line says that the account's list changed. It does not show whether the

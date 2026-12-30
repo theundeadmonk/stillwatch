@@ -3,6 +3,8 @@
 //!
 //! Windows only hints that some package may have changed, and may miss to do so. So the
 //! packages are also read, and the hints subscribed to anew, once they are `AGE` old.
+//! While there is no subscription, that is the only time they are read, as retries and
+//! hints then have nothing to go by.
 //! As in `inventory`, all of it runs on one thread, and tests use a list of their own.
 
 use super::inventory::{Host, MAX_RETRY, MAX_TEXT, OVERLAPS, RETRY, Standing, backoff, line};
@@ -101,12 +103,18 @@ pub struct Packages<D: Deployment> {
     renew: Instant,
     /// Subscriptions in a row that failed or did not last.
     losses: u32,
+    /// Those of them that seemed to work at first.
+    flaps: u32,
     /// The hints that were taken into account.
     seen: u64,
-    /// After a hint, when to read the packages unless there is another one.
+    /// After a hint, when to read the packages unless there is another one. Like `due`,
+    /// it only counts with a subscription.
     quiet: Option<Instant>,
-    /// When to read the packages in any case.
-    due: Instant,
+    /// When to read the packages before they are `stale`, even if hints go on.
+    due: Option<Instant>,
+    /// When to read the packages in any case: `AGE` after the last pass began, however
+    /// that ended.
+    stale: Instant,
     /// Passes in a row that failed at least in part.
     retries: u32,
     /// Passes in a row that hints overlapped.
@@ -115,6 +123,8 @@ pub struct Packages<D: Deployment> {
     known: Option<Known>,
     /// One of the packages there at first had no usable name and may still turn up.
     hidden: bool,
+    /// Windows listed a package before, even if it had no name or was not kept.
+    populated: bool,
     standing: Standing,
 }
 
@@ -127,13 +137,16 @@ impl<D: Deployment> Packages<D> {
             subscribed: now,
             renew: now,
             losses: 0,
+            flaps: 0,
             seen: 0,
             quiet: None,
-            due: now,
+            due: None,
+            stale: now,
             retries: 0,
             overlaps: 0,
             known: None,
             hidden: false,
+            populated: false,
             standing: Standing::default(),
         }
     }
@@ -144,7 +157,13 @@ impl<D: Deployment> Packages<D> {
     }
 
     fn read_at(&self) -> Instant {
-        self.quiet.map_or(self.due, |quiet| quiet.min(self.due))
+        let mut at = self.stale;
+        if self.subscription.is_some() {
+            for sooner in [self.quiet, self.due].into_iter().flatten() {
+                at = at.min(sooner);
+            }
+        }
+        at
     }
 
     /// Whether a hint needs a turn at once. Those that follow the first one do not, so
@@ -159,6 +178,7 @@ impl<D: Deployment> Packages<D> {
         self.notice_hints(host.now());
         if self.read_at() <= host.now() {
             self.pass(host);
+            self.notice_loss(host);
         }
     }
 
@@ -166,32 +186,57 @@ impl<D: Deployment> Packages<D> {
         (self.subscription.as_ref()).is_some_and(|working| !self.source.failed(working))
     }
 
+    /// Gives up a subscription that failed.
+    fn notice_loss(&mut self, host: &mut impl Host) {
+        if self.subscription.is_none() || self.works() {
+            return;
+        }
+        self.subscription = None;
+        if host.now() - self.subscribed >= MAX_RETRY {
+            (self.losses, self.flaps) = (0, 0);
+        } else {
+            self.flaps = self.flaps.saturating_add(1);
+        }
+        self.retry_later(host);
+    }
+
+    /// Plans to subscribe again after a delay that grows with each failure.
+    fn retry_later(&mut self, host: &mut impl Host) {
+        self.renew = host.now() + backoff(self.losses);
+        // At the longest delay, higher counts make no difference.
+        self.losses = (self.losses + 1).min(16);
+        self.standing.announce(true, LABELS, host);
+    }
+
     /// Replaces a subscription that failed or is old, and has the packages read after
     /// that, as hints may have been missed.
     fn keep_subscribed(&mut self, host: &mut impl Host) {
+        self.notice_loss(host);
         let now = host.now();
-        let lost = self.subscription.is_some() && !self.works();
-        if !lost && now < self.renew {
+        if now < self.renew {
             return;
         }
-        // Closed first, so there are never two.
-        if self.subscription.take().is_some() && now - self.subscribed >= MAX_RETRY {
-            self.losses = 0;
+        // Closed first, so there are never two. One that worked until now says nothing
+        // about earlier failures.
+        if self.subscription.take().is_some() {
+            (self.losses, self.flaps) = (0, 0);
         }
-        // One that was just lost is replaced after a delay, in case that repeats.
-        if !lost {
-            self.subscription = self.source.subscribe();
+        self.subscription = self.source.subscribe();
+        // An error may already have been reported for it.
+        if !self.works() {
+            self.subscription = None;
+            self.retry_later(host);
+            return;
         }
-        if self.subscription.is_some() {
-            self.subscribed = now;
-            self.renew = now + AGE;
-            self.due = now;
+        self.subscribed = now;
+        self.renew = now + AGE;
+        // If it keeps failing soon after, it must first last for a while.
+        let wait = if self.flaps > 1 {
+            MAX_RETRY
         } else {
-            self.renew = now + backoff(self.losses);
-            // At the longest delay, higher counts make no difference.
-            self.losses = (self.losses + 1).min(16);
-            self.standing.announce(true, LABELS, host);
-        }
+            Duration::ZERO
+        };
+        (self.quiet, self.due) = (None, Some(now + wait));
     }
 
     /// Plans a pass for once the hints pause.
@@ -207,7 +252,8 @@ impl<D: Deployment> Packages<D> {
                 // Hints cannot speed up the passes over a failing list much.
                 let delay = if self.retries > 0 { RETRY } else { QUIET };
                 self.quiet = Some(now + delay);
-                self.due = self.due.min(now + LONGEST);
+                let longest = now + LONGEST;
+                self.due = Some(self.due.map_or(longest, |due| due.min(longest)));
             }
             Some(quiet) if quiet <= now => self.quiet = Some(now + QUIET),
             Some(_) => return,
@@ -218,12 +264,15 @@ impl<D: Deployment> Packages<D> {
     /// Reads the packages, reports what changed and plans the next pass.
     fn pass(&mut self, host: &mut impl Host) {
         let start = host.now();
-        self.quiet = None;
+        (self.quiet, self.due) = (None, None);
+        self.stale = start + AGE;
         self.seen = self.source.hints();
         let pass = self.list(host);
         if host.cancelled() {
             return;
         }
+        let empty = pass.found.is_empty() && !pass.unnamed;
+        self.populated |= !empty;
         let now = host.now();
         let hints = self.source.hints();
         // A change also explains a failure, so it comes first. Nothing read is used.
@@ -233,10 +282,10 @@ impl<D: Deployment> Packages<D> {
             if let Some(more) = self.overlaps.checked_sub(OVERLAPS) {
                 self.standing.announce(true, LABELS, host);
                 // Further hints change nothing until then.
-                self.due = now + backoff(more);
-                self.quiet = Some(self.due);
+                self.due = Some(now + backoff(more));
+                self.quiet = self.due;
             } else {
-                self.due = now + LONGEST;
+                self.due = Some(now + LONGEST);
                 self.quiet = Some(now + QUIET);
             }
             return;
@@ -244,7 +293,7 @@ impl<D: Deployment> Packages<D> {
         self.overlaps = 0;
         if pass.end == End::Failed {
             self.standing.announce(true, LABELS, host);
-            self.due = now + backoff(self.retries);
+            self.due = Some(now + backoff(self.retries));
             self.retries = (self.retries + 1).min(16);
             return;
         }
@@ -253,17 +302,12 @@ impl<D: Deployment> Packages<D> {
             self.renew = start + AGE;
         }
         // An account that had packages is not believed to have none left.
-        let vanished = pass.found.is_empty()
-            && !pass.unnamed
-            && self.known.as_ref().is_some_and(|known| !known.is_empty());
-        if (pass.failed || vanished) && self.retries < ROW_RETRIES {
-            self.due = now + backoff(self.retries);
+        let vanished = empty && self.populated;
+        if !pass.failed && !vanished {
+            self.retries = 0;
+        } else if self.retries < ROW_RETRIES {
+            self.due = Some(now + backoff(self.retries));
             self.retries += 1;
-        } else {
-            self.due = start + AGE;
-            if !pass.failed && !vanished {
-                self.retries = 0;
-            }
         }
         let gap = !works || pass.unnamed || pass.unread || vanished || pass.end == End::Limit;
         let kept = pass.end == End::Limit || vanished || self.apply(pass, works, host);
@@ -316,7 +360,9 @@ impl<D: Deployment> Packages<D> {
         let named = works && !pass.unnamed;
         // Removals wait until everything could be read.
         let certain = named && !pass.unread;
-        let changes = compare(known, &found, named, certain);
+        // Any new package may be the one that had no name at first, and so neither new
+        // nor a replacement.
+        let changes = compare(known, &found, named, certain, self.hidden);
         let removed = changes.iter().filter(|change| change.old.is_some()).count();
         let added = changes.iter().filter(|change| change.new.is_some()).count();
         if known.len() + added - removed > MAX_PACKAGES {
@@ -334,7 +380,6 @@ impl<D: Deployment> Packages<D> {
             }
             let before = (old.as_ref()).and_then(|name| known.remove(name)).flatten();
             let after = (new.as_ref()).and_then(|name| found.remove(name)).flatten();
-            // Any new package may be the one that had no name at first.
             if old.is_some() || !self.hidden {
                 host.row(&row(&old, &new, before.as_ref(), after.as_ref()));
             }
@@ -349,17 +394,23 @@ impl<D: Deployment> Packages<D> {
 }
 
 /// The changes from `known` to `found` that are beyond doubt: removals only if the list
-/// is `certain`, and replacements only if all of it is at least `named`.
-fn compare(known: &Known, found: &Known, named: bool, certain: bool) -> Vec<Change> {
+/// is `certain`, and replacements only if all of it is at least `named` and no known
+/// package is `hidden`.
+fn compare(known: &Known, found: &Known, named: bool, certain: bool, hidden: bool) -> Vec<Change> {
     let mut groups: BTreeMap<&Group, Versions> = BTreeMap::new();
+    // Known or listed, but in an unknown group.
+    let (mut lost, mut unplaced) = (Vec::new(), Vec::new());
     for (name, details) in known {
-        if let Some(details) = details {
-            let versions = groups.entry(&details.group).or_default();
-            if found.contains_key(name) {
-                versions.kept += 1;
-            } else {
+        let listed = found.get(name);
+        // One that was never read may have been read now.
+        match (details.as_ref().or(listed.and_then(Option::as_ref)), listed) {
+            (Some(details), Some(_)) => groups.entry(&details.group).or_default().kept += 1,
+            (Some(details), None) => {
+                let versions = groups.entry(&details.group).or_default();
                 versions.gone.push(name);
             }
+            (None, Some(_)) => unplaced.push(name),
+            (None, None) => lost.push(name),
         }
     }
     let new = || {
@@ -371,24 +422,28 @@ fn compare(known: &Known, found: &Known, named: bool, certain: bool) -> Vec<Chan
     for (_, details) in new() {
         groups.entry(&details.group).or_default().new += 1;
     }
-    // Listed, but in an unknown group.
-    let unplaced: Vec<&str> = found
-        .iter()
-        .filter(|(name, details)| details.is_none() && !matches!(known.get(*name), Some(Some(_))))
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let unread = found.iter().filter(|(_, details)| details.is_none());
+    unplaced.extend(
+        unread
+            .map(|(name, _)| name)
+            .filter(|name| !known.contains_key(*name)),
+    );
 
     let mut replaced: BTreeMap<&str, &str> = BTreeMap::new();
     let mut added = Vec::new();
     for (name, details) in new() {
         let versions = &groups[&details.group];
-        let sure =
-            named && !(unplaced.iter()).any(|name| same_family(name, &details.group.family_name));
+        let related = |names: &[&String]| {
+            let family = &details.group.family_name;
+            names.iter().any(|name| same_family(name, family))
+        };
+        let sure = named && !related(&unplaced);
         match versions.gone[..] {
             // It may replace one of these, which only a later pass can tell.
             [_, ..] if !sure => {}
-            // Only one version before and after. Others exist side by side.
-            [gone] if versions.kept == 0 && versions.new == 1 => {
+            // Only one version before and after. Others exist side by side, which cannot
+            // be ruled out for one that was never read and is gone.
+            [gone] if versions.kept == 0 && versions.new == 1 && !hidden && !related(&lost) => {
                 replaced.insert(gone, name);
             }
             _ => added.push(name),

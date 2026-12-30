@@ -17,6 +17,8 @@ struct Shelf {
     /// The subscription fails during the next list.
     unsteady: bool,
     disabled: bool,
+    /// Subscriptions are returned, but an error was already reported for them.
+    stillborn: bool,
     hints: u64,
     /// Set by a hint or error, and reset by the wait that it ends.
     wake: bool,
@@ -73,6 +75,10 @@ impl Deployment for Store {
         shelf.attempts += 1;
         if shelf.disabled {
             return None;
+        }
+        if shelf.stillborn {
+            shelf.failed = shelf.attempts;
+            shelf.wake = true;
         }
         shelf.open = 1;
         Some(Subscription(shelf.attempts, self.clone()))
@@ -437,7 +443,7 @@ fn a_package_without_a_name_at_first_is_never_reported_as_added() {
         package("A", "1"),
     ]);
     assert_eq!(shop.rows(), NONE);
-    // A version change stays open, as the old one may be the one without a name.
+    // The old version may be the one that has no name now.
     shop.set(&[nameless, package("Old", "1"), package("A", "2")]);
     assert_eq!(shop.rows(), NONE);
     let all = [
@@ -446,11 +452,82 @@ fn a_package_without_a_name_at_first_is_never_reported_as_added() {
         package("A", "2"),
     ];
     shop.set(&all);
-    assert_eq!(shop.rows(), [changed("A", "1", "2")]);
+    // The new version may have been there at first too, without a name.
+    assert_eq!(shop.rows(), [removed("A", "1")]);
     assert_eq!(shop.notices(), [READY]);
-    // Now all are known, so the next one is new.
-    shop.set(&[&all[..], &[package("New", "1")]].concat());
-    assert_eq!(shop.rows(), [added("New", "1")]);
+    // Now all are known, so the next ones are new.
+    shop.set(&[&all[..2], &[package("A", "3"), package("New", "1")]].concat());
+    assert_eq!(shop.rows(), [changed("A", "2", "3"), added("New", "1")]);
+}
+
+#[test]
+fn a_list_of_packages_without_names_that_turned_empty_is_not_believed() {
+    let nameless = unnamed(Unusable::Malformed);
+    let mut shop = Shop::unread(&[nameless]);
+    shop.settle();
+    shop.set(&[]);
+    assert_eq!(
+        (shop.rows(), shop.notices()),
+        (vec![], vec![INCOMPLETE.into()])
+    );
+    // It was there at first.
+    shop.set(&[package("A", "1")]);
+    shop.run(Duration::from_secs(1));
+    assert_eq!((shop.rows(), shop.notices()), (vec![], vec![READY.into()]));
+    shop.set(&[package("A", "1"), package("B", "1")]);
+    assert_eq!(shop.rows(), [added("B", "1")]);
+
+    // Nor is an empty list the first complete one if others were not.
+    let mut shop = Shop::unread(&[package("A", "1")]);
+    shop.store.0.borrow_mut().broken = true;
+    shop.settle();
+    shop.store.0.borrow_mut().broken = false;
+    shop.store.quietly(&[]);
+    shop.run(Duration::from_secs(1));
+    shop.store.set(&[package("A", "1")]);
+    shop.run(Duration::from_secs(2));
+    assert_eq!(
+        (shop.rows(), shop.notices()),
+        (vec![], vec![INCOMPLETE.into(), READY.into()])
+    );
+}
+
+#[test]
+fn a_package_that_was_not_read_at_first_may_be_another_version() {
+    let first = [
+        package("A", "1"),
+        unread("A", "2", Unusable::Malformed),
+        package("B", "1"),
+    ];
+    let start = || {
+        let mut shop = Shop::unread(&first);
+        shop.settle();
+        assert_eq!(shop.notices(), [INCOMPLETE]);
+        shop
+    };
+    let split = [removed("A", "1"), changed("B", "1", "2"), added("A", "3")];
+    // Once it is read, it was there beside the old version. Others are not affected.
+    let mut shop = start();
+    shop.set(&[package("A", "2"), package("A", "3"), package("B", "2")]);
+    assert_eq!(shop.rows(), split);
+    assert_eq!(shop.notices(), [READY]);
+
+    // The same if something else cannot be read, though the removal then waits.
+    let mut shop = start();
+    let bad = unread("Bad", "1", Unusable::Malformed);
+    let rest = [package("A", "2"), package("A", "3"), package("B", "2")];
+    shop.set(&[&rest[..], &[bad]].concat());
+    assert_eq!(shop.rows(), split[1..]);
+    shop.set(&rest);
+    assert_eq!(shop.rows(), split[..1]);
+
+    // If it is gone, nobody knows.
+    let mut shop = start();
+    shop.set(&[package("A", "3"), package("B", "2")]);
+    let unknown = "software\tremoved\tcurrent\tpackage\tA_2_x64__pub\t\t\t\t\t\t".to_owned();
+    let [old, other, new] = split;
+    assert_eq!(shop.rows(), [old, unknown, other, new]);
+    assert_eq!(shop.notices(), [READY]);
 }
 
 #[test]
@@ -615,8 +692,119 @@ fn a_failed_subscription_is_replaced_and_the_packages_read_again() {
         shop.store.fail();
         lists += shop.run(Duration::from_secs(10)).lists.len();
     }
-    assert!(lists <= 16, "{lists}");
+    // Only after the first of them the packages are read at once.
+    assert_eq!(lists, 1);
     assert_eq!(shop.rows(), NONE);
+    assert_eq!(shop.notices(), [INCOMPLETE, RESTORED, INCOMPLETE]);
+    // Once one lasts, the packages are read again.
+    let log = shop.run(MINUTE * 2);
+    assert_eq!(
+        (log.lists.len(), shop.notices()),
+        (1, vec![RESTORED.into()])
+    );
+}
+
+#[test]
+fn without_a_subscription_nothing_speeds_up_the_next_list() {
+    let states: [fn(&mut Shelf); 2] = [
+        |shelf| shelf.disabled = true,
+        |shelf| {
+            shelf.stillborn = true;
+        },
+    ];
+    let troubles: [fn(&mut Shelf); 5] = [
+        |_| {},
+        |shelf| shelf.broken = true,
+        |shelf| shelf.busy = u32::MAX,
+        |shelf| shelf.packages.push(unread("B", "1", Unusable::Failed)),
+        |shelf| shelf.packages.push(package("A", "1")),
+    ];
+    for (state, trouble) in states
+        .iter()
+        .flat_map(|state| troubles.iter().map(move |trouble| (state, trouble)))
+    {
+        let mut shop = Shop::unread(&[package("A", "1")]);
+        state(&mut shop.store.0.borrow_mut());
+        trouble(&mut shop.store.0.borrow_mut());
+        let count = shop.store.0.borrow().packages.len();
+        let log = shop.run(QUARTER * 2 + MINUTE / 2);
+        let quarter = QUARTER.as_millis();
+        assert_eq!(log.lists, [0, quarter, quarter * 2]);
+        let seconds: Vec<_> = log.attempts.iter().map(|ms| ms / 1000).collect();
+        assert_eq!(seconds[..8], [0, 1, 3, 7, 15, 31, 63, 123]);
+        assert!(seconds[7..].windows(2).all(|pair| pair[1] - pair[0] == 60));
+        assert_eq!(
+            (shop.rows(), shop.notices()),
+            (vec![], vec![INCOMPLETE.into()])
+        );
+        assert_eq!(shop.store.0.borrow().open, 0);
+        // Once all is well again, the packages are read with the first subscription.
+        {
+            let shelf = &mut *shop.store.0.borrow_mut();
+            (shelf.disabled, shelf.stillborn, shelf.broken) = (false, false, false);
+            shelf.busy = 0;
+            shelf.packages = vec![package("A", "1"), package("B", "1")];
+            shelf.packages.truncate(count);
+        }
+        let log = shop.run(MINUTE);
+        assert_eq!((log.lists.len(), &log.lists), (1, &log.attempts));
+        assert_eq!((shop.rows(), shop.notices()), (vec![], vec![READY.into()]));
+    }
+}
+
+#[test]
+fn a_lost_subscription_cancels_the_lists_that_were_planned() {
+    let ms = Duration::from_millis;
+    type Trouble = fn(&mut Shelf);
+    let losses: [(Trouble, Duration); 4] = [
+        // After a hint, a failed list, an overlapped one, and three of them.
+        (|_| {}, ms(100)),
+        (|shelf| shelf.broken = true, ms(500)),
+        (|shelf| shelf.busy = u32::MAX, ms(400)),
+        (|shelf| shelf.busy = u32::MAX, ms(1200)),
+    ];
+    for (trouble, time) in losses {
+        let mut shop = Shop::new(&[package("A", "1")]);
+        trouble(&mut shop.store.0.borrow_mut());
+        shop.store.set(&[package("A", "2")]);
+        shop.run(time);
+        shop.store.0.borrow_mut().disabled = true;
+        shop.store.fail();
+        // Also hints that are delivered late do not count.
+        let log = shop.play(MINUTE * 14, &[(MINUTE, Store::hint)]);
+        assert_eq!(log.lists, [] as [u128; 0]);
+        assert!(log.attempts.len() > 15);
+        assert_eq!(
+            (shop.rows(), shop.notices()),
+            (vec![], vec![INCOMPLETE.into()])
+        );
+        // Neither does the old time for the next list once hints are back.
+        {
+            let shelf = &mut *shop.store.0.borrow_mut();
+            (shelf.disabled, shelf.broken, shelf.busy) = (false, false, 0);
+        }
+        let log = shop.run(MINUTE * 10);
+        assert_eq!((log.lists.len(), &log.lists), (1, &log.attempts));
+        assert_eq!(shop.rows(), [changed("A", "1", "2")]);
+        assert_eq!(shop.notices(), [RESTORED]);
+    }
+}
+
+#[test]
+fn a_late_error_of_an_earlier_subscription_does_not_count() {
+    let mut shop = Shop::new(&[package("A", "1")]);
+    shop.store.fail();
+    shop.run(Duration::from_secs(2));
+    assert_eq!(shop.notices(), [INCOMPLETE, RESTORED]);
+    {
+        let shelf = &mut *shop.store.0.borrow_mut();
+        assert_eq!((shelf.failed, shelf.attempts), (1, 2));
+        shelf.wake = true;
+    }
+    assert_eq!(shop.run(MINUTE), Log::default());
+    shop.set(&[package("A", "2")]);
+    assert_eq!(shop.rows(), [changed("A", "1", "2")]);
+    assert_eq!(shop.notices(), NONE);
 }
 
 #[test]
@@ -695,6 +883,8 @@ fn closed_output_ends_the_run_at_once() {
 #[test]
 #[ignore = "reads the app packages of this account and subscribes to their events"]
 fn the_real_packages_can_be_read_and_watched() {
+    // The callback test uses the same statics if both run in one process.
+    let _statics = hints::tests::STATICS.lock();
     let mut desk = Trial::unread(Fake::new()).desk;
     let mut packages = Packages::new(Deployments::new(), desk.now);
     packages.turn(&mut desk);

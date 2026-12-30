@@ -149,15 +149,20 @@ fn enabled() -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::{
         super::{System, inventory::Live, wait},
         *,
     };
+    use std::sync::Mutex;
 
-    /// The only test that touches the statics, apart from opt-in ones.
+    /// Held by each test that uses the statics, so that they do not disturb each other.
+    /// It guards nothing else, so a poisoned one is as good.
+    pub static STATICS: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_callback_only_counts_and_wakes_even_after_its_subscription() {
+        let _statics = STATICS.lock();
         let wake = wake().unwrap();
         let stop = event(true).unwrap();
         let call = |action, number| {
@@ -173,17 +178,21 @@ mod tests {
             _handle: unsafe { Owned::new(EVT_HANDLE(0)) },
         };
         let source = Deployments { _apartment: None };
-        let (old, new) = (numbered(1), numbered(2));
-        call(EvtSubscribeActionDeliver, 1);
-        call(EvtSubscribeActionDeliver, 2);
-        assert_eq!(source.hints(), 2);
+        // Later than any other subscription, and earlier than those that follow.
+        let first = SUBSCRIPTIONS.fetch_add(2, SeqCst) + 1;
+        let second = first + 1;
+        let (old, new) = (numbered(first), numbered(second));
+        let hints = source.hints();
+        call(EvtSubscribeActionDeliver, first);
+        call(EvtSubscribeActionDeliver, second);
+        assert_eq!(source.hints(), hints + 2);
         assert!(!source.failed(&old) && !source.failed(&new));
         // A late error does not reach the subscription that followed.
-        call(EvtSubscribeActionError, 1);
+        call(EvtSubscribeActionError, first);
         assert!(source.failed(&old) && !source.failed(&new));
-        call(EvtSubscribeActionError, 2);
-        call(EvtSubscribeActionError, 1);
+        call(EvtSubscribeActionError, second);
+        call(EvtSubscribeActionError, first);
         assert!(source.failed(&new));
-        assert_eq!(source.hints(), 2);
+        assert_eq!(source.hints(), hints + 2);
     }
 }
