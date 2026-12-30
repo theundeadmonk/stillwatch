@@ -10,6 +10,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
+    sync::mpsc::channel,
 };
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_MORE_DATA,
@@ -165,8 +166,7 @@ impl Fake {
 }
 
 fn position(source: &Source) -> usize {
-    let same = |s: &Source| s.root == source.root && s.flag == source.flag;
-    SOURCES.iter().position(same).unwrap()
+    SOURCES.iter().position(|s| s == source).unwrap()
 }
 
 impl Registry for Fake {
@@ -512,24 +512,18 @@ fn a_key_may_be_added_before_its_values() {
 
 #[test]
 fn an_unreadable_registration_at_first_is_filled_in_without_a_row() {
-    let mut denied = app("Denied", "1");
-    denied.open = ERROR_ACCESS_DENIED;
     let mut link = app("Link", "1");
     link.values
         .push(("SymbolicLinkValue", REG_LINK, Vec::new()));
     let gone = malformed("Gone");
-    let mut trial = Trial::new(&[malformed("A"), denied, gone, link, app("Z", "1")]);
+    let mut trial = Trial::new(&[malformed("A"), gone, link, app("Z", "1")]);
     // The others are usable, but the source is not complete.
     assert_eq!(trial.notices()[0], INCOMPLETE);
-    trial.fake.set(
-        M64,
-        &[
-            app("A", "1"),
-            app("Denied", "1"),
-            app("Link", "1"),
-            app("Z", "2"),
-        ],
-    );
+    // Neither bad data nor a link is read again until something changes.
+    assert_eq!(trial.run(HOUR), [None]);
+    trial
+        .fake
+        .set(M64, &[app("A", "1"), app("Link", "1"), app("Z", "2")]);
     trial.settle();
     assert_eq!(
         trial.rows(),
@@ -576,6 +570,110 @@ fn bad_data_keeps_what_is_known_and_holds_up_nothing_else() {
     );
     trial.settle();
     assert_eq!(trial.rows(), [row("changed", "A", "A", ["1", "2"])]);
+    assert_eq!(trial.notices(), [RESTORED]);
+}
+
+/// Changes what a source holds without setting its signal, as a changed ACL may.
+fn quietly(trial: &Trial, change: impl FnOnce(&mut Vec<Child>)) {
+    change(&mut trial.fake.hives[M64].borrow_mut().children);
+}
+
+#[test]
+fn denied_access_is_retried_without_a_change_and_filled_in_without_a_row() {
+    let mut key = app("Key", "1");
+    key.open = ERROR_ACCESS_DENIED;
+    let mut value = app("Value", "1");
+    value.query = ERROR_ACCESS_DENIED;
+    let mut trial = Trial::new(&[app("A", "1"), key, value]);
+    assert_eq!(trial.notices()[0], INCOMPLETE);
+    let waits = trial.run(Duration::from_secs(300));
+    let seconds: Vec<u64> = waits.iter().flatten().map(Duration::as_secs).collect();
+    // The first wait already began when the source was first read.
+    assert_eq!(seconds, [0, 2, 4, 8, 16, 32, 60, 60, 60, 60]);
+    assert_eq!((trial.rows(), trial.notices()), (vec![], vec![]));
+    quietly(&trial, |children| {
+        children[1].open = ERROR_SUCCESS;
+        children[2].query = ERROR_SUCCESS;
+    });
+    trial.run(Duration::from_secs(60));
+    // Both were there at first, so neither is reported as added.
+    assert_eq!(
+        (trial.rows(), trial.notices()),
+        (vec![], vec![READY.to_owned()])
+    );
+    assert_eq!(trial.run(HOUR), [None]);
+}
+
+#[test]
+fn denied_access_keeps_what_is_known_and_holds_up_nothing_else() {
+    let mut trial = Trial::new(&[app("A", "1"), app("B", "1"), app("C", "1")]);
+    trial.notices();
+    let mut denied = app("A", "2");
+    denied.query = ERROR_ACCESS_DENIED;
+    trial.fake.set(
+        M64,
+        &[denied, app("B", "2"), malformed("New"), app("X", "1")],
+    );
+    trial.settle();
+    assert_eq!(
+        trial.rows(),
+        [
+            row("changed", "B", "B", ["1", "2"]),
+            row("removed", "C", "", ["1", ""]),
+            row("added", "", "X", ["", "1"]),
+        ]
+    );
+    assert_eq!(trial.notices(), [INCOMPLETE]);
+    // The malformed key was remembered meanwhile, so it is filled in without a row.
+    quietly(&trial, |children| children[2] = app("New", "1"));
+    trial.run(Duration::from_secs(1));
+    assert_eq!((trial.rows(), trial.notices()), (vec![], vec![]));
+    // The values last read are compared once access is back. What is still bad then is
+    // not retried.
+    quietly(&trial, |children| {
+        children[0].query = ERROR_SUCCESS;
+        children[3] = malformed("X");
+    });
+    trial.run(Duration::from_secs(2));
+    assert_eq!(trial.rows(), [row("changed", "A", "A", ["1", "2"])]);
+    assert_eq!(trial.notices(), NONE);
+    assert_eq!(trial.run(HOUR), [None]);
+}
+
+#[test]
+fn a_key_that_stays_denied_does_not_slow_down_the_others() {
+    let mut denied = app("Denied", "1");
+    denied.open = ERROR_ACCESS_DENIED;
+    let mut trial = Trial::new(&[denied.clone(), app("A", "1")]);
+    // Long enough for the longest delay between retries.
+    trial.run(Duration::from_secs(300));
+    trial.fake.set(M64, &[denied]);
+    trial.fake.hives[M64].borrow_mut().busy = 1;
+    trial.run(Duration::from_secs(2));
+    assert_eq!(trial.rows(), [row("removed", "A", "", ["1", ""])]);
+}
+
+#[test]
+fn a_component_other_than_0_or_1_is_bad_data() {
+    let with = |value: u32| {
+        let mut child = app("A", "1");
+        let bytes = value.to_le_bytes().to_vec();
+        child.values.push(("SystemComponent", REG_DWORD, bytes));
+        child
+    };
+    let mut trial = Trial::new(&[with(1)]);
+    trial.notices();
+    for value in [2, u32::MAX] {
+        trial.fake.set(M64, &[with(value)]);
+        trial.settle();
+        assert_eq!(trial.rows(), NONE);
+        assert_eq!(trial.run(HOUR), [None]);
+    }
+    assert_eq!(trial.notices(), [INCOMPLETE]);
+    // Compared with the value kept meanwhile.
+    trial.fake.set(M64, &[with(0)]);
+    trial.settle();
+    assert_eq!(trial.rows(), [row("changed", "A", "A", ["1", "1"]) + "0"]);
     assert_eq!(trial.notices(), [RESTORED]);
 }
 
@@ -999,6 +1097,9 @@ fn quiet_sources_are_only_waited_for() {
     for version in ["2", "3", "4"] {
         trial.fake.set(M64, &[app("A", version)]);
     }
+    // Once seen, both are released at once rather than with the pass that follows.
+    trial.run(Duration::ZERO);
+    assert_eq!((trial.fake.live.get(), trial.fake.lists(M64)), (4, 1));
     trial.settle();
     assert_eq!(trial.rows(), [row("changed", "A", "A", ["1", "4"])]);
     assert_eq!(trial.fake.lists(M64), 2);
@@ -1122,6 +1223,7 @@ fn a_failure_or_panic_is_reported_once_and_a_stuck_thread_is_left() {
 
 /// `CurrentControlSet` is a registry link on every Windows.
 #[test]
+#[ignore = "reads the registry of this machine"]
 fn a_real_link_is_recognized() {
     let machine = &SOURCES[M64];
     let system = System
@@ -1129,33 +1231,57 @@ fn a_real_link_is_recognized() {
         .unwrap();
     let set = System.open(Some(&system), machine, "CurrentControlSet", KEY_QUERY_VALUE);
     assert_eq!(inventory::linked(&System, &system), Ok(false));
-    assert_ne!(inventory::linked(&System, &set.unwrap()), Ok(false));
+    // Its target never fits, which only a link that is there reports.
+    assert_eq!(
+        inventory::linked(&System, &set.unwrap()),
+        Err(ERROR_MORE_DATA)
+    );
 }
 
 /// Reads the real registry without writing to it, and never prints what it holds.
 #[test]
+#[ignore = "reads the desktop app registrations of this machine and account"]
 fn the_real_sources_match_the_one_shot_roots() {
-    let names = |key: &Owned<HKEY>| {
+    /// The names of all direct children, or why they cannot all be listed.
+    fn names(key: &Owned<HKEY>) -> Status<Vec<Vec<u16>>> {
         let mut names = Vec::new();
         let mut name = [0; NAME_UNITS];
-        while let Ok(len) = System.enumerate(key, names.len() as u32, &mut name) {
-            names.push(name[..len].to_vec());
+        for index in 0..=MAX_KEYS {
+            match System.enumerate(key, index, &mut name) {
+                Ok(len) => names.push(name[..len].to_vec()),
+                Err(ERROR_NO_MORE_ITEMS) => return Ok(names),
+                Err(status) => return Err(status),
+            }
         }
-        names
-    };
+        Err(ERROR_MORE_DATA)
+    }
+    /// Whether both ways to a source lead to the same key, in the 32-bit view too, or
+    /// `None` if it changed meanwhile.
+    fn same(source: &Source) -> Option<bool> {
+        let (key, exists) = inventory::locate(&System, source).expect("a source that opens");
+        let signal = System.arm(&key, exists).unwrap();
+        let root = System.open_root(source);
+        let same = if exists {
+            root.and_then(|root| Ok(names(&key)? == names(&root)?))
+        } else {
+            match root {
+                Err(ERROR_FILE_NOT_FOUND) => Ok(true),
+                other => other.map(|_| false),
+            }
+        };
+        // A change explains a difference or an error, but nothing else does.
+        (!System.signaled(&signal)).then(|| same.expect("a list without errors"))
+    }
     for source in &SOURCES {
-        // Both are absent or lead to the same key, in the 32-bit view too.
-        match (inventory::locate(&System, source), System.open_root(source)) {
-            (Some((key, true)), Ok(root)) => {
-                let signal = System.arm(&key, true).unwrap();
-                let same = names(&key) == names(&root);
-                assert!(same || System.signaled(&signal));
+        // Another program may be changing it, but not for long.
+        let same = (0..10).find_map(|_| {
+            let same = same(source);
+            if same.is_none() {
+                std::thread::sleep(Duration::from_millis(500));
             }
-            (Some((key, false)), Err(ERROR_FILE_NOT_FOUND)) => {
-                System.arm(&key, false).unwrap();
-            }
-            _ => panic!("the roots differ"),
-        }
+            same
+        });
+        assert_eq!(same, Some(true));
     }
     // One whole read of all of them, stopped at the first wait.
     let mut desk = Trial::unread(Fake::new()).desk;

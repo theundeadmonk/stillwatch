@@ -756,10 +756,11 @@ the other account, not the one signed in. No other account is watched.
   included, also those marked as components. Other values, such as the
   install location, are not read.
 - Cells hold the same values, limits and escapes as in
-  [Registered software](#registered-software). A blank cell means that the
-  value is absent or empty. In a removed line, blank name, publisher, version
-  and component cells can also mean that Stillwatch never managed to read
-  that registration.
+  [Registered software](#registered-software), except that `component` is only
+  ever `0`, `1` or blank. Any other number is treated as malformed. A blank
+  cell means that the value is absent or empty. In a removed line, blank name,
+  publisher, version and component cells can also mean that Stillwatch never
+  managed to read that registration.
 - The lines name software being installed and removed, which is private. Share
   them with care. Stillwatch stores nothing, sends nothing, and never writes to
   the registry, runs a command it finds or loads another user's registry.
@@ -783,12 +784,15 @@ completely once, it prints no lines at all.
 
 - Windows tells Stillwatch when a source changes. It then waits 150 ms and
   reads that source again. There is no polling: a source that is complete is
-  not read until it changes. Errors that may pass are retried after 1 second,
-  then less and less often, at least once a minute.
-- A registration with a malformed or unreadable value, or one that is a
-  registry link, keeps the values last read, if any. The source stays
-  incomplete until a later change makes it readable; it is not retried
-  without one. Regaining permission to read a key is not such a change.
+  not read until it changes. Errors that may pass, including denied access,
+  are retried after 1 second, then less and less often, at least once a
+  minute. Each retry reads the whole source again. While retries continue, a
+  change is read after 1 second instead of 150 ms.
+- A registration that cannot be read keeps the values last read, if any, and
+  leaves its source incomplete. If access to it is denied, it is retried as
+  above, since Windows may not signal that permission was granted. If it has a
+  malformed value or is a registry link, it is not read again until the source
+  changes.
 - A registration that could not be read when it was first seen is filled in
   without a line once it can be. If it appeared while Stillwatch was running,
   its `added` line is therefore never printed.

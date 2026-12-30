@@ -28,17 +28,18 @@ const MAX_OUTPUT: usize = 8 << 20;
 /// A key name of at most 255 UTF-16 units and its terminator.
 pub const NAME_UNITS: usize = 256;
 /// The largest text limit, plus one unit for an optional final NUL.
-const DATA_BYTES: usize = (2048 + 1) * 2;
+pub const DATA_BYTES: usize = (2048 + 1) * 2;
 
 const WRITE_FAILED: &str = "Stillwatch: could not write the registration list.\n";
 
 /// One place registrations are read from, with fixed output labels.
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Source {
     scope: &'static str,
     view: &'static str,
-    pub root: HKEY,
+    root: HKEY,
     /// The registry view, repeated on every open of the source.
-    pub flag: REG_SAM_FLAGS,
+    flag: REG_SAM_FLAGS,
 }
 
 pub const SOURCES: [Source; 3] = [
@@ -63,9 +64,10 @@ pub const SOURCES: [Source; 3] = [
     },
 ];
 
-/// A registry value read from each registration.
+/// A registry value to read. Only `field!` makes one, so the name is always a
+/// nul-terminated literal.
 pub struct Field {
-    pub name: PCWSTR,
+    name: PCWSTR,
     /// Accepted UTF-16 units, excluding an optional final NUL.
     pub limit: usize,
     #[cfg(test)]
@@ -91,6 +93,9 @@ pub const TEXT_FIELDS: [Field; 4] = [
 ];
 
 pub const COMPONENT: Field = field!("SystemComponent", 0);
+
+/// Holds the target of a registry link.
+pub const LINK: Field = field!("SymbolicLinkValue", 0);
 
 /// The registry calls one scan makes, replaced by an in-memory registry in
 /// tests. A key closes when dropped. Software monitoring needs a few more.
@@ -126,7 +131,7 @@ pub struct System;
 /// Opens `path` under `parent` with `REG_OPTION_OPEN_LINK` and takes
 /// ownership of the new handle. A registry link at the final key is opened
 /// as the link itself. Windows still resolves earlier parts of `path`.
-pub fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
+fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<HKEY>, WIN32_ERROR> {
     let mut key = HKEY::default();
     // `parent` is a predefined or open key, `path` is nul-terminated and
     // `key` is written only on success.
@@ -137,6 +142,20 @@ pub fn open(parent: HKEY, path: PCWSTR, access: REG_SAM_FLAGS) -> Result<Owned<H
     }
     // A successful open returns a new handle that only this caller closes.
     Ok(unsafe { Owned::new(key) })
+}
+
+/// Opens the direct child of `parent`, or of the source's hive without one, by its
+/// nul-terminated name, in the view of the source. A registry link is opened as the
+/// link itself.
+pub fn open_component(
+    parent: Option<&Owned<HKEY>>,
+    source: &Source,
+    name: &[u16],
+    access: REG_SAM_FLAGS,
+) -> Result<Owned<HKEY>, WIN32_ERROR> {
+    assert_eq!(name.last(), Some(&0));
+    let parent = parent.map_or(source.root, |key| **key);
+    open(parent, PCWSTR(name.as_ptr()), access | source.flag)
 }
 
 impl Registry for System {
@@ -152,8 +171,7 @@ impl Registry for System {
         source: &Source,
         name: &[u16],
     ) -> Result<Self::Key, WIN32_ERROR> {
-        assert_eq!(name.last(), Some(&0));
-        open(**root, PCWSTR(name.as_ptr()), KEY_QUERY_VALUE | source.flag)
+        open_component(Some(root), source, name, KEY_QUERY_VALUE)
     }
 
     fn enumerate(

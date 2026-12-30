@@ -18,10 +18,7 @@ use std::{
     io::{self, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        mpsc::{Receiver, RecvTimeoutError, channel},
-    },
+    sync::Arc,
     thread::{Builder, JoinHandle},
     time::{Duration, Instant},
 };
@@ -50,7 +47,6 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// The thread, which owns all it uses, so it can be left behind at exit.
 pub struct Monitor {
     stop: Arc<OwnedHandle>,
-    ended: Receiver<()>,
     thread: JoinHandle<()>,
 }
 
@@ -83,20 +79,14 @@ impl Monitor {
         work: impl FnOnce(&OwnedHandle) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let stop = Arc::new(event()?);
-        let (end, ended) = channel();
         let seen = stop.clone();
         let thread = Builder::new().name("software".to_owned()).spawn(move || {
             // Nothing `work` leaves behind is used after a panic.
             if !matches!(catch_unwind(AssertUnwindSafe(|| work(&seen))), Ok(Ok(()))) {
                 report(STOPPED);
             }
-            let _ = end.send(());
         })?;
-        Ok(Self {
-            stop,
-            ended,
-            thread,
-        })
+        Ok(Self { stop, thread })
     }
 
     /// Asks the thread to end and waits for that. Call it only after shutdown was
@@ -108,11 +98,14 @@ impl Monitor {
     fn stop_within(self, patience: Duration, report: fn(&str)) {
         // The event is open. If this fails, the wait below still ends.
         let _ = unsafe { SetEvent(HANDLE(self.stop.as_raw_handle())) };
-        if self.ended.recv_timeout(patience) == Err(RecvTimeoutError::Timeout) {
+        // Set only once the thread is gone, so joining it cannot block. The handle stays
+        // open, as the thread is still borrowed here.
+        let thread = HANDLE(self.thread.as_raw_handle());
+        if unsafe { WaitForSingleObject(thread, millis(patience)) } == WAIT_OBJECT_0 {
+            let _ = self.thread.join();
+        } else {
             // Left behind until the process exits, with only what it owns.
             report(STUCK);
-        } else {
-            let _ = self.thread.join();
         }
     }
 }
@@ -157,6 +150,11 @@ fn event() -> Result<OwnedHandle> {
         .map(|event| unsafe { OwnedHandle::from_raw_handle(event.0) })
 }
 
+/// Rounded up, so that a wait never ends just before the time is over.
+fn millis(time: Duration) -> u32 {
+    u32::try_from(time.as_millis() + 1).unwrap_or(INFINITE - 1)
+}
+
 /// Waits for `stop`, one of `signals` or the timeout. Returns whether it was `stop`.
 fn wait(stop: &OwnedHandle, signals: &[&OwnedHandle], timeout: Option<Duration>) -> Result<bool> {
     let handles: Vec<HANDLE> = [stop]
@@ -164,10 +162,7 @@ fn wait(stop: &OwnedHandle, signals: &[&OwnedHandle], timeout: Option<Duration>)
         .chain(signals)
         .map(|event| HANDLE(event.as_raw_handle()))
         .collect();
-    // Rounded up, so that a wait never ends just before the time is over.
-    let timeout = timeout.map_or(INFINITE, |time| {
-        u32::try_from(time.as_millis() + 1).unwrap_or(INFINITE - 1)
-    });
+    let timeout = timeout.map_or(INFINITE, millis);
     // All handles are borrowed open throughout. If several are set, the first counts.
     match unsafe { WaitForMultipleObjects(&handles, false, timeout) } {
         WAIT_FAILED => Err(Error::from_thread()),
@@ -186,8 +181,7 @@ impl Live for System {
         access: REG_SAM_FLAGS,
     ) -> std::result::Result<Owned<HKEY>, WIN32_ERROR> {
         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        let parent = parent.map_or(source.root, |key| **key);
-        registry::open(parent, PCWSTR(name.as_ptr()), access | source.flag)
+        registry::open_component(parent, source, &name, access)
     }
 
     fn arm(&self, key: &Owned<HKEY>, tree: bool) -> Result<OwnedHandle> {

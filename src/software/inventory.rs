@@ -6,8 +6,8 @@
 use crate::{
     cell::escape,
     registry::{
-        COMPONENT, Field, MAX_KEYS, NAME_UNITS, Problem, Registry, SOURCES, Source, TEXT_FIELDS,
-        component_value, key_name, text_value,
+        COMPONENT, DATA_BYTES, Field, LINK, MAX_KEYS, NAME_UNITS, Problem, Registry, SOURCES,
+        Source, TEXT_FIELDS, component_value, key_name, text_value,
     },
 };
 use std::{
@@ -24,7 +24,7 @@ use windows::{
         Globalization::{CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal},
         System::Registry::*,
     },
-    core::{Result, w},
+    core::Result,
 };
 
 /// The keys that lead to `ROOT`, opened one at a time.
@@ -38,18 +38,8 @@ const LABELS: [[&str; 2]; 3] = [
     ["current", "registry-user"],
 ];
 
-/// Holds the target of a registry link.
-const LINK: Field = Field {
-    name: w!("SymbolicLinkValue"),
-    limit: 0,
-    #[cfg(test)]
-    label: "SymbolicLinkValue",
-};
-
 /// Bytes of key names and values kept per source.
 const MAX_TEXT: usize = 8 << 20;
-/// Bytes of the longest value read here, with a final NUL.
-const DATA_BYTES: usize = (512 + 1) * 2;
 /// From the first sign of a change to the pass that reads it.
 const SETTLE: Duration = Duration::from_millis(150);
 /// The same while passes fail, and the first delay before a retry.
@@ -165,8 +155,10 @@ fn line(labels: [&str; 2], old: Option<&Entry>, new: Option<&Entry>) -> String {
 
 /// Why a listed key has no details.
 enum Unread {
-    /// Malformed, denied or a registry link: likely the same until it is changed.
+    /// Malformed or a registry link: the same until it is changed.
     Bad,
+    /// Access was denied. It may be granted later without setting a signal.
+    Denied,
     /// Deleted meanwhile, or a failure that may pass.
     Missed,
 }
@@ -174,7 +166,8 @@ enum Unread {
 impl From<WIN32_ERROR> for Unread {
     fn from(status: WIN32_ERROR) -> Self {
         match status {
-            ERROR_ACCESS_DENIED | ERROR_MORE_DATA => Self::Bad,
+            ERROR_MORE_DATA => Self::Bad,
+            ERROR_ACCESS_DENIED => Self::Denied,
             _ => Self::Missed,
         }
     }
@@ -202,6 +195,8 @@ struct Pass {
     unnamed: bool,
     /// A key was `Unread::Bad`.
     bad: bool,
+    /// A key was `Unread::Denied`.
+    denied: bool,
     /// A key was `Unread::Missed`.
     missed: bool,
 }
@@ -240,13 +235,15 @@ struct Watch<L: Live> {
 }
 
 struct State<L: Live> {
+    /// `None` also once its signal was seen set, as it then says nothing more.
     watch: Option<Watch<L>>,
-    /// The signal was seen set, so it says nothing more.
-    spent: bool,
     /// When to read the source next, if that is planned.
     due: Option<Instant>,
-    /// Passes in a row that failed or were overlapped.
+    /// Passes that failed since the last one that did not, apart from overlapped ones.
     retries: u32,
+    /// Passes in a row that were overlapped. Counted separately, so that a key that
+    /// stays denied does not make an overlapped pass wait for long.
+    overlaps: u32,
     /// In order. `None` until the source was read completely once.
     entries: Option<Vec<Entry>>,
     /// The source was announced as ready.
@@ -263,9 +260,9 @@ impl<L: Live> Inventory<L> {
     pub fn new(now: Instant) -> Self {
         Self([(); 3].map(|()| State {
             watch: None,
-            spent: false,
             due: Some(now),
             retries: 0,
+            overlaps: 0,
             entries: None,
             ready: false,
             incomplete: false,
@@ -296,7 +293,7 @@ impl<L: Live> Inventory<L> {
                 }
             }
             let due = self.0.iter().filter_map(|state| state.due).min();
-            let armed: Vec<_> = (self.0.iter().filter(|state| !state.spent))
+            let armed: Vec<_> = (self.0.iter())
                 .filter_map(|state| state.watch.as_ref())
                 .map(|watch| &watch.signal)
                 .collect();
@@ -313,12 +310,12 @@ impl<L: Live> State<L> {
     /// Plans a pass if the source changed since the last one.
     fn notice_change(&mut self, live: &L, now: Instant) {
         if let Some(watch) = &self.watch
-            && !self.spent
             && live.signaled(&watch.signal)
         {
-            self.spent = true;
+            self.watch = None;
             // Changes cannot speed up the passes over a failing source much.
-            let due = now + if self.retries == 0 { SETTLE } else { RETRY };
+            let failing = self.retries + self.overlaps > 0;
+            let due = now + if failing { RETRY } else { SETTLE };
             self.due = Some(self.due.map_or(due, |planned| planned.min(due)));
         }
     }
@@ -326,7 +323,6 @@ impl<L: Live> State<L> {
     /// Reads the source, reports what changed and plans the next pass.
     fn pass(&mut self, live: &L, at: usize, host: &mut impl Host) {
         self.watch = None;
-        self.spent = false;
         self.due = None;
         let next = self.read(live, at, host);
         if host.cancelled() {
@@ -334,16 +330,21 @@ impl<L: Live> State<L> {
         }
         let delay = match next {
             Next::Wait { gap } => {
-                self.retries = 0;
+                (self.retries, self.overlaps) = (0, 0);
                 self.announce(gap, at, host);
                 return;
             }
-            Next::Overlapped if self.retries + 1 < OVERLAPS => SETTLE,
-            Next::Overlapped => backoff(self.retries + 1 - OVERLAPS),
-            Next::Failed => backoff(self.retries),
+            // At the longest delay, higher counts make no difference.
+            Next::Overlapped => {
+                self.overlaps = (self.overlaps + 1).min(16);
+                (self.overlaps.checked_sub(OVERLAPS)).map_or(SETTLE, backoff)
+            }
+            Next::Failed => {
+                self.overlaps = 0;
+                self.retries = (self.retries + 1).min(16);
+                backoff(self.retries - 1)
+            }
         };
-        // At the longest delay, more retries make no difference.
-        self.retries = (self.retries + 1).min(16);
         if delay != SETTLE {
             self.announce(true, at, host);
         }
@@ -392,24 +393,23 @@ impl<L: Live> State<L> {
                 },
             }
         };
-        let next = self.apply(live, at, pass, &watch, exists, host);
-        self.watch = Some(watch);
-        next
+        self.apply(live, at, pass, watch, exists, host)
     }
 
-    /// Reports how `pass` differs from what is known, and keeps the result. Without
-    /// `exists`, the pass found that the source has no `ROOT`.
+    /// Reports how `pass` differs from what is known, and keeps the result and, unless
+    /// it is spent, `watch`. Without `exists`, the pass found that the source has no
+    /// `ROOT`.
     fn apply(
         &mut self,
         live: &L,
         at: usize,
         pass: Pass,
-        watch: &Watch<L>,
+        watch: Watch<L>,
         exists: bool,
         host: &mut impl Host,
     ) -> Next {
         let stable = pass.end == End::Complete && !pass.unstable && !live.signaled(&watch.signal);
-        let mut failed = pass.end == End::Failed || pass.missed;
+        let mut failed = pass.end == End::Failed || pass.missed || pass.denied;
         let mut steps = Vec::new();
         if let Some(entries) = &self.entries
             && pass.end != End::Limit
@@ -437,7 +437,8 @@ impl<L: Live> State<L> {
                             *step = Step::Keep;
                         }
                     }
-                    // Left to the pass that follows, which may read it.
+                    // Left to the pass that follows, which may read it. That is unlikely
+                    // for a denied key, which holds up nothing here.
                     Step::Remember if !stable || pass.missed => *step = Step::Skip,
                     Step::Update => {
                         old.next();
@@ -448,8 +449,9 @@ impl<L: Live> State<L> {
         }
         // Looked at last, so that the keys not found above are gone for good. A change
         // also explains any failure, so it comes first.
-        self.spent = live.signaled(&watch.signal);
-        let next = if self.spent || pass.unstable {
+        let spent = live.signaled(&watch.signal);
+        self.watch = (!spent).then_some(watch);
+        let next = if spent || pass.unstable {
             Next::Overlapped
         } else if failed {
             Next::Failed
@@ -462,12 +464,12 @@ impl<L: Live> State<L> {
         }
         let Some(entries) = &mut self.entries else {
             // What is there at first was not just installed, so it has no rows.
-            if stable && !self.spent {
+            if stable && !spent {
                 self.entries = Some(pass.found);
             }
             return next;
         };
-        if self.spent {
+        if spent {
             for step in &mut steps {
                 match step {
                     Step::Remove => *step = Step::Keep,
@@ -560,6 +562,10 @@ fn list<L: Live>(live: &L, source: &Source, root: &L::Key, host: &impl Host) -> 
                 pass.bad = true;
                 None
             }
+            Err(Unread::Denied) => {
+                pass.denied = true;
+                None
+            }
             Err(Unread::Missed) => {
                 pass.missed = true;
                 None
@@ -609,6 +615,10 @@ fn describe<L: Live>(
     let mut data = [0; 4];
     let (status, kind, len) = live.query(&child, &COMPONENT, &mut data);
     let component = usable(status, component_value(status, kind, len, &data))?;
+    // The one-shot list shows any number, but only these have a meaning.
+    if !matches!(&*component, "" | "0" | "1") {
+        return Err(Unread::Bad);
+    }
     Ok(Details {
         name,
         publisher,
