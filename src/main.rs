@@ -39,6 +39,7 @@ mod processes;
 #[cfg(test)]
 mod reconnect;
 mod registry;
+mod software;
 mod tree;
 /// Checks the owner and rules of a data folder, its parent, a data file, the
 /// owner or monitor lock or the locks' own folder, and holds such a data folder and
@@ -92,6 +93,8 @@ const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      Usage: stillwatch.exe [--paths-only | --file-permissions | --permissions | \
                      --registered | --packages | --candidates \"C:\\folder\" | \
                      --candidate-tree \"C:\\folder\" ...]\n  \
+                     Without arguments, report new or changed executables that start and \
+                     changes to desktop app registrations.\n  \
                      --paths-only        Report executable paths without opening the files.\n  \
                      --file-permissions  Also look for broad write grants on each executable.\n  \
                      --permissions       Also look for broad write and replacement grants.\n  \
@@ -567,8 +570,9 @@ fn warn(pid: u32, path: &str, reason: Reason) {
 /// Starts the session and consumer, reports running processes, then
 /// processes events until shutdown and stops the session. Setup stops early
 /// once shutdown is requested; cleanup is then left to the caller, as it is
-/// after a setup error.
-fn listen() -> Result<()> {
+/// after a setup error. Once the consumer is open, `software` is started if
+/// `mode` includes it, and also left to the caller to stop.
+fn listen(mode: Mode, software: &mut Option<software::Monitor>) -> Result<()> {
     let mut name: Vec<u16> = "Stillwatch\0".encode_utf16().collect();
     let mut log = EVENT_TRACE_LOGFILEW {
         LoggerName: PWSTR(name.as_mut_ptr()),
@@ -620,6 +624,9 @@ fn listen() -> Result<()> {
         io::stderr(),
         "Listening for process starts. Press Ctrl+C to stop."
     );
+    if watches_software(mode) {
+        *software = software::Monitor::start(&LIFECYCLE);
+    }
     // The session buffers new events until ProcessTrace delivers them on
     // this thread, so running processes are reported first, and an
     // executable seen by both is reported once by the shared inventory.
@@ -644,19 +651,29 @@ fn listen() -> Result<()> {
         .finish(|| unsafe { ProcessTrace(&[PROCESSTRACE_HANDLE { Value: trace }], None, None) })
 }
 
-fn watch() -> Result<()> {
+/// Only monitoring without a switch also reports software changes.
+fn watches_software(mode: Mode) -> bool {
+    mode == Mode::Full
+}
+
+fn watch(mode: Mode) -> Result<()> {
     // The handler is registered before any session exists to clean up.
     unsafe { SetConsoleCtrlHandler(Some(interrupt), true)? };
-    let result = listen();
+    let mut software = None;
+    let result = listen(mode, &mut software);
     // Cleans up after an early return. Otherwise nothing is left to do.
     LIFECYCLE.shutdown();
+    // Last, so that a thread that is slow to end cannot keep the session.
+    if let Some(software) = software {
+        software.stop();
+    }
     result.and(LIFECYCLE.result())
 }
 
 /// What one run of Stillwatch does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Command {
-    /// Monitor process starts in the given mode.
+    /// Monitor process starts in the given mode, and software changes in full mode.
     Watch(Mode),
     /// List desktop app registrations once, then exit.
     Registered,
@@ -756,7 +773,7 @@ fn main() -> std::process::ExitCode {
         Mode::Full => "",
     };
     let _ = io::stderr().write_all(notice.as_bytes());
-    let result = watch();
+    let result = watch(mode);
     if let Some(summary) = FAILURES.with_borrow(Failures::summary) {
         let _ = io::stderr().write_all(summary.as_bytes());
     }
@@ -916,6 +933,11 @@ mod tests {
         );
         assert_eq!(args(&["--registered"]), Some(Command::Registered));
         assert_eq!(args(&["--packages"]), Some(Command::Packages));
+        // Software changes come with the full monitor only.
+        assert!(watches_software(Mode::Full));
+        for mode in [Mode::PathsOnly, Mode::FilePermissions, Mode::Permissions] {
+            assert!(!watches_software(mode));
+        }
         for refused in [
             &["--paths-only", "--paths-only"][..],
             &["--paths-only", "x"],
