@@ -1,11 +1,15 @@
-//! Watches the desktop app registrations that `--registered` lists, on a thread of
-//! its own, and prints a row for each one added, changed or removed.
+//! Watches the desktop app registrations that `--registered` lists and the app packages
+//! that `--packages` lists, on a thread of its own, and prints a row for each one added,
+//! changed or removed.
 //!
 //! It only shares the output and the shutdown request with the ETW session, so
-//! neither can hold up the other except through a stalled output. Registry data is
-//! untrusted text: it is never expanded, resolved, followed, executed or written back.
+//! neither can hold up the other except through a stalled output. Registry and package
+//! data is untrusted text: it is never expanded, resolved, followed, executed or
+//! written back.
 
+mod hints;
 mod inventory;
+mod packages;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +17,9 @@ use crate::{
     lifecycle::{Cleanup, Lifecycle},
     registry::{self, Source, System},
 };
+use hints::Deployments;
 use inventory::{Host, Inventory, Live};
+use packages::Packages;
 use std::{
     io::{self, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -54,22 +60,38 @@ impl Monitor {
     /// Starts watching. `None`, after a notice, if that is not possible, which
     /// changes nothing else.
     pub fn start<C: Cleanup + Sync>(lifecycle: &'static Lifecycle<C>) -> Option<Self> {
-        let monitor = Self::spawn(notify, move |stop| {
-            let mut console = Console {
-                lifecycle,
-                out: io::stdout(),
-                err: io::stderr(),
-            };
-            console.notice(STARTED);
-            let mut inventory = Inventory::new(console.now());
-            inventory.run(&System, &mut console, |signals, timeout| {
-                wait(stop, signals, timeout)
-            })
-        });
+        let monitor = hints::wake()
+            .and_then(|wake| Self::spawn(notify, move |stop| Self::watch(lifecycle, stop, wake)));
         if monitor.is_err() {
             notify(UNAVAILABLE);
         }
         monitor.ok()
+    }
+
+    /// Watches everything until `stop` is set or shutdown is requested. Package hints
+    /// set `wake`.
+    fn watch<C: Cleanup>(
+        lifecycle: &Lifecycle<C>,
+        stop: &OwnedHandle,
+        wake: &OwnedHandle,
+    ) -> Result<()> {
+        let mut console = Console {
+            lifecycle,
+            out: io::stdout(),
+            err: io::stderr(),
+        };
+        console.notice(STARTED);
+        let mut inventory = Inventory::new(console.now());
+        let mut packages = Packages::new(Deployments::new(), console.now());
+        inventory.run(
+            &System,
+            Some(&mut packages),
+            &mut console,
+            |signals, hints, timeout| {
+                let signals = signals.iter().copied().chain(hints.then_some(wake));
+                wait(stop, &signals.collect::<Vec<_>>(), timeout)
+            },
+        )
     }
 
     /// Runs `work` on a new thread, and `report`s there if it fails or panics. It is
@@ -78,7 +100,7 @@ impl Monitor {
         report: fn(&str),
         work: impl FnOnce(&OwnedHandle) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
-        let stop = Arc::new(event()?);
+        let stop = Arc::new(event(true)?);
         let seen = stop.clone();
         let thread = Builder::new().name("software".to_owned()).spawn(move || {
             // Nothing `work` leaves behind is used after a panic.
@@ -143,10 +165,10 @@ impl<C: Cleanup, O: Write, E: Write> Host for Console<'_, C, O, E> {
     }
 }
 
-/// A new event that stays set once it is.
-fn event() -> Result<OwnedHandle> {
+/// A new event. Without `stays`, a wait that it ends resets it.
+fn event(stays: bool) -> Result<OwnedHandle> {
     // A successful call returns a new handle, adopted exactly once.
-    unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+    unsafe { CreateEventW(None, stays, false, PCWSTR::null()) }
         .map(|event| unsafe { OwnedHandle::from_raw_handle(event.0) })
 }
 
@@ -185,7 +207,7 @@ impl Live for System {
     }
 
     fn arm(&self, key: &Owned<HKEY>, tree: bool) -> Result<OwnedHandle> {
-        let signal = event()?;
+        let signal = event(true)?;
         let changes = if tree {
             REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET
         } else {

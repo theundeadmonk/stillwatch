@@ -94,7 +94,7 @@ const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      --registered | --packages | --candidates \"C:\\folder\" | \
                      --candidate-tree \"C:\\folder\" ...]\n  \
                      Without arguments, report new or changed executables that start and \
-                     changes to desktop app registrations.\n  \
+                     changes to desktop app registrations and app packages.\n  \
                      --paths-only        Report executable paths without opening the files.\n  \
                      --file-permissions  Also look for broad write grants on each executable.\n  \
                      --permissions       Also look for broad write and replacement grants.\n  \
