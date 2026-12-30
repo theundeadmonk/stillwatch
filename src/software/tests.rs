@@ -1,3 +1,5 @@
+mod packages;
+
 use super::{
     inventory::{Host, Inventory, Live},
     *,
@@ -325,6 +327,8 @@ impl Host for Desk {
     }
 }
 
+const NO_PACKAGES: Option<&mut Packages<packages::Store>> = None;
+
 /// A run over a fake registry.
 struct Trial {
     fake: Fake,
@@ -367,7 +371,7 @@ impl Trial {
             let mut next = None;
             let fake = &self.fake;
             self.inventory
-                .run(fake, &mut self.desk, |signals, timeout| {
+                .run(fake, NO_PACKAGES, &mut self.desk, |signals, _, timeout| {
                     waits.push(timeout);
                     assert!(waits.len() < 10_000, "a busy loop");
                     next = Some(if signals.iter().any(|signal| fake.signaled(signal)) {
@@ -1019,11 +1023,11 @@ fn a_root_that_appears_while_its_parent_is_armed_is_read_next() {
     let mut inventory = Inventory::new(desk.now);
     let mut waits = VecDeque::new();
     let once = |waits: &mut VecDeque<_>, desk: &mut Desk, inventory: &mut Inventory<Late>| {
-        let wait = |signals: &[&Signal], timeout| {
+        let wait = |signals: &[&Signal], _, timeout| {
             waits.push_back((signals.iter().filter(|s| !s.tree).count(), timeout));
             Ok(true)
         };
-        inventory.run(&late, desk, wait).unwrap();
+        inventory.run(&late, NO_PACKAGES, desk, wait).unwrap();
     };
     once(&mut waits, &mut desk, &mut inventory);
     // Only its parent is watched yet, and the source is not taken as empty.
@@ -1206,7 +1210,7 @@ fn a_stop_wakes_the_thread_and_waits_for_it() {
     let (tell, told) = channel();
     let monitor = Monitor::spawn(silent, move |stop| {
         assert!(!wait(stop, &[], Some(Duration::from_millis(1)))?);
-        let signal = event()?;
+        let signal = event(true)?;
         // The event is open.
         unsafe { SetEvent(HANDLE(signal.as_raw_handle()))? };
         assert!(System.signaled(&signal) && !System.signaled(stop));
@@ -1325,6 +1329,8 @@ fn the_real_sources_match_the_one_shot_roots() {
     // One whole read of all of them, stopped at the first wait.
     let mut desk = Trial::unread(Fake::new()).desk;
     let mut inventory = Inventory::new(desk.now);
-    inventory.run(&System, &mut desk, |_, _| Ok(true)).unwrap();
+    inventory
+        .run(&System, NO_PACKAGES, &mut desk, |_, _, _| Ok(true))
+        .unwrap();
     assert!(desk.rows.is_empty() && desk.notices.len() <= SOURCES.len());
 }

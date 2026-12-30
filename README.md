@@ -2,8 +2,9 @@
 
 A Windows x64 prototype that prints details of the executables of running
 processes at startup, then of processes started from new or changed
-executables, and reports changes to desktop app registrations while it runs.
-It uses a real-time ETW session and stores no event history.
+executables, and reports changes to desktop app registrations and app
+packages while it runs. It uses a real-time ETW session and stores no event
+history.
 
 Build in an ordinary PowerShell terminal with stable Rust (MSVC target),
 Visual Studio C++ Build Tools and the Windows SDK. The proposed minimum is
@@ -30,7 +31,7 @@ startup it was printed then and this start prints nothing. Run it again: the
 repeat prints nothing, because cmd.exe has not changed.
 
 While it runs without arguments, Stillwatch also prints a line when a desktop
-app registration is added, changed or removed. See
+app registration or an app package is added, changed or removed. See
 [Software changes](#software-changes).
 
 To report executable paths without opening the files, run:
@@ -727,26 +728,29 @@ the exit.
 ## Software changes
 
 Run without arguments, Stillwatch also watches the desktop app registrations
-that [`--registered`](#registered-software) lists, and prints one line to
-stdout for each one that is added, changed or removed while it runs. The
-switches do not include this: `--paths-only`, `--file-permissions` and
-`--permissions` print launches only. The lines are mixed with the launch
-lines, always whole, and have these eleven tab-separated columns:
+that [`--registered`](#registered-software) lists and the app packages that
+[`--packages`](#app-packages) lists, and prints one line to stdout for each
+one that is added, changed or removed while it runs. The switches do not
+include this: `--paths-only`, `--file-permissions` and `--permissions` print
+launches only. The lines are mixed with the launch lines, always whole, and
+have these eleven tab-separated columns:
 
     software  change  scope  source  old key  new key  name  publisher  old version  new version  component
 
 For example (tabs shown as spaces, blank cells as `""`):
 
     software  changed  machine  registry64  ExampleApp  ExampleApp  Example App  Example Ltd  1.0  1.1  ""
+    software  changed  current  package  Example.App_1.0.0.0_x64__8wekyb3d8bbwe  Example.App_1.1.0.0_x64__8wekyb3d8bbwe  Example.App  8wekyb3d8bbwe  1.0.0.0  1.1.0.0  ""
 
 The first column tells them apart from launch lines, which start with a PID.
-`change` is `added`, `changed` or `removed`. The three sources are `machine`
+`change` is `added`, `changed` or `removed`. The four sources are `machine`
 `registry64` and `machine` `registry32`, the machine key in both registry
-views, and `current` `registry-user`, the key of the account running
-Stillwatch. If you elevate with the credentials of another account, that is
-the other account, not the one signed in. No other account is watched.
+views, `current` `registry-user`, the key of the account running Stillwatch,
+and `current` `package`, the [app packages](#package-changes) of that account.
+If you elevate with the credentials of another account, that is the other
+account, not the one signed in. No other account is watched.
 
-- The keys are the names of the registration's subkey. An added line has no
+- For a registration, the keys are the names of its subkey. An added line has no
   old key or version and a removed line no new ones. A removed line shows the
   name, publisher and component last read. A new spelling of a key that
   differs only in letter case is the same registration and prints nothing by
@@ -771,8 +775,9 @@ silence, and stderr says when it is known:
     Stillwatch: watching software for the account running Stillwatch and machine-wide registrations.
     Stillwatch: software baseline ready (machine/registry64).
 
-A source that cannot be read fully, or keeps changing while it is read, is
-reported once as incomplete, and once as restored when that is over:
+Up to the limits below, the rest is about the three registry sources. A source
+that cannot be read fully, or keeps changing while it is read, is reported once
+as incomplete, and once as restored when that is over:
 
     Stillwatch: software information incomplete (machine/registry64).
     Stillwatch: software information restored (machine/registry64).
@@ -808,16 +813,18 @@ completely once, it prints no lines at all.
 
 Limits:
 
-- A line describes what the registry held when it was read. It does not prove
-  that an installer succeeded or finished, that files exist, or when exactly
-  the change happened, and it is not matched to any launch. One installation
+- A line describes what the registry held, or what Windows listed, when it was
+  read. It does not prove that an installer succeeded or finished, that files
+  exist, or when exactly the change happened, and it is not matched to any
+  launch. One installation
   can print several lines, for example an `added` line with blank cells
   followed by a `changed` line.
 - Only differences between two readings are seen. A registration that is
   added and removed again, or changed and changed back, in between is missed.
   Changes made while Stillwatch is not running are never reported.
-- Programs that do not register themselves, app packages and other accounts
-  are not covered.
+- Programs that do not register themselves and other accounts are not covered.
+- One thread watches all four sources. If Windows is slow to list the
+  packages, the other software lines wait, but launches do not.
 - The software lines share stdout and stderr with the rest. If a reader
   stops reading either, both kinds of lines can stall, launches can be lost
   and exit can be delayed. If stdout is closed, Stillwatch stops.
@@ -826,6 +833,65 @@ Limits:
       Stillwatch: software monitoring unavailable.
       Stillwatch: software monitoring stopped unexpectedly.
       Stillwatch: software monitoring did not stop within 5 seconds.
+
+### Package changes
+
+App packages of the account running Stillwatch are read as by
+[`--packages`](#app-packages), with the same package types and text limits. The
+publisher name is not used. The notices are the same as above, with
+`(current/package)`.
+
+- The keys are full names, which contain the version. The name is the package
+  name, not the title in the Start menu, `publisher` is the publisher ID, and
+  `component` is always blank.
+- An update replaces one full name with another. It is one `changed` line if
+  the old version was the only one of its family, package types, architecture
+  and resource ID, and the new one is too. Otherwise, or if another version
+  may have been there too without being readable, there is a line for each
+  version that was added or removed.
+- Windows writes events about deployments of any account to the
+  `Microsoft-Windows-AppXDeploymentServer/Operational` log. Stillwatch
+  subscribes to new ones and takes each only as a hint to read its own
+  packages again. It does not read what an event says and never changes the
+  log. It reads the packages once there was no hint for 350 ms, or 2 seconds
+  after the first one.
+- Hints can be missing. So 15 minutes after the last complete list, Stillwatch
+  subscribes anew and reads the packages again. Lists that cannot be used do
+  not put this off. If this one cannot be used either, the next one is due
+  15 minutes later. Time that the computer sleeps can delay this.
+  Registrations are not read again like this.
+- If the log is disabled or the subscription fails, the source is incomplete.
+  Stillwatch tries to subscribe again after 1 second, then less and less
+  often, at least once a minute, and reads the packages as soon as that works.
+  Until then it only reads them at startup and every 15 minutes, even if a list
+  fails. New packages are still reported then, but removed or replaced ones
+  only after hints are back, as the list may have been read in the middle of a
+  change.
+- The shorter delays below only apply while the subscription works. A list that
+  ends with an error, or during which there was a hint, is not used at all.
+  After an error, it is read again after 1 second, then less and less often, at
+  least once a minute. After three lists in a row with a hint,
+  the source is incomplete and the next ones are delayed in the same way.
+- A package with malformed data, or that Windows fails to describe, leaves the
+  source incomplete and keeps what was last read. Others are still followed,
+  but no removals are reported meanwhile, and no version change if that
+  package could be of the same family. A new package that cannot be read is
+  reported as added once it can be, and not at all if it is gone before that.
+  After a failure, the packages are read again up to 7 times within about
+  2 minutes, otherwise after the next hint or 15 minutes.
+- If a package has no usable full name, version changes of others wait too. If
+  that was so in the first list, new packages are recorded without a line, up to
+  and including the first later list, read with a working subscription, in which
+  all have a name. Any of them could be the one that had none. For the same
+  reason, an update in that time only shows the old version as removed. Other
+  data that cannot be read does not prolong this.
+- If Windows listed any package before, an empty list is not believed. The
+  source is then incomplete and keeps what it had.
+- At most 8,192 packages are kept. Past that, the source is incomplete and its
+  changes are not reported until it is within the limit again.
+- A line says that the account's list changed. It does not show whether the
+  package came from the Store, whether it was installed for other accounts, or
+  whether it can be launched.
 
 ## App packages
 

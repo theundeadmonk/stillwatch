@@ -2,7 +2,7 @@
 //! packages Windows reports for the calling user, through the WinRT
 //! `PackageManager`. Only package identity and type flags are read: no
 //! package folder, manifest, file or app list is opened, and package text
-//! is untrusted.
+//! is untrusted. Software monitoring reads the same listing through `visit`.
 
 /// Indexes the same listing for `package_match`, also test-only.
 #[cfg(test)]
@@ -52,6 +52,11 @@ const NAME: usize = 50;
 const PUBLISHER: usize = 8192;
 const PUBLISHER_ID: usize = 13;
 const RESOURCE_ID: usize = 30;
+
+/// The most bytes of text in one `Listed`: at most three per UTF-16 unit, and a
+/// version of four numbers up to 65535.
+pub const LISTED_BYTES: usize =
+    (FULL_NAME + FAMILY_NAME + NAME + PUBLISHER_ID + RESOURCE_ID) * 3 + 23;
 
 /// Bounds on one pass.
 struct Limits {
@@ -161,10 +166,19 @@ fn code(error: windows::core::Error) -> Option<HRESULT> {
     Some(error.code())
 }
 
-/// An identity string, escaped. `Err` for a failed read, an empty value
+/// An identity string, escaped.
+fn text(
+    value: Result<HSTRING>,
+    limit: usize,
+    empty: bool,
+) -> std::result::Result<String, Option<HRESULT>> {
+    plain(value, limit, empty).map(|text| escape(&text))
+}
+
+/// An identity string as it is. `Err` for a failed read, an empty value
 /// unless `empty` allows it, more than `limit` units, a NUL or invalid
 /// UTF-16; nothing is repaired.
-fn text(
+fn plain(
     value: Result<HSTRING>,
     limit: usize,
     empty: bool,
@@ -174,8 +188,7 @@ fn text(
     if value.len() > limit || (value.is_empty() && !empty) || value.contains(&0) {
         return Err(None);
     }
-    let text = String::from_utf16(&value).map_err(|_| None)?;
-    Ok(escape(&text))
+    String::from_utf16(&value).map_err(|_| None)
 }
 
 /// The true type flags joined in a fixed order, or `main` if none is set.
@@ -221,10 +234,10 @@ fn version(value: PackageVersion) -> String {
 
 /// The calling thread's membership of the multithreaded apartment, left on
 /// drop. Not `Send`, so it is left on the thread that joined.
-struct Apartment(PhantomData<*const ()>);
+pub struct Apartment(PhantomData<*const ()>);
 
 impl Apartment {
-    fn enter() -> Result<Self> {
+    pub fn enter() -> Result<Self> {
         // Joins the multithreaded apartment for this thread only. Any success,
         // including S_FALSE, is balanced by exactly one RoUninitialize.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
@@ -275,43 +288,136 @@ fn finish(result: io::Result<Report>, err: &mut impl Write) -> u8 {
 
 /// Queries Windows once, with the caller's own rights.
 fn query(out: &mut impl Write) -> io::Result<Report> {
+    walk(|advance, current| list(out, &LIMITS, advance, current))
+        .unwrap_or_else(|(step, code)| Ok(Report::stopped(step, code)))
+}
+
+/// Has Windows list the calling user's packages once and gives `read` the two
+/// calls that `list` needs. `Err` holds the step that failed before that.
+fn walk<T>(
+    read: impl FnOnce(&mut dyn FnMut() -> Result<bool>, &mut dyn FnMut() -> Result<Result<Item>>) -> T,
+) -> std::result::Result<T, (&'static str, HRESULT)> {
     // Declared before every WinRT object, so it is dropped after all of them.
-    let _apartment = match Apartment::enter() {
-        Ok(apartment) => apartment,
-        Err(error) => return Ok(Report::stopped("setup", error.code())),
-    };
+    let _apartment = Apartment::enter().map_err(|error| ("setup", error.code()))?;
     // The class name is a valid string and this thread is in the
     // multithreaded apartment. Direct activation avoids the generated
     // constructor's fallback to loading a DLL itself.
     let manager = unsafe { RoActivateInstance(&HSTRING::from(PackageManager::NAME)) }
-        .and_then(|instance| instance.cast::<PackageManager>());
-    let manager = match manager {
-        Ok(manager) => manager,
-        Err(error) => return Ok(Report::stopped("activation", error.code())),
-    };
+        .and_then(|instance| instance.cast::<PackageManager>())
+        .map_err(|error| ("activation", error.code()))?;
     // A null user SID means the calling user.
-    let packages =
-        match manager.FindPackagesByUserSecurityIdWithPackageTypes(&HSTRING::new(), TYPES) {
-            Ok(packages) => packages,
-            Err(error) => return Ok(Report::stopped("query", error.code())),
-        };
-    let cursor = match packages.First() {
-        Ok(cursor) => cursor,
-        Err(error) => return Ok(Report::stopped("iteration", error.code())),
-    };
+    let packages = manager
+        .FindPackagesByUserSecurityIdWithPackageTypes(&HSTRING::new(), TYPES)
+        .map_err(|error| ("query", error.code()))?;
+    let cursor = packages
+        .First()
+        .map_err(|error| ("iteration", error.code()))?;
     let mut first = true;
-    list(
-        out,
-        &LIMITS,
-        || {
+    Ok(read(
+        &mut || {
             if std::mem::take(&mut first) {
                 cursor.HasCurrent()
             } else {
                 cursor.MoveNext()
             }
         },
-        || cursor.Current().map(|package| item(&package)),
-    )
+        &mut || cursor.Current().map(|package| item(&package)),
+    ))
+}
+
+/// Why a package, or its name, is of no use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unusable {
+    /// Windows returned an error, which may pass.
+    Failed,
+    /// Windows returned something that is not valid.
+    Malformed,
+}
+
+impl From<Option<HRESULT>> for Unusable {
+    fn from(error: Option<HRESULT>) -> Self {
+        error.map_or(Self::Malformed, |_| Self::Failed)
+    }
+}
+
+/// What the versions of one package have in common, as long as they can replace
+/// each other.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Group {
+    pub family_name: Box<str>,
+    /// IsFramework, IsBundle, IsResourcePackage and IsOptional.
+    pub flags: [bool; 4],
+    pub architecture: i32,
+    pub resource_id: Box<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Details {
+    pub group: Group,
+    pub name: Box<str>,
+    pub publisher_id: Box<str>,
+    pub version: Box<str>,
+}
+
+/// One package for software monitoring, not escaped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub full_name: std::result::Result<String, Unusable>,
+    /// All of them or none.
+    pub details: std::result::Result<Details, Unusable>,
+}
+
+impl From<Result<Item>> for Listed {
+    fn from(item: Result<Item>) -> Self {
+        let Ok(item) = item else {
+            return Self {
+                full_name: Err(Unusable::Failed),
+                details: Err(Unusable::Failed),
+            };
+        };
+        let [full_name, family_name, name, _, publisher_id, resource_id] = item.names;
+        let details = || {
+            let [framework, bundle, resource, optional] = item.flags;
+            Ok(Details {
+                group: Group {
+                    family_name: plain(family_name, FAMILY_NAME, false)?.into(),
+                    flags: [
+                        framework.map_err(code)?,
+                        bundle.map_err(code)?,
+                        resource.map_err(code)?,
+                        optional.map_err(code)?,
+                    ],
+                    architecture: item.architecture.map_err(code)?.0,
+                    resource_id: plain(resource_id, RESOURCE_ID, true)?.into(),
+                },
+                name: plain(name, NAME, false)?.into(),
+                publisher_id: plain(publisher_id, PUBLISHER_ID, false)?.into(),
+                version: item.version.map(version).map_err(code)?.into(),
+            })
+        };
+        Self {
+            full_name: plain(full_name, FULL_NAME, false).map_err(Unusable::from),
+            details: details().map_err(|error: Option<HRESULT>| error.into()),
+        }
+    }
+}
+
+/// Gives each of the calling user's packages to `each` until it returns false.
+/// Returns whether the end of the list was reached without an error.
+pub fn visit(mut each: impl FnMut(Listed) -> bool) -> bool {
+    walk(|advance, current| {
+        loop {
+            match advance() {
+                Ok(true) => {}
+                Ok(false) => return true,
+                Err(_) => return false,
+            }
+            if !current().is_ok_and(|item| each(item.into())) {
+                return false;
+            }
+        }
+    })
+    .unwrap_or(false)
 }
 
 /// Reads only the identity and type flags of `package`. `Err` if it has no
@@ -471,6 +577,71 @@ mod tests {
 
     fn flags(set: [bool; 4]) -> [Result<bool>; 4] {
         set.map(Ok)
+    }
+
+    #[test]
+    fn monitoring_reads_the_same_values_without_escapes() {
+        let mut item = package("=Odd", "8wekyb3d8bbwe", [1, 10, 0, 65535]);
+        item.names[5] = Ok("split.scale-200".into());
+        item.flags = flags([false, false, true, false]);
+        // Not used, so it does not matter.
+        item.names[3] = Err(fail(E_FAIL));
+        let listed = Listed::from(Ok(item));
+        assert_eq!(
+            listed,
+            Listed {
+                full_name: Ok("=Odd_1.10.0.65535_x64__8wekyb3d8bbwe".into()),
+                details: Ok(Details {
+                    group: Group {
+                        family_name: "=Odd_8wekyb3d8bbwe".into(),
+                        flags: [false, false, true, false],
+                        architecture: ProcessorArchitecture::X64.0,
+                        resource_id: "split.scale-200".into(),
+                    },
+                    name: "=Odd".into(),
+                    publisher_id: "8wekyb3d8bbwe".into(),
+                    version: "1.10.0.65535".into(),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn monitoring_tells_a_failed_read_from_malformed_data() {
+        use Unusable::{Failed, Malformed};
+        let read = |change: fn(&mut Item)| {
+            let mut item = package("A", "1", [1, 0, 0, 0]);
+            change(&mut item);
+            let listed = Listed::from(Ok(item));
+            (listed.full_name.err(), listed.details.err())
+        };
+        assert_eq!(read(|_| {}), (None, None));
+        let failures: [fn(&mut Item); 7] = [
+            |item| item.names[1] = Err(fail(E_FAIL)),
+            |item| item.names[2] = Err(fail(E_FAIL)),
+            |item| item.names[4] = Err(fail(E_ACCESSDENIED)),
+            |item| item.names[5] = Err(fail(E_FAIL)),
+            |item| item.architecture = Err(fail(E_FAIL)),
+            |item| item.version = Err(fail(E_FAIL)),
+            |item| item.flags[3] = Err(fail(E_FAIL)),
+        ];
+        for failure in failures {
+            assert_eq!(read(failure), (None, Some(Failed)));
+        }
+        assert_eq!(
+            read(|item| item.names[2] = Ok(HSTRING::from_wide(&[0xd800]))),
+            (None, Some(Malformed))
+        );
+        assert_eq!(
+            read(|item| item.names[0] = Ok(HSTRING::new())),
+            (Some(Malformed), None)
+        );
+        assert_eq!(
+            read(|item| item.names[0] = Err(fail(E_FAIL))),
+            (Some(Failed), None)
+        );
+        let none = Listed::from(Err(fail(E_FAIL)));
+        assert_eq!((none.full_name, none.details), (Err(Failed), Err(Failed)));
     }
 
     /// One step of a scripted listing.

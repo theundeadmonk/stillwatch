@@ -1,8 +1,9 @@
-//! What is known about each source, and how each pass over it changes that.
+//! What is known about each registry source, and how each pass over it changes that.
 //!
 //! Everything here runs on one thread and reaches Windows only through `Live` and
 //! `Host`, so tests use an in-memory registry and their own clock.
 
+use super::packages::{Deployment, Packages};
 use crate::{
     cell::escape,
     registry::{
@@ -39,14 +40,14 @@ const LABELS: [[&str; 2]; 3] = [
 ];
 
 /// Bytes of key names and values kept per source.
-const MAX_TEXT: usize = 8 << 20;
+pub const MAX_TEXT: usize = 8 << 20;
 /// From the first sign of a change to the pass that reads it.
 const SETTLE: Duration = Duration::from_millis(150);
 /// The same while passes fail, and the first delay before a retry.
-const RETRY: Duration = Duration::from_secs(1);
-const MAX_RETRY: Duration = Duration::from_secs(60);
+pub const RETRY: Duration = Duration::from_secs(1);
+pub const MAX_RETRY: Duration = Duration::from_secs(60);
 /// Passes in a row that changes overlap before that is a gap.
-const OVERLAPS: u32 = 3;
+pub const OVERLAPS: u32 = 3;
 
 /// The registry calls that monitoring needs beyond those of the one-shot list.
 pub trait Live: Registry {
@@ -120,38 +121,71 @@ fn size(key: &[u16], details: Option<&Details>) -> usize {
         })
 }
 
-/// One output line. `old` is `None` for an added key and `new` for a removed one.
-fn line(labels: [&str; 2], old: Option<&Entry>, new: Option<&Entry>) -> String {
+/// One output line. The cells are the old and new identity, name, publisher, old and
+/// new version, and component, not yet escaped.
+pub fn line(labels: [&str; 2], kind: &str, cells: [&str; 7]) -> String {
+    let [scope, source] = labels;
+    format!(
+        "software\t{kind}\t{scope}\t{source}\t{}\n",
+        cells.map(escape).join("\t")
+    )
+}
+
+/// The line for a key. `old` is `None` for an added one and `new` for a removed one.
+fn row(labels: [&str; 2], old: Option<&Entry>, new: Option<&Entry>) -> String {
     let kind = match (old, new) {
         (None, _) => "added",
         (_, None) => "removed",
         _ => "changed",
     };
     let key = |entry: Option<&Entry>| {
-        entry.map_or_else(String::new, |entry| {
-            escape(&String::from_utf16_lossy(entry.units()))
-        })
+        entry.map_or_else(String::new, |entry| String::from_utf16_lossy(entry.units()))
     };
     let details = |entry: Option<&Entry>, value: fn(&Details) -> &str| {
         let details = entry.and_then(|entry| entry.details.as_ref().ok());
-        details.map_or_else(String::new, |details| escape(value(details)))
+        details.map_or_else(String::new, |details| value(details).to_owned())
     };
     let last = new.or(old);
-    [
-        "software",
+    line(
+        labels,
         kind,
-        labels[0],
-        labels[1],
-        &key(old),
-        &key(new),
-        &details(last, |d| &d.name),
-        &details(last, |d| &d.publisher),
-        &details(old, |d| &d.version),
-        &details(new, |d| &d.version),
-        &details(last, |d| &d.component),
-    ]
-    .join("\t")
-        + "\n"
+        [
+            &key(old),
+            &key(new),
+            &details(last, |d| &d.name),
+            &details(last, |d| &d.publisher),
+            &details(old, |d| &d.version),
+            &details(new, |d| &d.version),
+            &details(last, |d| &d.component),
+        ],
+    )
+}
+
+/// What was last said about a source.
+#[derive(Default)]
+pub struct Standing {
+    /// It was announced as ready.
+    ready: bool,
+    /// It was last announced as incomplete.
+    incomplete: bool,
+}
+
+impl Standing {
+    /// Prints a notice if the source became complete or incomplete.
+    pub fn announce(&mut self, gap: bool, labels: [&str; 2], host: &mut impl Host) {
+        let text = match (gap, self.ready) {
+            (true, _) if !self.incomplete => "information incomplete",
+            (false, false) => "baseline ready",
+            (false, true) if self.incomplete => "information restored",
+            _ => return,
+        };
+        self.incomplete = gap;
+        self.ready |= !gap;
+        let [scope, source] = labels;
+        host.notice(&format!(
+            "Stillwatch: software {text} ({scope}/{source}).\n"
+        ));
+    }
 }
 
 /// Why a listed key has no details.
@@ -247,13 +281,10 @@ struct State<L: Live> {
     overlaps: u32,
     /// In order. `None` until the source was read completely once.
     entries: Option<Vec<Entry>>,
-    /// The source was announced as ready.
-    ready: bool,
-    /// The source was last announced as incomplete.
-    incomplete: bool,
+    standing: Standing,
 }
 
-/// What is known about the three sources.
+/// What is known about the three registry sources.
 pub struct Inventory<L: Live>([State<L>; 3]);
 
 impl<L: Live> Inventory<L> {
@@ -265,19 +296,20 @@ impl<L: Live> Inventory<L> {
             retries: 0,
             overlaps: 0,
             entries: None,
-            ready: false,
-            incomplete: false,
+            standing: Standing::default(),
         }))
     }
 
     /// Reads each source, then again only after it changed or a pass did not work out,
-    /// until cancelled. `wait` returns true to stop, or false once one of the signals
-    /// is set or the time, if any, is over.
-    pub fn run(
+    /// until cancelled. In between, `packages`, if any, get their turn. `wait` returns
+    /// true to stop, or false once one of the signals is set, there is a package hint,
+    /// if it is told to wait for one, or the time, if any, is over.
+    pub fn run<D: Deployment>(
         &mut self,
         live: &L,
+        mut packages: Option<&mut Packages<D>>,
         host: &mut impl Host,
-        mut wait: impl FnMut(&[&L::Signal], Option<Duration>) -> Result<bool>,
+        mut wait: impl FnMut(&[&L::Signal], bool, Option<Duration>) -> Result<bool>,
     ) -> Result<()> {
         while !host.cancelled() {
             // Every signal is looked at, and every due source is read once, before any
@@ -293,13 +325,22 @@ impl<L: Live> Inventory<L> {
                     return Ok(());
                 }
             }
-            let due = self.0.iter().filter_map(|state| state.due).min();
+            if let Some(packages) = &mut packages {
+                packages.turn(host);
+                if host.cancelled() {
+                    return Ok(());
+                }
+            }
+            let packages = packages.as_deref();
+            let due = (self.0.iter().filter_map(|state| state.due))
+                .chain(packages.map(Packages::due))
+                .min();
             let armed: Vec<_> = (self.0.iter())
                 .filter_map(|state| state.watch.as_ref())
                 .map(|watch| &watch.signal)
                 .collect();
             let timeout = due.map(|due| due.saturating_duration_since(host.now()));
-            if wait(&armed, timeout)? {
+            if wait(&armed, packages.is_some_and(Packages::listens), timeout)? {
                 break;
             }
         }
@@ -332,7 +373,7 @@ impl<L: Live> State<L> {
         let delay = match next {
             Next::Wait { gap } => {
                 (self.retries, self.overlaps) = (0, 0);
-                self.announce(gap, at, host);
+                self.standing.announce(gap, LABELS[at], host);
                 return;
             }
             // At the longest delay, higher counts make no difference.
@@ -347,25 +388,9 @@ impl<L: Live> State<L> {
             }
         };
         if delay != SETTLE {
-            self.announce(true, at, host);
+            self.standing.announce(true, LABELS[at], host);
         }
         self.due = Some(host.now() + delay);
-    }
-
-    /// Prints a notice if the source became complete or incomplete.
-    fn announce(&mut self, gap: bool, at: usize, host: &mut impl Host) {
-        let text = match (gap, self.ready) {
-            (true, _) if !self.incomplete => "information incomplete",
-            (false, false) => "baseline ready",
-            (false, true) if self.incomplete => "information restored",
-            _ => return,
-        };
-        self.incomplete = gap;
-        self.ready |= !gap;
-        let [scope, source] = LABELS[at];
-        host.notice(&format!(
-            "Stillwatch: software {text} ({scope}/{source}).\n"
-        ));
     }
 
     /// Arms the source and only then reads it, so that no later change is missed.
@@ -488,7 +513,7 @@ impl<L: Live> State<L> {
 }
 
 /// The delay before a retry after `retries` others: 1, 2, 4 and up to 60 seconds.
-fn backoff(retries: u32) -> Duration {
+pub fn backoff(retries: u32) -> Duration {
     (RETRY * (1 << retries.min(6))).min(MAX_RETRY)
 }
 
@@ -702,7 +727,7 @@ fn commit(
         }
         match step {
             Step::Keep => entries.extend(old.next()),
-            Step::Remove => host.row(&line(labels, old.next().as_ref(), None)),
+            Step::Remove => host.row(&row(labels, old.next().as_ref(), None)),
             Step::Update => {
                 let (Some(old), Some(mut new)) = (old.next(), new.next()) else {
                     return;
@@ -710,7 +735,7 @@ fn commit(
                 match (&old.details, &new.details) {
                     (_, Err(_)) => new.details = old.details,
                     (Ok(known), Ok(read)) if known != read => {
-                        host.row(&line(labels, Some(&old), Some(&new)));
+                        host.row(&row(labels, Some(&old), Some(&new)));
                     }
                     _ => {}
                 }
@@ -718,7 +743,7 @@ fn commit(
             }
             Step::Add => {
                 let entry = new.next();
-                host.row(&line(labels, None, entry.as_ref()));
+                host.row(&row(labels, None, entry.as_ref()));
                 entries.extend(entry);
             }
             Step::Remember => entries.extend(new.next()),
