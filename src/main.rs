@@ -59,7 +59,7 @@ mod writer_token;
 
 use failures::Failures;
 use inspect::{
-    Change, Failure, FileFacts, Found, Inspector, Launch, Metadata, Mode, Reason, Scope, Sighting,
+    Change, Failure, FileFacts, Found, Inspector, Launch, Mode, Reason, Scope, Sighting,
 };
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
 use pe::FixedVersions;
@@ -274,13 +274,14 @@ struct Inspected<'a> {
     arch: Option<&'a str>,
     /// The version details could not be read completely, so both names, both
     /// versions and `fixed` are `None`. If false, one that is `None` is missing
-    /// from the file.
+    /// from the file or, if a text, blank.
     incomplete: bool,
     product: Option<&'a str>,
     company: Option<&'a str>,
     file_version: Option<&'a str>,
     product_version: Option<&'a str>,
-    /// The numeric versions, whatever the two texts say.
+    /// The numeric versions, whatever the two texts say. They never stand in for
+    /// a text that is `None`.
     fixed: Option<FixedVersions>,
 }
 
@@ -467,16 +468,7 @@ fn row(pid: u32, sighting: &Sighting) -> String {
     };
     let Launch {
         path,
-        metadata:
-            Metadata {
-                arch,
-                product,
-                company,
-                product_version,
-                file_version,
-                // Not printed.
-                fixed: _,
-            },
+        metadata,
         change,
         permissions,
         replacement,
@@ -484,8 +476,8 @@ fn row(pid: u32, sighting: &Sighting) -> String {
     } = launch;
     let name = path.rsplit('\\').next().unwrap_or_default();
     // Metadata text is already cleaned and never empty.
-    fn optional(value: &Option<String>) -> &str {
-        value.as_deref().unwrap_or("-")
+    fn optional(value: Option<&str>) -> &str {
+        value.unwrap_or("-")
     }
     let change = match change {
         Change::New => "new".to_owned(),
@@ -495,7 +487,8 @@ fn row(pid: u32, sighting: &Sighting) -> String {
             new: None,
         } => "changed".to_owned(),
         Change::Changed { old, new } => {
-            format!("changed {} -> {}", optional(old), optional(new))
+            let [old, new] = [old, new].map(|version| optional(version.as_deref()));
+            format!("changed {old} -> {new}")
         }
     };
     // A file-permissions or permissions row also hides line separators and
@@ -515,11 +508,14 @@ fn row(pid: u32, sighting: &Sighting) -> String {
         "{pid}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         path_text(name),
         path_text(path),
-        text(optional(arch), hide),
-        text(optional(product), hide),
-        text(optional(company), hide),
-        text(optional(product_version), hide),
-        text(optional(file_version), hide),
+        text(optional(metadata.arch.as_deref()), hide),
+        text(optional(metadata.product.as_deref()), hide),
+        text(optional(metadata.company.as_deref()), hide),
+        text(
+            optional(metadata.display_product_version().as_deref()),
+            hide
+        ),
+        text(optional(metadata.display_file_version().as_deref()), hide),
         text(&change, hide),
     );
     let labels = [
@@ -815,13 +811,13 @@ mod tests {
                 tests::{PATIENCE, bounded, wait},
             },
         },
-        inspect::CHECKS,
+        inspect::{CHECKS, Metadata},
         inspection_worker::{
             Offer, Worker,
             tests::{bare, gated, next, reap, snapshot},
         },
         lifecycle::tests::{CONSUMER, Fake, SESSION, calls, running},
-        pe::{le32, listed_fixture},
+        pe::{fixture_with, le32, listed_fixture},
     };
     use std::{
         cell::Cell,
@@ -1566,6 +1562,49 @@ mod tests {
     }
 
     #[test]
+    fn fixed_versions_are_offered_apart_from_texts_and_printed_without_them() {
+        fresh(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let folder = Fixture::new("fixed");
+            let file = folder.path("a.exe");
+            let path = file.to_str().unwrap();
+            // The product and file version texts of each file in turn, then the
+            // last three columns of its row. Equal texts print the same.
+            for (product, version, printed) in [
+                (None, None, "5.6.7.8\t1.2.3.4\tnew"),
+                (
+                    Some("5.6.7.8"),
+                    Some("1.2.3.4"),
+                    "5.6.7.8\t1.2.3.4\tchanged 1.2.3.4 -> 1.2.3.4",
+                ),
+                (
+                    None,
+                    Some("2 (b)"),
+                    "5.6.7.8\t2 (b)\tchanged 1.2.3.4 -> 2 (b)",
+                ),
+                (Some("9"), None, "9\t1.2.3.4\tchanged 2 (b) -> 1.2.3.4"),
+            ] {
+                let texts = [("ProductVersion", product), ("FileVersion", version)];
+                let texts: Vec<_> = texts
+                    .into_iter()
+                    .filter_map(|(name, text)| Some((name, text?)))
+                    .collect();
+                std::fs::write(&file, fixture_with(&texts)).unwrap();
+                let claimed = [None, None, version, product];
+                let (_, row) = offered(Route::Live, path, false, claimed, Some(LISTED_FIXED));
+                assert_eq!(row, format!("3\ta.exe\t{path}\tx64\t-\t-\t{printed}\n"));
+            }
+            // An incomplete check has no version to print, nor to compare with.
+            std::fs::write(&file, incomplete(0)).unwrap();
+            let (_, row) = offered(Route::Live, path, true, [None; 4], None);
+            assert!(row.ends_with("\t-\t-\tchanged 1.2.3.4 -> -\n"), "{row}");
+            std::fs::write(&file, fixture_with(&[])).unwrap();
+            let (_, row) = offered(Route::Live, path, false, [None; 4], Some(LISTED_FIXED));
+            assert!(row.ends_with("\tchanged - -> 1.2.3.4\n"), "{row}");
+        });
+    }
+
+    #[test]
     fn only_full_mode_launches_are_offered() {
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_str().unwrap();
@@ -1871,14 +1910,16 @@ mod tests {
             assert!(worker.has_room());
 
             // A complete one that stays as it was is offered with both names and
-            // the fixed versions, again silently and only once.
+            // the fixed versions, which are not its missing version texts, again
+            // silently and only once.
             assert_eq!(worker.offer(&filler), Offer::Queued);
-            image.push(0);
-            std::fs::write(&path, &image).unwrap();
+            let names = [("ProductName", "Contoso Tool"), ("CompanyName", "Contoso")];
+            std::fs::write(&path, fixture_with(&names)).unwrap();
             assert!(changed(sight(&mut worker, Route::Startup, &path)));
             make_room(&worker);
             let named = expect(Route::Live, &respelled);
             assert!(named.contains("\"Contoso Tool\"") && named.contains("\"Contoso\""));
+            assert!(named.contains("file_version: None, product_version: None, fixed: Some("));
             assert_eq!(sight(&mut worker, Route::Live, &respelled), "");
             make_room(&worker);
             assert_eq!(sight(&mut worker, Route::Live, &path), "");

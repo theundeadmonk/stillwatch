@@ -15,10 +15,10 @@ use std::{
 #[cfg(test)]
 pub(crate) mod classifier;
 
-/// The generated control the test-only listed-file reader inspects, and the
-/// numbers that the build script embeds.
+/// The generated control the test-only listed-file reader inspects, one with
+/// chosen texts, and the numbers that the build script embeds.
 #[cfg(test)]
-pub(crate) use tests::{listed_fixture, package_numbers};
+pub(crate) use tests::{fixture_with, listed_fixture, package_numbers};
 
 /// Largest accepted offset of the PE header. It permits a seek, not a read.
 const MAX_PE_OFFSET: u32 = 1 << 20;
@@ -84,8 +84,8 @@ pub struct Version {
     pub company: Option<String>,
     pub product_version: Option<String>,
     pub file_version: Option<String>,
-    /// Kept beside the version texts, which can differ from it. Each of them
-    /// falls back to it when the file has no such text.
+    /// Kept apart from the version texts, which can differ from it. Neither is
+    /// filled in from the other.
     pub fixed: Option<FixedVersions>,
 }
 
@@ -661,8 +661,8 @@ fn parse(block: &[u8]) -> Step<Version> {
     Ok(Version {
         product,
         company,
-        product_version: product_version.or_else(|| fixed.map(|fixed| dotted(fixed.product))),
-        file_version: file_version.or_else(|| fixed.map(|fixed| dotted(fixed.file))),
+        product_version,
+        file_version,
         fixed,
     })
 }
@@ -719,10 +719,6 @@ fn components(info: &[u8], at: usize) -> Option<[u16; 4]> {
         (low >> 16) as u16,
         low as u16,
     ])
-}
-
-fn dotted([a, b, c, d]: [u16; 4]) -> String {
-    format!("{a}.{b}.{c}.{d}")
 }
 
 /// Trims, removes control characters and bounds untrusted resource text.
@@ -963,11 +959,21 @@ mod tests {
         )
     }
 
-    /// A program-like x64 GUI image with the typical version resource: its
+    /// A program-like x64 GUI image with the typical version resource.
+    pub(crate) fn listed_fixture() -> Vec<u8> {
+        program(typical())
+    }
+
+    /// Like `listed_fixture`, with the same fixed versions but only `texts`.
+    pub(crate) fn fixture_with(texts: &[(&str, &str)]) -> Vec<u8> {
+        program(info(&fixed(), &[strings(&[table("040904b0", texts)])]))
+    }
+
+    /// A program-like x64 GUI image with `block` as its version resource: its
     /// executable image flag, alignments, image and header sizes are set,
     /// and its entry point lies in the file data of its executable section.
-    pub(crate) fn listed_fixture() -> Vec<u8> {
-        let rsrc = versions(&[(1033, typical())]);
+    fn program(block: Vec<u8>) -> Vec<u8> {
+        let rsrc = versions(&[(1033, block)]);
         let mut b = x64(&rsrc);
         let optional = PE_AT + 24;
         let image_size = (SECTION_RVA + rsrc.len() as u32).next_multiple_of(0x1000);
@@ -1050,17 +1056,14 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_fixed_versions() {
+    fn keeps_fixed_versions_apart_from_texts() {
         let expect = |fixed, texts| {
             Some(Version {
                 fixed: Some(fixed),
                 ..details(texts)
             })
         };
-        assert_eq!(
-            version_of(info(&fixed(), &[])),
-            expect(FIXED, ["", "", "5.6.7.8", "1.2.3.4"])
-        );
+        assert_eq!(version_of(info(&fixed(), &[])), expect(FIXED, [""; 4]));
         // Components use all their bits, the high word of each DWORD first.
         let high = fixed_of([0x8001_0002, 0x0003_ffff, 0xfffe_8000, 0x7fff_0000]);
         assert_eq!(
@@ -1070,7 +1073,7 @@ mod tests {
                     file: [32769, 2, 3, 65535],
                     product: [65534, 32768, 32767, 0],
                 },
-                ["", "", "65534.32768.32767.0", "32769.2.3.65535"]
+                [""; 4]
             )
         );
         // Zeros are a version, unlike a missing fixed value.
@@ -1080,22 +1083,29 @@ mod tests {
         };
         assert_eq!(
             version_of(info(&fixed_of([0; 4]), &[])),
-            expect(zero, ["", "", "0.0.0.0", "0.0.0.0"])
+            expect(zero, [""; 4])
         );
-        // Text wins over the fixed numbers, and blank text falls back to them.
-        let block = info(
-            &fixed(),
-            &[strings(&[table(
-                "040904b0",
-                &[("FileVersion", " \t "), ("ProductVersion", "9")],
-            )])],
-        );
-        assert_eq!(version_of(block), expect(FIXED, ["", "", "9", "1.2.3.4"]));
-        // A fixed value with a wrong signature or size is malformed.
+        // Text equal to the numbers is still text. A blank or missing one is
+        // none, whatever the other is.
+        let texts = |product, file| {
+            let texts = [("ProductVersion", product), ("FileVersion", file)];
+            [strings(&[table("040904b0", &texts)])]
+        };
+        for (product, file, kept) in [
+            ("5.6.7.8", "1.2.3.4", ["", "", "5.6.7.8", "1.2.3.4"]),
+            ("9", " \t ", ["", "", "9", ""]),
+            ("", "9", ["", "", "", "9"]),
+        ] {
+            let block = info(&fixed(), &texts(product, file));
+            assert_eq!(version_of(block), expect(FIXED, kept));
+        }
+        // A fixed value with a wrong signature or size is malformed, and usable
+        // texts do not make up for it.
         let mut wrong = fixed();
         wrong[0] ^= 1;
-        assert_eq!(version_of(info(&wrong, &[])), None);
-        assert_eq!(version_of(info(&fixed()[..48], &[])), None);
+        for malformed in [&wrong[..], &fixed()[..48]] {
+            assert_eq!(version_of(info(malformed, &texts("9", "9"))), None);
+        }
     }
 
     #[test]
