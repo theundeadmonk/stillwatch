@@ -1,15 +1,16 @@
-//! The standalone `--registered` command: one read-only pass over the
-//! desktop app registrations under the Uninstall key of the machine, in both
-//! registry views, and of the calling user. Registry data is untrusted text:
-//! it is never expanded, resolved, followed, executed or written back.
+//! The standalone `--registered` and `--registered-details` commands: one
+//! read-only pass over the desktop app registrations under the Uninstall key of
+//! the machine, in both registry views, and of the calling user. Registry data is
+//! untrusted text: it is never expanded, resolved, followed, executed or written
+//! back.
 
 use crate::cell::escape;
 use std::io::{self, Write};
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
-            ERROR_SUCCESS, WIN32_ERROR,
+            ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+            ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR,
         },
         System::Registry::*,
     },
@@ -21,6 +22,14 @@ const UNINSTALL: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Unin
 const HEADER: &str = "scope\tview\tkey\tname\tpublisher\tregistered_version\t\
                       install_location\tsystem_component\n";
 
+/// The columns of `HEADER`, then those that only `Format::Details` adds.
+const DETAILS_HEADER: &str = "scope\tview\tkey\tname\tpublisher\tregistered_version\t\
+                              install_location\tsystem_component\t\
+                              registered_version_state\tversion_state\tversion_value\t\
+                              version_major_state\tversion_major\t\
+                              version_minor_state\tversion_minor\t\
+                              windows_installer_state\twindows_installer\n";
+
 /// Names returned per source before one more call checks for the end.
 pub const MAX_KEYS: u32 = 8192;
 /// Bytes of complete data rows written per source.
@@ -31,6 +40,15 @@ pub const NAME_UNITS: usize = 256;
 pub const DATA_BYTES: usize = (2048 + 1) * 2;
 
 const WRITE_FAILED: &str = "Stillwatch: could not write the registration list.\n";
+
+/// Which columns the list has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Those of `--registered`.
+    Standard,
+    /// Also the states and values that `--registered-details` adds.
+    Details,
+}
 
 /// One place registrations are read from, with fixed output labels.
 #[cfg_attr(test, derive(PartialEq))]
@@ -90,6 +108,17 @@ pub const TEXT_FIELDS: [Field; 4] = [
     field!("Publisher", 512),
     field!("DisplayVersion", 128),
     field!("InstallLocation", 2048),
+];
+
+/// Where `DisplayVersion` is in `TEXT_FIELDS`.
+const DISPLAY_VERSION: usize = 2;
+
+/// Read only for `Format::Details`, each as text or a DWORD.
+const DETAIL_FIELDS: [Field; 4] = [
+    field!("Version", 128),
+    field!("VersionMajor", 128),
+    field!("VersionMinor", 128),
+    field!("WindowsInstaller", 128),
 ];
 
 pub const COMPONENT: Field = field!("SystemComponent", 0);
@@ -260,12 +289,17 @@ pub enum Problem {
 
 /// Lists all registrations to `out` and summarizes gaps on `err`. Returns
 /// the exit code: 0 complete, 2 complete pass with gaps, 1 output failure.
-pub fn run(out: &mut impl Write, err: &mut impl Write) -> u8 {
-    run_with(&System, out, err)
+pub fn run(format: Format, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    run_with(&System, format, out, err)
 }
 
-fn run_with<R: Registry>(registry: &R, out: &mut impl Write, err: &mut impl Write) -> u8 {
-    match scan(registry, out) {
+fn run_with<R: Registry>(
+    registry: &R,
+    format: Format,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    match scan(registry, format, out) {
         Ok(reports) => summarize(&reports, err),
         Err(_) => {
             let _ = err.write_all(WRITE_FAILED.as_bytes());
@@ -276,11 +310,19 @@ fn run_with<R: Registry>(registry: &R, out: &mut impl Write, err: &mut impl Writ
 
 /// Writes the header and each source's rows, stopping at the first output
 /// error.
-fn scan<R: Registry>(registry: &R, out: &mut impl Write) -> io::Result<Vec<Report>> {
-    out.write_all(HEADER.as_bytes())?;
+fn scan<R: Registry>(
+    registry: &R,
+    format: Format,
+    out: &mut impl Write,
+) -> io::Result<Vec<Report>> {
+    let header = match format {
+        Format::Standard => HEADER,
+        Format::Details => DETAILS_HEADER,
+    };
+    out.write_all(header.as_bytes())?;
     let reports = SOURCES
         .iter()
-        .map(|source| list(registry, source, out))
+        .map(|source| list(registry, source, format, out))
         .collect::<io::Result<_>>()?;
     out.flush()?;
     Ok(reports)
@@ -330,7 +372,12 @@ fn diagnostic(source: &Source, report: &Report) -> Option<String> {
 }
 
 /// Streams the direct children of one source to `out`, in enumeration order.
-fn list<R: Registry>(registry: &R, source: &Source, out: &mut impl Write) -> io::Result<Report> {
+fn list<R: Registry>(
+    registry: &R,
+    source: &Source,
+    format: Format,
+    out: &mut impl Write,
+) -> io::Result<Report> {
     let mut report = Report {
         root: Root::Opened,
         rows: 0,
@@ -373,7 +420,8 @@ fn list<R: Registry>(registry: &R, source: &Source, out: &mut impl Write) -> io:
             continue;
         };
         // The child is closed before its row is written.
-        let Some((row, omitted)) = read(registry, &root, source, &name[..=len], &key) else {
+        let Some((row, omitted)) = read(registry, &root, source, format, &name[..=len], &key)
+        else {
             report.skipped += 1;
             continue;
         };
@@ -410,6 +458,7 @@ fn read<R: Registry>(
     registry: &R,
     root: &R::Key,
     source: &Source,
+    format: Format,
     name: &[u16],
     key: &str,
 ) -> Option<(String, u32)> {
@@ -425,19 +474,38 @@ fn read<R: Registry>(
         Err(Problem::Deleted) => None,
     };
     let mut cells = Vec::with_capacity(TEXT_FIELDS.len() + 1);
-    for field in &TEXT_FIELDS {
+    // The added cells, each after a tab.
+    let mut details = String::new();
+    for (at, field) in TEXT_FIELDS.iter().enumerate() {
         let data = &mut data[..(field.limit + 1) * 2];
         data.fill(0);
         let (status, kind, len) = registry.query(&child, field, data);
-        let text = cell(text_value(status, kind, len, data, field.limit))?;
-        cells.push(escape(&text));
+        let value = text_value(status, kind, len, data, field.limit);
+        if format == Format::Details && at == DISPLAY_VERSION {
+            details = format!("\t{}", state(status, kind, len, data, &value));
+        }
+        cells.push(escape(&cell(value)?));
     }
-    let data = &mut data[..4];
-    data.fill(0);
-    let (status, kind, len) = registry.query(&child, &COMPONENT, data);
-    let component = cell(component_value(status, kind, len, data))?;
+    let number = &mut data[..4];
+    number.fill(0);
+    let (status, kind, len) = registry.query(&child, &COMPONENT, number);
+    let component = cell(component_value(status, kind, len, number))?;
+    if format == Format::Details {
+        for field in &DETAIL_FIELDS {
+            let data = &mut data[..(field.limit + 1) * 2];
+            data.fill(0);
+            let (status, kind, len) = registry.query(&child, field, data);
+            let value = if kind == REG_DWORD {
+                component_value(status, kind, len, data)
+            } else {
+                text_value(status, kind, len, data, field.limit)
+            };
+            let state = state(status, kind, len, data, &value);
+            details += &format!("\t{state}\t{}", escape(&cell(value)?));
+        }
+    }
     let row = format!(
-        "{}\t{}\t{}\t{}\t{}\n",
+        "{}\t{}\t{}\t{}\t{}{details}\n",
         source.scope,
         source.view,
         escape(key),
@@ -445,6 +513,38 @@ fn read<R: Registry>(
         component
     );
     Some((row, omitted))
+}
+
+/// What `Format::Details` says about a value read into all of `data`, given what
+/// it was decoded to. A deleted key has no row, so it has no state.
+fn state(
+    status: WIN32_ERROR,
+    kind: REG_VALUE_TYPE,
+    len: usize,
+    data: &[u8],
+    value: &Result<String, Problem>,
+) -> &'static str {
+    match status {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return "absent",
+        // Larger than `data`, whatever its type.
+        ERROR_MORE_DATA => return "too_long",
+        _ => return "unreadable",
+    }
+    let text = match kind {
+        REG_SZ => "sz",
+        REG_EXPAND_SZ => "expand_sz",
+        _ if value.is_ok() => return "dword",
+        _ => return "invalid",
+    };
+    if value.is_ok() {
+        text
+    } else if len == data.len() && !data.ends_with(&[0, 0]) {
+        // The unit kept for a final NUL holds text.
+        "too_long"
+    } else {
+        "invalid"
+    }
 }
 
 /// The bytes a query returned. `None` for an absent value.
@@ -521,7 +621,7 @@ mod tests {
         cell::{Cell, RefCell},
         rc::Rc,
     };
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, ERROR_MORE_DATA};
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_DATA};
 
     #[derive(Clone)]
     enum Value {
@@ -588,6 +688,7 @@ mod tests {
         peak: Cell<usize>,
         enumerations: Cell<usize>,
         opened: RefCell<Vec<Vec<u16>>>,
+        queried: RefCell<Vec<&'static str>>,
     }
 
     fn fake(hives: [Hive; 3]) -> Fake {
@@ -597,6 +698,7 @@ mod tests {
             peak: Cell::new(0),
             enumerations: Cell::new(0),
             opened: RefCell::default(),
+            queried: RefCell::default(),
         }
     }
 
@@ -685,6 +787,7 @@ mod tests {
             data: &mut [u8],
         ) -> (WIN32_ERROR, REG_VALUE_TYPE, usize) {
             assert!(data.iter().all(|&b| b == 0));
+            self.queried.borrow_mut().push(field.label);
             let child = &self.hives[key.hive].children[key.child.unwrap()];
             let value = child.values.iter().find(|(name, _)| *name == field.label);
             match value.map(|(_, value)| value) {
@@ -701,10 +804,14 @@ mod tests {
         }
     }
 
-    /// Runs a fake scan. Returns the exit code, stdout and stderr.
+    /// Runs a fake standard scan. Returns the exit code, stdout and stderr.
     fn run_fake(fake: &Fake) -> (u8, String, String) {
+        run_as(Format::Standard, fake)
+    }
+
+    fn run_as(format: Format, fake: &Fake) -> (u8, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_with(fake, &mut out, &mut err);
+        let code = run_with(fake, format, &mut out, &mut err);
         assert_eq!(fake.live.get(), 0);
         (
             code,
@@ -967,6 +1074,231 @@ mod tests {
         );
     }
 
+    #[test]
+    fn details_add_nine_columns_and_four_reads() {
+        let conflicting = child(
+            "{A}",
+            &[
+                ("DisplayName", sz("App")),
+                ("DisplayVersion", sz("1.2.3.4")),
+                ("Version", dword(0x0102_0003)),
+                ("VersionMajor", dword(3)),
+                ("VersionMinor", sz("04")),
+                ("WindowsInstaller", dword(1)),
+            ],
+        );
+        let fake = fake([
+            hive(vec![conflicting, child("Bare", &[])]),
+            hive(vec![child(
+                "B",
+                &[
+                    ("DisplayVersion", sz("")),
+                    (
+                        "Version",
+                        Value::Data(REG_EXPAND_SZ, bytes(&units("%V%\t1"))),
+                    ),
+                    ("VersionMajor", sz("=1")),
+                    ("VersionMinor", dword(0)),
+                    ("WindowsInstaller", sz("")),
+                ],
+            )]),
+            hive(vec![child("C", &[("WindowsInstaller", dword(7))])]),
+        ]);
+        let (code, out, err) = run_as(Format::Details, &fake);
+        assert_eq!(
+            out,
+            "scope\tview\tkey\tname\tpublisher\tregistered_version\tinstall_location\t\
+             system_component\tregistered_version_state\tversion_state\tversion_value\t\
+             version_major_state\tversion_major\tversion_minor_state\tversion_minor\t\
+             windows_installer_state\twindows_installer\n\
+             machine\t64\t{A}\tApp\t\t1.2.3.4\t\t\tsz\tdword\t16908291\tdword\t3\tsz\t04\t\
+             dword\t1\n\
+             machine\t64\tBare\t\t\t\t\t\tabsent\tabsent\t\tabsent\t\tabsent\t\tabsent\t\n\
+             machine\t32\tB\t\t\t\t\t\tsz\texpand_sz\t%V%\\t1\tsz\t\\u{3d}1\tdword\t0\tsz\t\n\
+             user\tshared\tC\t\t\t\t\t\tabsent\tabsent\t\tabsent\t\tabsent\t\tdword\t7\n"
+        );
+        assert_eq!((code, err.as_str()), (0, ""));
+        let standard = [
+            "DisplayName",
+            "Publisher",
+            "DisplayVersion",
+            "InstallLocation",
+            "SystemComponent",
+        ];
+        let added = [
+            "Version",
+            "VersionMajor",
+            "VersionMinor",
+            "WindowsInstaller",
+        ];
+        assert_eq!(
+            fake.queried.take(),
+            [&standard[..], &added].concat().repeat(4)
+        );
+
+        // The standard list is the first eight columns, without the added reads.
+        let first: String = out
+            .lines()
+            .map(|line| line.split('\t').collect::<Vec<_>>()[..8].join("\t") + "\n")
+            .collect();
+        assert_eq!(run_fake(&fake), (0, first, String::new()));
+        assert_eq!(fake.queried.take(), standard.repeat(4));
+    }
+
+    #[test]
+    fn details_tell_absent_empty_and_unusable_values_apart() {
+        let data = |kind, text: &str| Value::Data(kind, bytes(&units(text)));
+        let nines = |count| "9".repeat(count);
+        let full = nines(128);
+        for (value, state, cell) in [
+            (Value::Raw(ERROR_FILE_NOT_FOUND, REG_NONE, 0), "absent", ""),
+            (data(REG_SZ, ""), "sz", ""),
+            (data(REG_EXPAND_SZ, "\0"), "expand_sz", ""),
+            (data(REG_SZ, " 01.020 \0"), "sz", " 01.020 "),
+            // 128 units fit, with or without a final NUL.
+            (data(REG_SZ, &full), "sz", &full),
+            (
+                data(REG_EXPAND_SZ, &(nines(128) + "\0")),
+                "expand_sz",
+                &full,
+            ),
+            // 129 units fill the buffer, or do not fit it with their final NUL.
+            (data(REG_SZ, &nines(129)), "too_long", ""),
+            (data(REG_SZ, &(nines(129) + "\0")), "too_long", ""),
+            // The size counts before the content.
+            (data(REG_SZ, &("\0".repeat(128) + "9")), "too_long", ""),
+            (data(REG_SZ, &"\0".repeat(129)), "invalid", ""),
+            (data(REG_SZ, "1\x002"), "invalid", ""),
+            (Value::Data(REG_SZ, vec![0x31; 257]), "invalid", ""),
+            (Value::Data(REG_SZ, bytes(&[0xd800])), "invalid", ""),
+            // Any type can be larger than the buffer, but only text is too long
+            // when it fills it.
+            (Value::Data(REG_BINARY, vec![1; 259]), "too_long", ""),
+            (Value::Data(REG_DWORD, vec![1; 259]), "too_long", ""),
+            (Value::Data(REG_BINARY, vec![1; 258]), "invalid", ""),
+            (Value::Data(REG_DWORD, vec![1; 258]), "invalid", ""),
+            (Value::Data(REG_DWORD, vec![1; 3]), "invalid", ""),
+            (Value::Data(REG_DWORD, Vec::new()), "invalid", ""),
+            (Value::Data(REG_DWORD_BIG_ENDIAN, vec![1; 4]), "invalid", ""),
+            (Value::Data(REG_QWORD, vec![1; 8]), "invalid", ""),
+            (Value::Data(REG_VALUE_TYPE(99), vec![1; 4]), "invalid", ""),
+            // A byte count beyond the buffer is never read.
+            (Value::Raw(ERROR_SUCCESS, REG_SZ, 260), "invalid", ""),
+            (Value::Raw(ERROR_SUCCESS, REG_DWORD, 260), "invalid", ""),
+            (Value::Raw(ERROR_ACCESS_DENIED, REG_SZ, 2), "unreadable", ""),
+            (
+                Value::Raw(ERROR_INVALID_DATA, REG_DWORD, 4),
+                "unreadable",
+                "",
+            ),
+            (dword(0), "dword", "0"),
+            (dword(u32::MAX), "dword", "4294967295"),
+        ] {
+            let mut values = vec![("DisplayVersion", value.clone())];
+            values.extend(DETAIL_FIELDS.iter().map(|f| (f.label, value.clone())));
+            let fake = fake([hive(vec![child("A", &values)]), empty(), empty()]);
+            let (code, out, err) = run_as(Format::Details, &fake);
+            // Only the added values may be numbers.
+            let (shown, shown_state) = match state {
+                "dword" => ("", "invalid"),
+                _ => (cell, state),
+            };
+            let row = format!(
+                "machine\t64\tA\t\t\t{shown}\t\t\t{shown_state}{}",
+                format!("\t{state}\t{cell}").repeat(4)
+            );
+            assert_eq!(out.lines().nth(1), Some(row.as_str()));
+            let omitted = match state {
+                "dword" => 1,
+                "invalid" | "too_long" | "unreadable" => 5,
+                _ => 0,
+            };
+            if omitted == 0 {
+                assert_eq!((code, err.as_str()), (0, ""), "{row}");
+            } else {
+                assert_eq!(code, 2);
+                assert_eq!(
+                    err,
+                    format!(
+                        "Stillwatch: incomplete registrations from machine/64: \
+                         values omitted = {omitted}.\n"
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gaps_in_added_values_leave_the_standard_list_complete() {
+        let fake = fake([
+            hive(vec![
+                child(
+                    "Deleted",
+                    &[(
+                        "WindowsInstaller",
+                        Value::Raw(ERROR_KEY_DELETED, REG_NONE, 0),
+                    )],
+                ),
+                child(
+                    "Kept",
+                    &[
+                        ("DisplayVersion", sz("1")),
+                        ("Version", dword(1)),
+                        ("VersionMajor", Value::Raw(ERROR_ACCESS_DENIED, REG_NONE, 0)),
+                        ("VersionMinor", sz("2")),
+                    ],
+                ),
+            ]),
+            empty(),
+            empty(),
+        ]);
+        let (code, out, err) = run_as(Format::Details, &fake);
+        assert_eq!(
+            out,
+            format!(
+                "{DETAILS_HEADER}machine\t64\tKept\t\t\t1\t\t\tsz\tdword\t1\tunreadable\t\tsz\t2\t\
+                 absent\t\n"
+            )
+        );
+        assert_eq!(code, 2);
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete registrations from machine/64: keys skipped = 1, \
+             values omitted = 1.\n"
+        );
+        let (code, out, err) = run_fake(&fake);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out.lines().count(), 3);
+    }
+
+    #[test]
+    fn added_cells_count_toward_the_output_budget() {
+        // Each non-ASCII unit escapes to 6 bytes.
+        let long = |units| sz(&"\u{e9}".repeat(units));
+        let values = [
+            ("InstallLocation", long(2048)),
+            ("Version", long(128)),
+            ("VersionMajor", long(128)),
+        ];
+        // They all fit without the added cells.
+        let count = MAX_OUTPUT / (6 * 2048 + 100);
+        let rows = (0..count)
+            .map(|i| child(&format!("{i:03}"), &values))
+            .collect();
+        let fake = fake([hive(rows), empty(), empty()]);
+        assert_eq!(run_fake(&fake).0, 0);
+        let (code, out, err) = run_as(Format::Details, &fake);
+        let rows: Vec<&str> = out.split_inclusive('\n').skip(1).collect();
+        assert!(rows[0].len() > 6 * (2048 + 2 * 128));
+        assert_eq!(rows.len(), MAX_OUTPUT / rows[0].len());
+        assert!(rows.iter().all(|row| row.len() == rows[0].len()));
+        assert_eq!(code, 2);
+        assert_eq!(
+            err,
+            "Stillwatch: incomplete registrations from machine/64: output limit reached.\n"
+        );
+    }
+
     /// Output that fails once `room` bytes are used, and on every flush.
     struct Broken {
         room: usize,
@@ -996,7 +1328,8 @@ mod tests {
                 denied,
             ]);
             let mut err = Vec::new();
-            assert_eq!(run_with(&fake, &mut Broken { room }, &mut err), 1);
+            let mut out = Broken { room };
+            assert_eq!(run_with(&fake, Format::Standard, &mut out, &mut err), 1);
             // The output failure takes precedence over the source gap.
             assert_eq!(err, WRITE_FAILED.as_bytes());
             assert_eq!(fake.live.get(), 0);
@@ -1026,7 +1359,8 @@ mod tests {
             hive(vec![child("C", &[])]),
         ]);
         let mut out = Checked(&fake, Vec::new());
-        assert_eq!(run_with(&fake, &mut out, &mut io::sink()), 0);
+        let code = run_with(&fake, Format::Standard, &mut out, &mut io::sink());
+        assert_eq!(code, 0);
         assert_eq!(out.1.split(|&b| b == b'\n').count(), 5);
     }
 
@@ -1175,7 +1509,7 @@ mod tests {
     #[test]
     fn the_real_scan_is_well_formed() {
         let mut out = Vec::new();
-        let reports = scan(&System, &mut out).unwrap();
+        let reports = scan(&System, Format::Standard, &mut out).unwrap();
         // Each fixed root was opened or attempted.
         assert_eq!(reports.len(), SOURCES.len());
         // Fails without printing the bytes, which may hold registry contents.
