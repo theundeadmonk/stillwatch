@@ -880,9 +880,11 @@ publisher name is not used. The notices are the same as above, with
   After a failure, the packages are read again up to 7 times within about
   2 minutes, otherwise after the next hint or 15 minutes.
 - If a package has no usable full name, version changes of others wait too. If
-  that was so in the first list, new packages are recorded without a line until
-  a list had full data for all, as any could be the one that had no name. For
-  the same reason, an update then only shows the old version as removed.
+  that was so in the first list, new packages are recorded without a line, up to
+  and including the first later list, read with a working subscription, in which
+  all have a name. Any of them could be the one that had none. For the same
+  reason, an update in that time only shows the old version as removed. Other
+  data that cannot be read does not prolong this.
 - If Windows listed any package before, an empty list is not believed. The
   source is then incomplete and keeps what it had.
 - At most 8,192 packages are kept. Past that, the source is incomplete and its

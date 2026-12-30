@@ -54,7 +54,7 @@ type Found = BTreeMap<String, Option<Details>>;
 /// What is kept about a package.
 enum Kept {
     Read(Details),
-    /// There at first, but never read.
+    /// There at first, or perhaps so, but never read.
     Unread,
     /// Appeared later and was not read yet, so there was no row for it either.
     New,
@@ -139,10 +139,11 @@ pub struct Packages<D: Deployment> {
     overlaps: u32,
     /// `None` until the packages were read completely once.
     known: Option<Known>,
-    /// One of the packages there at first had no usable name and may still turn up.
+    /// One of the packages there at first had no usable name, and no list since then had
+    /// the names of all. It may be any that is new now.
     hidden: bool,
-    /// Since the last list that had full data for all, one had a package without a
-    /// usable name. It may have been any that is new now.
+    /// The same for a package in any list, so also if `hidden`. Any new one may have been
+    /// beside those that are gone now.
     nameless: bool,
     /// Windows listed a package before, even if it had no name or was not kept.
     populated: bool,
@@ -409,7 +410,6 @@ impl<D: Deployment> Packages<D> {
             let after = (new.as_ref()).and_then(|name| found.remove(name)).flatten();
             let shown = match &before {
                 Some(before) => !matches!(before, Kept::New),
-                // It may also be the one that had no name at first.
                 None => after.is_some() && !self.hidden,
             };
             if shown {
@@ -417,19 +417,20 @@ impl<D: Deployment> Packages<D> {
                 host.row(&row(&old, &new, before, after.as_ref()));
             }
             if let Some(name) = new {
-                known.insert(name, after.map_or(Kept::New, Kept::Read));
+                let unread = if self.hidden { Kept::Unread } else { Kept::New };
+                known.insert(name, after.map_or(unread, Kept::Read));
             }
         }
-        // By now all have a name and are known, or are gone.
-        self.hidden &= !certain;
-        self.nameless = !certain && (self.nameless || pass.unnamed);
+        // With the names of all, each is known by now or gone, even if it was not read.
+        self.hidden &= !named;
+        self.nameless = !named && (self.nameless || pass.unnamed);
         true
     }
 }
 
 /// The changes from `known` to `found` that are beyond doubt: removals only if the list
-/// is `certain`, and replacements only if all of it is at least `named` and no list
-/// before it was `nameless`.
+/// is `certain`, and replacements only if all of it is at least `named`. If a list before
+/// it was `nameless`, there are none, but all that is new is then recorded.
 fn compare(
     known: &Known,
     found: &Found,
@@ -471,20 +472,16 @@ fn compare(
     for (name, details) in found {
         let related = |names: &[&String]| names.iter().any(|other| same_family(name, other));
         match (known.get(name), details) {
+            (None, _) if named && nameless => added.push(name),
             (None, Some(details)) => {
                 let versions = &groups[&details.group];
-                let sure = named && !related(&unplaced);
                 match versions.gone[..] {
+                    [] => added.push(name),
                     // It may replace one of these, which only a later pass can tell.
-                    [_, ..] if !sure => {}
+                    _ if !named || related(&unplaced) => {}
                     // Only one version before and after. Others exist side by side, which
                     // cannot be ruled out for one that was never read and is gone.
-                    [gone]
-                        if versions.kept == 0
-                            && versions.new == 1
-                            && !nameless
-                            && !related(&lost) =>
-                    {
+                    [gone] if versions.kept == 0 && versions.new == 1 && !related(&lost) => {
                         replaced.insert(gone, name);
                     }
                     _ => added.push(name),

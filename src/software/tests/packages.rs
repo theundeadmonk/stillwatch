@@ -461,6 +461,64 @@ fn a_package_without_a_name_at_first_is_never_reported_as_added() {
 }
 
 #[test]
+fn names_alone_settle_which_packages_were_there_at_first() {
+    let bad = |name, version| unread(name, version, Unusable::Malformed);
+    let start = |others: &[Listed]| {
+        let mut shop = Shop::unread(&[&[unnamed(Unusable::Malformed)], others].concat());
+        shop.settle();
+        assert_eq!(shop.notices(), [INCOMPLETE]);
+        shop
+    };
+    // It has a name now, but still no details. Others are followed from then on.
+    let mut shop = start(&[package("C", "1")]);
+    shop.set(&[bad("A", "1"), package("C", "1")]);
+    assert_eq!(shop.rows(), NONE);
+    shop.set(&[bad("A", "1"), package("B", "1"), package("C", "2")]);
+    assert_eq!(shop.rows(), [changed("C", "1", "2"), added("B", "1")]);
+    assert_eq!(shop.notices(), NONE);
+    // It is filled in without a row, also while another one is added.
+    shop.set(&[
+        package("A", "1"),
+        package("B", "1"),
+        package("C", "2"),
+        package("D", "1"),
+    ]);
+    assert_eq!(shop.rows(), [added("D", "1")]);
+    assert_eq!(shop.notices(), [READY]);
+
+    // It may be another version of one that is gone by then, whether it is read or not.
+    for first in [bad("A", "2"), package("A", "2")] {
+        let mut shop = start(&[package("A", "1")]);
+        shop.set(&[first, bad("X", "1")]);
+        assert_eq!(shop.rows(), NONE);
+        shop.set(&[package("A", "2"), bad("X", "1")]);
+        assert_eq!(shop.rows(), NONE);
+        shop.set(&[package("A", "2"), package("X", "1")]);
+        assert_eq!(shop.rows(), [removed("A", "1")]);
+        shop.set(&[package("A", "3"), package("X", "1")]);
+        assert_eq!(shop.rows(), [changed("A", "2", "3")]);
+    }
+
+    // A name seen before all have one may also be that of the first one.
+    let mut shop = start(&[]);
+    shop.set(&[bad("A", "1"), unnamed(Unusable::Malformed)]);
+    shop.set(&[bad("A", "1")]);
+    shop.set(&[package("A", "1")]);
+    assert_eq!(shop.rows(), NONE);
+
+    // Without a subscription, the list may lack one of them.
+    let mut shop = start(&[package("C", "1")]);
+    shop.store.0.borrow_mut().disabled = true;
+    shop.store.quietly(&[package("C", "1")]);
+    shop.store.fail();
+    shop.run(QUARTER);
+    shop.store.0.borrow_mut().disabled = false;
+    shop.store.quietly(&[package("A", "1"), package("C", "1")]);
+    shop.run(MINUTE);
+    assert_eq!((shop.rows(), shop.notices()), (vec![], vec![READY.into()]));
+}
+
+#[test]
 fn a_list_of_packages_without_names_that_turned_empty_is_not_believed() {
     let nameless = unnamed(Unusable::Malformed);
     let mut shop = Shop::unread(&[nameless]);
