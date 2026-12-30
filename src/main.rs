@@ -64,6 +64,7 @@ use inspect::{
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
 use pe::FixedVersions;
 use permissions::{Permissions, Replacement};
+use registry::Format;
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -91,7 +92,8 @@ static LOSSES: loss::Totals = loss::Totals::new();
 
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      Usage: stillwatch.exe [--paths-only | --file-permissions | --permissions | \
-                     --registered | --packages | --candidates \"C:\\folder\" | \
+                     --registered | --registered-details | --packages | \
+                     --candidates \"C:\\folder\" | \
                      --candidate-tree \"C:\\folder\" ...]\n  \
                      Without arguments, report new or changed executables that start and \
                      changes to desktop app registrations and app packages.\n  \
@@ -99,6 +101,8 @@ const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      --file-permissions  Also look for broad write grants on each executable.\n  \
                      --permissions       Also look for broad write and replacement grants.\n  \
                      --registered        List desktop app registrations once, then exit.\n  \
+                     --registered-details\n                      \
+                     As --registered, with the recorded version values and their types.\n  \
                      --packages          List this account's app packages once, then exit.\n  \
                      --candidates \"C:\\folder\"\n                      \
                      List names ending in .exe directly in one local NTFS folder once, without \
@@ -671,8 +675,8 @@ fn watch(mode: Mode) -> Result<()> {
 enum Command {
     /// Monitor process starts in the given mode, and software changes in full mode.
     Watch(Mode),
-    /// List desktop app registrations once, then exit.
-    Registered,
+    /// List desktop app registrations once with the given columns, then exit.
+    Registered(Format),
     /// List the calling user's app packages once, then exit.
     Packages,
     /// List the candidate executable names in one folder once, then exit.
@@ -683,10 +687,11 @@ enum Command {
 }
 
 /// Reads the command line: no arguments for full monitoring, exactly one
-/// of `--paths-only`, `--file-permissions`, `--permissions`, `--registered`
-/// or `--packages`, `--candidates` and one folder, or `--candidate-tree`
-/// and 1 to 16 folders, each passing the path checks as text. Anything
-/// else, including a repeated switch or a combination, is refused.
+/// of `--paths-only`, `--file-permissions`, `--permissions`, `--registered`,
+/// `--registered-details` or `--packages`, `--candidates` and one folder, or
+/// `--candidate-tree` and 1 to 16 folders, each passing the path checks as
+/// text. Anything else, including a repeated switch or a combination, is
+/// refused.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
     let command = match args.next() {
@@ -694,7 +699,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
         Some(arg) if arg == "--paths-only" => Command::Watch(Mode::PathsOnly),
         Some(arg) if arg == "--file-permissions" => Command::Watch(Mode::FilePermissions),
         Some(arg) if arg == "--permissions" => Command::Watch(Mode::Permissions),
-        Some(arg) if arg == "--registered" => Command::Registered,
+        Some(arg) if arg == "--registered" => Command::Registered(Format::Standard),
+        Some(arg) if arg == "--registered-details" => Command::Registered(Format::Details),
         Some(arg) if arg == "--packages" => Command::Packages,
         Some(arg) if arg == "--candidates" => {
             Command::Candidates(Scope::parse(&args.next()?.into_string().ok()?)?)
@@ -731,8 +737,8 @@ fn main() -> std::process::ExitCode {
     let mode = match parse(std::env::args_os().skip(1)) {
         Some(Command::Watch(mode)) => mode,
         // The registration list never starts monitoring.
-        Some(Command::Registered) => {
-            let code = registry::run(&mut io::stdout().lock(), &mut io::stderr());
+        Some(Command::Registered(format)) => {
+            let code = registry::run(format, &mut io::stdout().lock(), &mut io::stderr());
             return std::process::ExitCode::from(code);
         }
         // The package list never starts monitoring either.
@@ -927,7 +933,14 @@ mod tests {
             args(&["--permissions"]),
             Some(Command::Watch(Mode::Permissions))
         );
-        assert_eq!(args(&["--registered"]), Some(Command::Registered));
+        assert_eq!(
+            args(&["--registered"]),
+            Some(Command::Registered(Format::Standard))
+        );
+        assert_eq!(
+            args(&["--registered-details"]),
+            Some(Command::Registered(Format::Details))
+        );
         assert_eq!(args(&["--packages"]), Some(Command::Packages));
         // Software changes come with the full monitor only.
         assert!(watches_software(Mode::Full));
@@ -942,6 +955,16 @@ mod tests {
             &["--registered", "--paths-only"],
             &["--paths-only", "--registered"],
             &["--registered", "x"],
+            &["--registered-details", "--registered-details"],
+            &["--registered-details", "--registered"],
+            &["--registered", "--registered-details"],
+            &["--paths-only", "--registered-details"],
+            &["--registered-details", "--packages"],
+            &["--registered-details", "x"],
+            &["x", "--registered-details"],
+            &["--Registered-Details"],
+            &["--registered-details="],
+            &["--registered-detail"],
             &["--packages", "--packages"],
             &["--packages", "--registered"],
             &["--registered", "--packages"],
@@ -1014,8 +1037,9 @@ mod tests {
         units.push(0xd800);
         assert_eq!(parse([OsString::from_wide(&units)]), None);
         assert!(USAGE.contains(
-            "[--paths-only | --file-permissions | --permissions | --registered | --packages | \
-             --candidates \"C:\\folder\" | --candidate-tree \"C:\\folder\" ...]"
+            "[--paths-only | --file-permissions | --permissions | --registered | \
+             --registered-details | --packages | --candidates \"C:\\folder\" | \
+             --candidate-tree \"C:\\folder\" ...]"
         ));
         for notice in [FILE_PERMISSIONS_NOTICE, PERMISSIONS_NOTICE] {
             assert!(notice.is_ascii() && notice.ends_with(".\n"));

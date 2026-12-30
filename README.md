@@ -55,8 +55,13 @@ run:
 
     .\target\release\stillwatch.exe --registered
 
-See [Registered software](#registered-software). To list the app packages
-of your own account once and exit, also without monitoring, run:
+See [Registered software](#registered-software). To list them with the
+version values that each installer recorded and their types, run:
+
+    .\target\release\stillwatch.exe --registered-details
+
+See [Registered version details](#registered-version-details). To list the
+app packages of your own account once and exit, also without monitoring, run:
 
     .\target\release\stillwatch.exe --packages
 
@@ -77,9 +82,9 @@ or, for up to 16 folders in one pass, each quoted separately:
 
 See [Candidate tree](#candidate-tree). Stillwatch accepts no arguments,
 exactly `--paths-only`, exactly `--file-permissions`, exactly
-`--permissions`, exactly `--registered`, exactly `--packages`, exactly
-`--candidates` followed by one folder, or exactly `--candidate-tree`
-followed by 1 to 16 folders. Earlier versions ignored arguments; any other
+`--permissions`, exactly `--registered`, exactly `--registered-details`,
+exactly `--packages`, exactly `--candidates` followed by one folder, or
+exactly `--candidate-tree` followed by 1 to 16 folders. Earlier versions ignored arguments; any other
 argument, a repeated switch, a combination or a typo now prints a usage
 message and exits with an error before any work starts.
 
@@ -724,6 +729,67 @@ time. If stdout cannot be written, Stillwatch stops at once, prints
 `Stillwatch: could not write the registration list.` and exits with 1, as
 it does for a usage error. Output is synchronous, so a stalled pipe delays
 the exit.
+
+### Registered version details
+
+`stillwatch.exe --registered-details` prints the same list with nine more
+columns, to look into a version that seems wrong. It shows each recorded
+version value as it is, with its type, and tells a missing value from an
+empty or unusable one. It reads the same sources with the same rights,
+privacy notes and limits as `--registered`, and four more values of each
+registration. `--registered` and monitoring do not read those four values.
+
+The first eight columns are those of `--registered`, unchanged. After them
+come:
+
+    registered_version_state  version_state  version_value  version_major_state  version_major  version_minor_state  version_minor  windows_installer_state  windows_installer
+
+`registered_version_state` is about the `DisplayVersion` value shown in
+`registered_version`. The other pairs are the state and the content of the
+`Version`, `VersionMajor`, `VersionMinor` and `WindowsInstaller` values. A
+state is one of:
+
+| State | Meaning | Cell |
+| --- | --- | --- |
+| `dword` | A 4-byte little-endian `REG_DWORD`; never for `DisplayVersion` | Unsigned decimal |
+| `sz` | A `REG_SZ` text | The text, blank if empty |
+| `expand_sz` | A `REG_EXPAND_SZ` text, not expanded | The text, blank if empty |
+| `absent` | The key has no such value | Blank |
+| `too_long` | More than 128 UTF-16 units of text, or any value larger than the 258 bytes read | Blank |
+| `unreadable` | Windows returned another error, such as access denied | Blank |
+| `invalid` | Another type or size, invalid UTF-16, or a NUL before the end | Blank |
+
+For example, for a made-up registration (tabs shown as spaces, blank cells
+as `""`):
+
+    machine  64  ExampleApp  Example App  Example Ltd  1.2.3.4  ""  ""  sz  dword  16908291  dword  3  sz  04  absent  ""
+
+Here the three version values disagree with the registered version, or hold
+less of it. Stillwatch shows that and does not choose between them.
+
+- `version_value` is shown undecoded. Windows Installer packs a version into
+  that number: the high byte, the next byte and the low 16 bits, so 16908291
+  would be 1.2.3, without a fourth part. That is its convention, not a rule for
+  other installers, so Stillwatch does not apply it. Nor does it check that
+  `version_major` and `version_minor` hold the first two parts.
+- Text keeps its spaces and leading zeros and is escaped like every other
+  cell. `windows_installer` can be any number or text. Neither it nor any
+  other value proves which installer was used, that the program is still
+  installed, or that two versions are the same.
+- Only the five values with a state are explained. A blank `name`,
+  `publisher`, `install_location` or `system_component` can still be absent,
+  empty or unusable. A subkey that is skipped has no row, so only the count on
+  stderr shows it.
+- `absent` is about the key as it was opened. If that key is a registry link,
+  its target may have the value.
+- Each value is read once, not all at the same moment. The list does not say
+  when it was read, and nothing is stored or kept up to date.
+
+Gaps, stderr lines and exit codes are those of `--registered`. Each
+`too_long`, `unreadable` or `invalid` value counts once as omitted, and the
+rest of its row is kept. `absent` and empty values are not gaps. The added
+cells count toward the 8 MiB of rows. So this command can exit with 2, or
+reach that limit sooner, where `--registered` exits with 0.
 
 ## Software changes
 
