@@ -319,8 +319,9 @@ trait Observer {
 
     /// Takes one outcome. Returns whether there was no room for it.
     ///
-    /// `evidence` is what the version texts of a file inspected were made from,
-    /// unbounded by their limits. There is none for a failed or incomplete
+    /// `evidence` is what the version texts of a file inspected were made from.
+    /// Its texts can be longer than those, but all of them come from one version
+    /// block of at most 65,535 bytes. There is none for a failed or incomplete
     /// inspection, or a file without a version resource.
     fn observe(&mut self, outcome: Outcome<'_>, evidence: Option<&VersionEvidence>) -> bool;
 }

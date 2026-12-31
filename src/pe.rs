@@ -176,8 +176,10 @@ pub enum Shown {
     Blank,
     /// All units are displayed as they are.
     Verbatim,
-    /// The displayed text was cleaned, shortened or cut at a NUL.
+    /// The displayed text was cleaned or cut at a NUL, but not shortened.
     Altered,
+    /// The displayed text was too long and shortened, and maybe also altered.
+    Shortened,
     /// The value has no terminator. A lookup that reaches it is incomplete.
     Unterminated,
 }
@@ -775,8 +777,9 @@ fn parse(source: &Block) -> Step<(Version, VersionEvidence)> {
         lookup(block, &chosen, 1, clean)?,
     ]
     .map(|found| found.map(|(_, text)| text));
-    let (product_version_from, product_version) = lookup(block, &chosen, 2, clean_version)?.unzip();
-    let (file_version_from, file_version) = lookup(block, &chosen, 3, clean_version)?.unzip();
+    let version_text = |text: &str| clean_version(text).map(|(text, _)| text);
+    let (product_version_from, product_version) = lookup(block, &chosen, 2, version_text)?.unzip();
+    let (file_version_from, file_version) = lookup(block, &chosen, 3, version_text)?.unzip();
     let evidence = VersionEvidence {
         language: source.language,
         other_languages: source.other_languages,
@@ -885,7 +888,10 @@ impl Reading {
                 match text {
                     None if units.is_empty() && !excess => Shown::Empty,
                     None => Shown::Blank,
-                    Some(text) if text.encode_utf16().eq(units.iter().copied()) => Shown::Verbatim,
+                    Some((_, true)) => Shown::Shortened,
+                    Some((text, _)) if text.encode_utf16().eq(units.iter().copied()) => {
+                        Shown::Verbatim
+                    }
                     Some(_) => Shown::Altered,
                 }
             }
@@ -927,15 +933,16 @@ fn clean(text: &str) -> Option<String> {
 }
 
 /// Like `clean`, for a version up to its first NUL, but only bounds what is
-/// left after trimming, and marks a version that was shortened.
-fn clean_version(text: &str) -> Option<String> {
+/// left after trimming, and marks a version that was shortened. Also returns
+/// whether it was, as a version can end like a shortened one.
+fn clean_version(text: &str) -> Option<(String, bool)> {
     let cleaned: String = printable(text).collect();
     let trimmed = cleaned.trim();
     if trimmed.chars().nth(MAX_TEXT).is_none() {
-        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        return (!trimmed.is_empty()).then(|| (trimmed.to_owned(), false));
     }
     let kept = trimmed.chars().take(MAX_TEXT - ELLIPSIS.len());
-    Some(kept.chain(ELLIPSIS.chars()).collect())
+    Some((kept.chain(ELLIPSIS.chars()).collect(), true))
 }
 
 #[cfg(test)]
@@ -1504,7 +1511,11 @@ mod tests {
             ),
             (v(256), v(256), Shown::Verbatim),
             (v(256) + " ", v(256), Shown::Altered),
-            (v(257), v(253) + "...", Shown::Altered),
+            (spaces(9) + &v(256), v(256), Shown::Altered),
+            (v(257), v(253) + "...", Shown::Shortened),
+            (spaces(9) + &v(257), v(253) + "...", Shown::Shortened),
+            // Displayed the same, but this is all of it.
+            (v(253) + "...", v(253) + "...", Shown::Verbatim),
             // Characters outside the BMP are counted and kept as one.
             (
                 "\u{1f4bb}".repeat(256),
@@ -1514,10 +1525,10 @@ mod tests {
             (
                 "\u{1f4bb}".repeat(257),
                 "\u{1f4bb}".repeat(253) + "...",
-                Shown::Altered,
+                Shown::Shortened,
             ),
             // A near-maximal block is kept whole.
-            (v(32_600), v(253) + "...", Shown::Altered),
+            (v(32_600), v(253) + "...", Shown::Shortened),
             // These two are displayed the same.
             ("1.2\t(b)".into(), "1.2 (b)".into(), Shown::Altered),
             ("1.2 (b)".into(), "1.2 (b)".into(), Shown::Verbatim),

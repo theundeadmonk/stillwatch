@@ -172,11 +172,12 @@ the line does not tell the two apart. Product and company names are cut at
 
 While a file is reported, Stillwatch also holds both version strings as they
 are stored, from each string table it looks in, with marks for text that was
-altered for display or looks malformed. This is an internal step: nothing
-prints, saves or otherwise uses them yet, and they are dropped after the
-report. Other languages and string tables are only noted as present. If the
-version data cannot be read completely, as described below, none of it is
-held.
+shortened or otherwise altered for display, or that looks malformed. So a
+shortened version is told apart from one that ends in `...` there. This is
+an internal step: nothing prints, saves or otherwise uses them yet, and they
+are dropped after the report. Other languages and string tables are only
+noted as present. If the version data cannot be read completely, as
+described below, none of it is held.
 
 The version resource is resource type 16, ID 1, in the language-neutral
 version if there is one, else US English, else the lowest language ID.
