@@ -271,6 +271,34 @@ fn a_registration_that_cannot_be_read_keeps_its_typed_values() {
     assert_eq!((trial.observed(), trial.rows()), (vec![], vec![]));
 }
 
+#[test]
+fn a_registered_version_that_fails_keeps_the_whole_reading() {
+    let mut trial = Trial::new(&[numbered(1)]);
+    trial.notices();
+    trial.observed();
+    // Another number too, which must not count while the version is unusable.
+    let mut number = numbered(2);
+    number.values[1] = ("DisplayVersion", REG_DWORD, vec![1, 0, 0, 0]);
+    let denied = failing(2, "DisplayVersion", ERROR_ACCESS_DENIED);
+    for (child, retried) in [(number, false), (denied, true)] {
+        assert_eq!(next(&mut trial, child), NONE);
+        assert_eq!(trial.notices(), [INCOMPLETE]);
+        let lists = trial.fake.lists(M64);
+        trial.run(Duration::from_secs(60));
+        assert_eq!(trial.fake.lists(M64) > lists, retried);
+        // The first reading again is no news, so all of it was kept.
+        if retried {
+            quietly(&trial, |children| children[0] = numbered(1));
+            trial.run(Duration::from_secs(60));
+        } else {
+            trial.fake.set(M64, &[numbered(1)]);
+            trial.settle();
+        }
+        assert_eq!((trial.rows(), trial.observed()), (vec![], vec![]));
+        assert_eq!(trial.notices(), [RESTORED]);
+    }
+}
+
 /// Accepts this many lines.
 struct Lines(usize, Vec<u8>);
 

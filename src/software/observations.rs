@@ -19,7 +19,7 @@ use std::{
     io::Write,
     time::{Duration, Instant},
 };
-use windows::core::Result;
+use windows::{Win32::System::Console::SetConsoleCtrlHandler, core::Result};
 
 const HEADER: &str = "event\tscope\tsource\tkey\t\
                       registered_version\tregistered_version_state\t\
@@ -102,6 +102,12 @@ impl<O: Write, E: Write> Host for Feed<O, E> {
 /// Watches on this thread until the output fails or Windows ends the process, as it does
 /// on Ctrl+C. Returns the exit code.
 pub fn run(out: &mut impl Write, err: &mut impl Write) -> u8 {
+    // Restores default Ctrl+C handling, which ends the process, in case the parent left it
+    // ignored, before any write can block. Only a process flag changes.
+    if unsafe { SetConsoleCtrlHandler(None, false) }.is_err() {
+        let _ = err.write_all(b"Stillwatch: could not enable Ctrl+C for registration details.\n");
+        return 1;
+    }
     // Never set. It only takes the place of the request that ends monitoring.
     let Ok(stop) = event(true) else {
         let _ = err.write_all(UNAVAILABLE.as_bytes());

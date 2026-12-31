@@ -88,8 +88,9 @@ or, for up to 16 folders in one pass, each quoted separately:
 See [Candidate tree](#candidate-tree). Stillwatch accepts no arguments,
 exactly `--paths-only`, exactly `--file-permissions`, exactly
 `--permissions`, exactly `--registered`, exactly `--registered-details`,
-exactly `--watch-registered-details`, exactly `--packages`, exactly `--candidates` followed by one folder, or
-exactly `--candidate-tree` followed by 1 to 16 folders. Earlier versions ignored arguments; any other
+exactly `--watch-registered-details`, exactly `--packages`, exactly
+`--candidates` followed by one folder, or exactly `--candidate-tree`
+followed by 1 to 16 folders. Earlier versions ignored arguments; any other
 argument, a repeated switch, a combination or a typo now prints a usage
 message and exits with an error before any work starts.
 
@@ -976,7 +977,9 @@ line cannot be written, Stillwatch prints
 closed reader is noticed only at the next line, and one that stops reading
 stalls the command. If watching fails, stderr says that software monitoring is
 unavailable or stopped unexpectedly, and the exit code is 1 as well. Ctrl+C
-ends the process at once, so the last line can be incomplete.
+ends the process at once, so the last line can be incomplete. Before printing
+anything, the command re-enables Ctrl+C in case the program that started it
+left it ignored. If that fails, it says so and exits with 1.
 
 ### Package changes
 

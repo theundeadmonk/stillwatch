@@ -697,8 +697,8 @@ enum Command {
 /// of `--paths-only`, `--file-permissions`, `--permissions`, `--registered`,
 /// `--registered-details`, `--watch-registered-details` or `--packages`,
 /// `--candidates` and one folder, or `--candidate-tree` and 1 to 16 folders,
-/// each passing the path checks as text. Anything else, including a repeated switch or a combination, is
-/// refused.
+/// each passing the path checks as text. Anything else, including a repeated
+/// switch or a combination, is refused.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
     let command = match args.next() {
