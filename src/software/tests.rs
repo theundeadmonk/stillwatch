@@ -1,7 +1,9 @@
+mod observations;
 mod packages;
 
 use super::{
     inventory::{Host, Inventory, Live},
+    observations::Observation,
     *,
 };
 use crate::{
@@ -33,6 +35,8 @@ struct Child {
     values: Vec<(&'static str, REG_VALUE_TYPE, Vec<u8>)>,
     /// Returned for every value instead.
     query: WIN32_ERROR,
+    /// Returned for the value of this name instead.
+    fails: Option<(&'static str, WIN32_ERROR)>,
 }
 
 fn child(name: &str, values: &[(&'static str, &str)]) -> Child {
@@ -47,6 +51,7 @@ fn child(name: &str, values: &[(&'static str, &str)]) -> Child {
             })
             .collect(),
         query: ERROR_SUCCESS,
+        fails: None,
     }
 }
 
@@ -231,6 +236,11 @@ impl Registry for Fake {
         if child.query != ERROR_SUCCESS {
             return (child.query, REG_NONE, 0);
         }
+        if let Some((name, status)) = child.fails
+            && name == field.label
+        {
+            return (status, REG_NONE, 0);
+        }
         match child.values.iter().find(|value| value.0 == field.label) {
             None => absent,
             Some((_, kind, bytes)) if bytes.len() > data.len() => {
@@ -300,6 +310,7 @@ struct Desk {
     now: Instant,
     rows: Vec<String>,
     notices: Vec<String>,
+    observed: Vec<String>,
     /// Rows accepted before the output is closed.
     room: usize,
     closed: bool,
@@ -324,6 +335,11 @@ impl Host for Desk {
         let line = line.strip_prefix("Stillwatch: software ").unwrap();
         self.notices
             .push(line.strip_suffix(".\n").unwrap().to_owned());
+    }
+    fn observe(&mut self, observation: &Observation) {
+        let line = observation.line();
+        self.observed
+            .push(line.strip_suffix('\n').unwrap().to_owned());
     }
 }
 
@@ -353,6 +369,7 @@ impl Trial {
                 now,
                 rows: Vec::new(),
                 notices: Vec::new(),
+                observed: Vec::new(),
                 room: usize::MAX,
                 closed: false,
             },
@@ -406,6 +423,10 @@ impl Trial {
 
     fn notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.desk.notices)
+    }
+
+    fn observed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.desk.observed)
     }
 }
 
@@ -1109,10 +1130,17 @@ fn a_source_past_its_limits_changes_nothing_until_it_changes() {
 fn kept_text_is_limited() {
     // About 3 KiB each, as every unit takes three bytes.
     let long = "\u{4e00}".repeat(512);
+    // The typed values would be too much together, but do not count.
+    let typed = &long[..3 * 128];
     let big = |i: u32| {
         child(
             &format!("{i:04}"),
-            &[("DisplayName", &long), ("Publisher", &long)],
+            &[
+                ("DisplayName", &long),
+                ("Publisher", &long),
+                ("Version", typed),
+                ("VersionMajor", typed),
+            ],
         )
     };
     let mut trial = Trial::new(&(0..2700).map(big).collect::<Vec<_>>());

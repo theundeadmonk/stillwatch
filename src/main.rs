@@ -92,7 +92,8 @@ static LOSSES: loss::Totals = loss::Totals::new();
 
 const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      Usage: stillwatch.exe [--paths-only | --file-permissions | --permissions | \
-                     --registered | --registered-details | --packages | \
+                     --registered | --registered-details | --watch-registered-details | \
+                     --packages | \
                      --candidates \"C:\\folder\" | \
                      --candidate-tree \"C:\\folder\" ...]\n  \
                      Without arguments, report new or changed executables that start and \
@@ -103,6 +104,9 @@ const USAGE: &str = "Stillwatch: unsupported arguments.\n\
                      --registered        List desktop app registrations once, then exit.\n  \
                      --registered-details\n                      \
                      As --registered, with the recorded version values and their types.\n  \
+                     --watch-registered-details\n                      \
+                     Print those version values, then again when they change, until \
+                     stopped with Ctrl+C.\n  \
                      --packages          List this account's app packages once, then exit.\n  \
                      --candidates \"C:\\folder\"\n                      \
                      List names ending in .exe directly in one local NTFS folder once, without \
@@ -677,6 +681,9 @@ enum Command {
     Watch(Mode),
     /// List desktop app registrations once with the given columns, then exit.
     Registered(Format),
+    /// Print the version details of desktop app registrations as they are read, until
+    /// stopped.
+    WatchRegistered,
     /// List the calling user's app packages once, then exit.
     Packages,
     /// List the candidate executable names in one folder once, then exit.
@@ -688,10 +695,10 @@ enum Command {
 
 /// Reads the command line: no arguments for full monitoring, exactly one
 /// of `--paths-only`, `--file-permissions`, `--permissions`, `--registered`,
-/// `--registered-details` or `--packages`, `--candidates` and one folder, or
-/// `--candidate-tree` and 1 to 16 folders, each passing the path checks as
-/// text. Anything else, including a repeated switch or a combination, is
-/// refused.
+/// `--registered-details`, `--watch-registered-details` or `--packages`,
+/// `--candidates` and one folder, or `--candidate-tree` and 1 to 16 folders,
+/// each passing the path checks as text. Anything else, including a repeated
+/// switch or a combination, is refused.
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
     let mut args = args.into_iter();
     let command = match args.next() {
@@ -701,6 +708,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Command> {
         Some(arg) if arg == "--permissions" => Command::Watch(Mode::Permissions),
         Some(arg) if arg == "--registered" => Command::Registered(Format::Standard),
         Some(arg) if arg == "--registered-details" => Command::Registered(Format::Details),
+        Some(arg) if arg == "--watch-registered-details" => Command::WatchRegistered,
         Some(arg) if arg == "--packages" => Command::Packages,
         Some(arg) if arg == "--candidates" => {
             Command::Candidates(Scope::parse(&args.next()?.into_string().ok()?)?)
@@ -739,6 +747,11 @@ fn main() -> std::process::ExitCode {
         // The registration list never starts monitoring.
         Some(Command::Registered(format)) => {
             let code = registry::run(format, &mut io::stdout().lock(), &mut io::stderr());
+            return std::process::ExitCode::from(code);
+        }
+        // Neither does this, which only watches the registrations.
+        Some(Command::WatchRegistered) => {
+            let code = software::observations::run(&mut io::stdout().lock(), &mut io::stderr());
             return std::process::ExitCode::from(code);
         }
         // The package list never starts monitoring either.
@@ -941,6 +954,10 @@ mod tests {
             args(&["--registered-details"]),
             Some(Command::Registered(Format::Details))
         );
+        assert_eq!(
+            args(&["--watch-registered-details"]),
+            Some(Command::WatchRegistered)
+        );
         assert_eq!(args(&["--packages"]), Some(Command::Packages));
         // Software changes come with the full monitor only.
         assert!(watches_software(Mode::Full));
@@ -965,6 +982,13 @@ mod tests {
             &["--Registered-Details"],
             &["--registered-details="],
             &["--registered-detail"],
+            &["--watch-registered-details", "--watch-registered-details"],
+            &["--watch-registered-details", "--registered-details"],
+            &["--registered-details", "--watch-registered-details"],
+            &["--paths-only", "--watch-registered-details"],
+            &["--watch-registered-details", "x"],
+            &["--watch-registered-details="],
+            &["--watch-registered"],
             &["--packages", "--packages"],
             &["--packages", "--registered"],
             &["--registered", "--packages"],
@@ -1038,7 +1062,8 @@ mod tests {
         assert_eq!(parse([OsString::from_wide(&units)]), None);
         assert!(USAGE.contains(
             "[--paths-only | --file-permissions | --permissions | --registered | \
-             --registered-details | --packages | --candidates \"C:\\folder\" | \
+             --registered-details | --watch-registered-details | --packages | \
+             --candidates \"C:\\folder\" | \
              --candidate-tree \"C:\\folder\" ...]"
         ));
         for notice in [FILE_PERMISSIONS_NOTICE, PERMISSIONS_NOTICE] {

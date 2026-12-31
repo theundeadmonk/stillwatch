@@ -113,8 +113,8 @@ pub const TEXT_FIELDS: [Field; 4] = [
 /// Where `DisplayVersion` is in `TEXT_FIELDS`.
 const DISPLAY_VERSION: usize = 2;
 
-/// Read only for `Format::Details`, each as text or a DWORD.
-const DETAIL_FIELDS: [Field; 4] = [
+/// Read only for `Format::Details` and by software monitoring, each as text or a DWORD.
+pub const DETAIL_FIELDS: [Field; 4] = [
     field!("Version", 128),
     field!("VersionMajor", 128),
     field!("VersionMinor", 128),
@@ -285,6 +285,55 @@ pub enum Problem {
     Bad,
     /// The key was deleted, so the whole registration is dropped.
     Deleted,
+}
+
+/// A value with its type, taken literally.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Typed {
+    Dword(u32),
+    Sz(Box<str>),
+    ExpandSz(Box<str>),
+}
+
+/// Why a value could not be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    TooLong,
+    Unreadable,
+    Invalid,
+}
+
+/// What is known about a value that is shown with its state.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Detail {
+    Absent,
+    Read(Typed),
+    /// A reading alone has no value here. Software monitoring keeps the one last read.
+    Failed(Reason, Option<Typed>),
+}
+
+impl Detail {
+    /// The state shown for the reading.
+    pub fn state(&self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Read(Typed::Dword(_)) => "dword",
+            Self::Read(Typed::Sz(_)) => "sz",
+            Self::Read(Typed::ExpandSz(_)) => "expand_sz",
+            Self::Failed(Reason::TooLong, _) => "too_long",
+            Self::Failed(Reason::Unreadable, _) => "unreadable",
+            Self::Failed(Reason::Invalid, _) => "invalid",
+        }
+    }
+
+    /// The content shown for the reading, not yet escaped. Never one that was only kept.
+    pub fn text(&self) -> String {
+        match self {
+            Self::Read(Typed::Dword(number)) => number.to_string(),
+            Self::Read(Typed::Sz(text) | Typed::ExpandSz(text)) => text.to_string(),
+            Self::Absent | Self::Failed(..) => String::new(),
+        }
+    }
 }
 
 /// Lists all registrations to `out` and summarizes gaps on `err`. Returns
@@ -482,7 +531,12 @@ fn read<R: Registry>(
         let (status, kind, len) = registry.query(&child, field, data);
         let value = text_value(status, kind, len, data, field.limit);
         if format == Format::Details && at == DISPLAY_VERSION {
-            details = format!("\t{}", state(status, kind, len, data, &value));
+            let version = match typed_value(status, kind, len, data, field.limit) {
+                // Only the added values may be numbers.
+                Detail::Read(Typed::Dword(_)) => Detail::Failed(Reason::Invalid, None),
+                version => version,
+            };
+            details = format!("\t{}", version.state());
         }
         cells.push(escape(&cell(value)?));
     }
@@ -492,16 +546,12 @@ fn read<R: Registry>(
     let component = cell(component_value(status, kind, len, number))?;
     if format == Format::Details {
         for field in &DETAIL_FIELDS {
-            let data = &mut data[..(field.limit + 1) * 2];
-            data.fill(0);
-            let (status, kind, len) = registry.query(&child, field, data);
-            let value = if kind == REG_DWORD {
-                component_value(status, kind, len, data)
-            } else {
-                text_value(status, kind, len, data, field.limit)
-            };
-            let state = state(status, kind, len, data, &value);
-            details += &format!("\t{state}\t{}", escape(&cell(value)?));
+            let (status, detail) = read_typed(registry, &child, field, &mut data);
+            if status == ERROR_KEY_DELETED {
+                return None;
+            }
+            omitted += u32::from(matches!(detail, Detail::Failed(..)));
+            details += &format!("\t{}\t{}", detail.state(), escape(&detail.text()));
         }
     }
     let row = format!(
@@ -515,35 +565,57 @@ fn read<R: Registry>(
     Some((row, omitted))
 }
 
-/// What `Format::Details` says about a value read into all of `data`, given what
-/// it was decoded to. A deleted key has no row, so it has no state.
-fn state(
+/// Reads a value with its type into the start of `data`. Also returns the status, as a
+/// deleted key only shows as unreadable.
+pub fn read_typed<R: Registry>(
+    registry: &R,
+    key: &R::Key,
+    field: &Field,
+    data: &mut [u8; DATA_BYTES],
+) -> (WIN32_ERROR, Detail) {
+    let data = &mut data[..(field.limit + 1) * 2];
+    data.fill(0);
+    let (status, kind, len) = registry.query(key, field, data);
+    (status, typed_value(status, kind, len, data, field.limit))
+}
+
+/// A text or DWORD value read into all of `data`.
+fn typed_value(
     status: WIN32_ERROR,
     kind: REG_VALUE_TYPE,
     len: usize,
     data: &[u8],
-    value: &Result<String, Problem>,
-) -> &'static str {
+    limit: usize,
+) -> Detail {
+    let failed = |reason| Detail::Failed(reason, None);
     match status {
         ERROR_SUCCESS => {}
-        ERROR_FILE_NOT_FOUND => return "absent",
+        ERROR_FILE_NOT_FOUND => return Detail::Absent,
         // Larger than `data`, whatever its type.
-        ERROR_MORE_DATA => return "too_long",
-        _ => return "unreadable",
+        ERROR_MORE_DATA => return failed(Reason::TooLong),
+        _ => return failed(Reason::Unreadable),
     }
-    let text = match kind {
-        REG_SZ => "sz",
-        REG_EXPAND_SZ => "expand_sz",
-        _ if value.is_ok() => return "dword",
-        _ => return "invalid",
+    let Some(bytes) = data.get(..len) else {
+        return failed(Reason::Invalid);
     };
-    if value.is_ok() {
-        text
-    } else if len == data.len() && !data.ends_with(&[0, 0]) {
+    let typed = match kind {
+        REG_DWORD => <[u8; 4]>::try_from(bytes)
+            .ok()
+            .map(|bytes| Typed::Dword(u32::from_le_bytes(bytes))),
+        REG_SZ => text(bytes, limit).map(|text| Typed::Sz(text.into())),
+        REG_EXPAND_SZ => text(bytes, limit).map(|text| Typed::ExpandSz(text.into())),
+        _ => None,
+    };
+    match typed {
+        Some(typed) => Detail::Read(typed),
         // The unit kept for a final NUL holds text.
-        "too_long"
-    } else {
-        "invalid"
+        None if (kind == REG_SZ || kind == REG_EXPAND_SZ)
+            && len == data.len()
+            && !data.ends_with(&[0, 0]) =>
+        {
+            failed(Reason::TooLong)
+        }
+        None => failed(Reason::Invalid),
     }
 }
 

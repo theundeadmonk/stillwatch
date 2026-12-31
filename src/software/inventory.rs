@@ -3,12 +3,16 @@
 //! Everything here runs on one thread and reaches Windows only through `Live` and
 //! `Host`, so tests use an in-memory registry and their own clock.
 
-use super::packages::{Deployment, Packages};
+use super::{
+    observations::Observation,
+    packages::{Deployment, Packages},
+};
 use crate::{
     cell::escape,
     registry::{
-        COMPONENT, DATA_BYTES, Field, LINK, MAX_KEYS, NAME_UNITS, Problem, Registry, SOURCES,
-        Source, TEXT_FIELDS, component_value, key_name, text_value,
+        COMPONENT, DATA_BYTES, DETAIL_FIELDS, Detail, Field, LINK, MAX_KEYS, NAME_UNITS, Problem,
+        Reason, Registry, SOURCES, Source, TEXT_FIELDS, Typed, component_value, key_name,
+        read_typed, text_value,
     },
 };
 use std::{
@@ -19,8 +23,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
-            ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR,
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_MORE_DATA,
+            ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR,
         },
         Globalization::{CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal},
         System::Registry::*,
@@ -39,7 +43,8 @@ const LABELS: [[&str; 2]; 3] = [
     ["current", "registry-user"],
 ];
 
-/// Bytes of key names and values kept per source.
+/// Bytes of key names and `Details` kept per source. The typed values that come with them
+/// are not counted: each has at most 128 UTF-16 units.
 pub const MAX_TEXT: usize = 8 << 20;
 /// From the first sign of a change to the pass that reads it.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -76,6 +81,9 @@ pub trait Host {
     /// Writes one whole line. If that fails, `cancelled` is true from then on.
     fn row(&mut self, line: &str);
     fn notice(&mut self, line: &str);
+    /// Takes note of an accepted reading that differs from the last one of its key, or of
+    /// the end of a key that was read. Monitoring only keeps the readings.
+    fn observe(&mut self, _: &Observation) {}
 }
 
 /// The values that are compared and shown, not yet escaped.
@@ -87,17 +95,67 @@ struct Details {
     component: Box<str>,
 }
 
+/// What was last read of a registration, which may have changed since.
+pub struct Reading {
+    details: Details,
+    /// The state of `details.version`.
+    version_state: &'static str,
+    /// For each of `DETAIL_FIELDS`. None of them makes a line of its own or a gap.
+    typed: [Detail; 4],
+}
+
+impl Reading {
+    /// The version and its state.
+    pub fn version(&self) -> (&str, &'static str) {
+        (&self.details.version, self.version_state)
+    }
+
+    pub fn typed(&self) -> &[Detail; 4] {
+        &self.typed
+    }
+
+    /// Takes the place of `known`, the last reading of the same key. Returns whether
+    /// anything that is observed differs.
+    fn replace(&mut self, known: Self) -> bool {
+        let mut differs = self.version() != known.version();
+        // Each value is followed, also after one that differs.
+        for (new, old) in self.typed.iter_mut().zip(known.typed) {
+            differs |= follow(new, old);
+        }
+        differs
+    }
+}
+
+/// Compares `new` with `old`, the last reading of the same value. If `new` failed, it then
+/// takes over the value last read, if any. Returns whether the readings differ.
+pub fn follow(new: &mut Detail, old: Detail) -> bool {
+    let Detail::Failed(reason, kept) = new else {
+        return *new != old;
+    };
+    let repeated = matches!(&old, Detail::Failed(before, _) if before == reason);
+    *kept = match old {
+        Detail::Absent => None,
+        Detail::Read(value) => Some(value),
+        Detail::Failed(_, value) => value,
+    };
+    !repeated
+}
+
 /// One registration.
 struct Entry {
     /// A name that `key_name` accepts, with its final NUL.
     key: Vec<u16>,
     /// If a kept entry has none, it is known to exist but was never read.
-    details: std::result::Result<Details, Unread>,
+    reading: std::result::Result<Reading, Unread>,
 }
 
 impl Entry {
     fn units(&self) -> &[u16] {
         &self.key[..self.key.len() - 1]
+    }
+
+    fn details(&self) -> Option<&Details> {
+        self.reading.as_ref().ok().map(|reading| &reading.details)
     }
 
     /// Orders as registry names compare, ignoring case.
@@ -142,7 +200,7 @@ fn row(labels: [&str; 2], old: Option<&Entry>, new: Option<&Entry>) -> String {
         entry.map_or_else(String::new, |entry| String::from_utf16_lossy(entry.units()))
     };
     let details = |entry: Option<&Entry>, value: fn(&Details) -> &str| {
-        let details = entry.and_then(|entry| entry.details.as_ref().ok());
+        let details = entry.and_then(Entry::details);
         details.map_or_else(String::new, |details| value(details).to_owned())
     };
     let last = new.or(old);
@@ -188,7 +246,7 @@ impl Standing {
     }
 }
 
-/// Why a listed key has no details.
+/// Why a listed key has no reading.
 enum Unread {
     /// Malformed or a registry link: the same until it is changed.
     Bad,
@@ -488,6 +546,12 @@ impl<L: Live> State<L> {
         let Some(entries) = &mut self.entries else {
             // What is there at first was not just installed, so it has no rows.
             if stable && !spent {
+                for entry in &pass.found {
+                    if host.cancelled() {
+                        break;
+                    }
+                    observe(LABELS[at], entry, host);
+                }
                 self.entries = Some(pass.found);
             }
             return next;
@@ -579,19 +643,20 @@ fn list<L: Live>(live: &L, source: &Source, root: &L::Key, host: &impl Host) -> 
             continue;
         }
         let key = name[..=len].to_vec();
-        let details = describe(live, source, root, &key);
-        match details {
+        let reading = describe(live, source, root, &key);
+        match reading {
             Ok(_) => {}
             Err(Unread::Bad) => pass.bad = true,
             Err(Unread::Denied) => pass.denied = true,
             Err(Unread::Missed) => pass.missed = true,
         }
-        text += size(&key, details.as_ref().ok());
+        let entry = Entry { key, reading };
+        text += size(&entry.key, entry.details());
         if text > MAX_TEXT {
             pass.end = End::Limit;
             break;
         }
-        pass.found.push(Entry { key, details });
+        pass.found.push(entry);
     }
     pass.found.sort_by(Entry::order);
     // Of a key that was listed twice, the later reading stays.
@@ -606,14 +671,15 @@ fn list<L: Live>(live: &L, source: &Source, root: &L::Key, host: &impl Host) -> 
     pass
 }
 
-/// Reads one registration. One unusable value makes all of it unusable, so that no
-/// value that is known is replaced with a blank.
+/// Reads one registration. One unusable value of `Details` makes all of it unusable, so
+/// that no value that is known is replaced with a blank. The others are read only after
+/// those, and each may fail on its own.
 fn describe<L: Live>(
     live: &L,
     source: &Source,
     root: &L::Key,
     key: &[u16],
-) -> std::result::Result<Details, Unread> {
+) -> std::result::Result<Reading, Unread> {
     let child = live.open_child(root, source, key)?;
     if linked(live, &child)? {
         return Err(Unread::Bad);
@@ -626,20 +692,46 @@ fn describe<L: Live>(
         usable(status, text_value(status, kind, len, data, field.limit))
     };
     let [name, publisher, version, _] = &TEXT_FIELDS;
-    let (name, publisher, version) = (text(name)?, text(publisher)?, text(version)?);
-    let mut data = [0; 4];
-    let (status, kind, len) = live.query(&child, &COMPONENT, &mut data);
-    let component = usable(status, component_value(status, kind, len, &data))?;
+    let (name, publisher) = (text(name)?, text(publisher)?);
+    let (status, version) = read_typed(live, &child, version, &mut data);
+    let version_state = version.state();
+    let version = match version {
+        Detail::Absent => "".into(),
+        Detail::Read(Typed::Sz(text) | Typed::ExpandSz(text)) => text,
+        // It is a number, or `status` tells why there is none.
+        _ => return Err(unread(status)),
+    };
+    let mut number = [0; 4];
+    let (status, kind, len) = live.query(&child, &COMPONENT, &mut number);
+    let component = usable(status, component_value(status, kind, len, &number))?;
     // The one-shot list shows any number, but only these have a meaning.
     if !matches!(&*component, "" | "0" | "1") {
         return Err(Unread::Bad);
     }
-    Ok(Details {
-        name,
-        publisher,
-        version,
-        component,
+    Ok(Reading {
+        details: Details {
+            name,
+            publisher,
+            version,
+            component,
+        },
+        version_state,
+        typed: describe_typed(live, &child, &mut data),
     })
+}
+
+/// Reads each of `DETAIL_FIELDS` once. If the key is deleted meanwhile, none counts.
+fn describe_typed<L: Live>(live: &L, child: &L::Key, data: &mut [u8; DATA_BYTES]) -> [Detail; 4] {
+    let unreadable = || [(); 4].map(|()| Detail::Failed(Reason::Unreadable, None));
+    let mut typed = unreadable();
+    for (detail, field) in typed.iter_mut().zip(&DETAIL_FIELDS) {
+        let (status, read) = read_typed(live, child, field, data);
+        if status == ERROR_KEY_DELETED {
+            return unreadable();
+        }
+        *detail = read;
+    }
+    typed
 }
 
 /// A decoded value, or why there is none.
@@ -647,11 +739,15 @@ fn usable(
     status: WIN32_ERROR,
     value: std::result::Result<String, Problem>,
 ) -> std::result::Result<Box<str>, Unread> {
-    match value {
-        Ok(text) => Ok(text.into()),
+    value.map(Into::into).map_err(|_| unread(status))
+}
+
+/// Why a value that was queried with `status` is unusable.
+fn unread(status: WIN32_ERROR) -> Unread {
+    match status {
         // It was read, but holds something else.
-        Err(_) if status == ERROR_SUCCESS => Err(Unread::Bad),
-        Err(_) => Err(status.into()),
+        ERROR_SUCCESS => Unread::Bad,
+        status => status.into(),
     }
 }
 
@@ -671,7 +767,7 @@ fn compare(old: &[Entry], new: &[Entry]) -> Vec<Step> {
         if order.is_le() {
             old.next();
         }
-        steps.push(match (order, listed.map(|entry| &entry.details)) {
+        steps.push(match (order, listed.map(|entry| &entry.reading)) {
             (Ordering::Less, _) => Step::Remove,
             (Ordering::Equal, _) => Step::Update,
             (_, Some(Ok(_))) => Step::Add,
@@ -700,13 +796,24 @@ fn fits(old: &[Entry], new: &[Entry], steps: &[Step]) -> bool {
             }
         };
         let kept = [listed, known].into_iter().flatten();
-        let kept = kept.filter_map(|entry| entry.details.as_ref().ok()).next();
+        let kept = kept.filter_map(Entry::details).next();
         if let Some(entry) = listed.or(known) {
             keys += 1;
             text += size(&entry.key, kept);
         }
     }
     keys <= MAX_KEYS as usize && text <= MAX_TEXT
+}
+
+/// Lets `host` observe the reading of `entry`, if it has one.
+fn observe(labels: [&str; 2], entry: &Entry, host: &mut impl Host) {
+    if let Ok(reading) = &entry.reading {
+        host.observe(&Observation {
+            labels,
+            key: entry.units(),
+            reading: Some(reading),
+        });
+    }
 }
 
 /// Prints a row for each key added, changed or removed, in order, and keeps the result.
@@ -727,23 +834,45 @@ fn commit(
         }
         match step {
             Step::Keep => entries.extend(old.next()),
-            Step::Remove => host.row(&row(labels, old.next().as_ref(), None)),
+            Step::Remove => {
+                let entry = old.next();
+                host.row(&row(labels, entry.as_ref(), None));
+                if let Some(entry) = entry.filter(|entry| entry.reading.is_ok()) {
+                    host.observe(&Observation {
+                        labels,
+                        key: entry.units(),
+                        reading: None,
+                    });
+                }
+            }
             Step::Update => {
                 let (Some(old), Some(mut new)) = (old.next(), new.next()) else {
                     return;
                 };
-                match (&old.details, &new.details) {
-                    (_, Err(_)) => new.details = old.details,
-                    (Ok(known), Ok(read)) if known != read => {
-                        host.row(&row(labels, Some(&old), Some(&new)));
+                if let (Some(known), Some(read)) = (old.details(), new.details())
+                    && known != read
+                {
+                    host.row(&row(labels, Some(&old), Some(&new)));
+                }
+                let differs = match (&mut new.reading, old.reading) {
+                    (Ok(read), Ok(known)) => read.replace(known),
+                    (Ok(_), Err(_)) => true,
+                    (kept, known) => {
+                        *kept = known;
+                        false
                     }
-                    _ => {}
+                };
+                if differs {
+                    observe(labels, &new, host);
                 }
                 entries.push(new);
             }
             Step::Add => {
                 let entry = new.next();
                 host.row(&row(labels, None, entry.as_ref()));
+                if let Some(entry) = &entry {
+                    observe(labels, entry, host);
+                }
                 entries.extend(entry);
             }
             Step::Remember => entries.extend(new.next()),

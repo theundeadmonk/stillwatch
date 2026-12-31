@@ -2,6 +2,9 @@
 //! that `--packages` lists, on a thread of its own, and prints a row for each one added,
 //! changed or removed.
 //!
+//! Of each registration it also keeps the version details that `--registered-details`
+//! lists. Only `--watch-registered-details` prints them, from a run of its own.
+//!
 //! It only shares the output and the shutdown request with the ETW session, so
 //! neither can hold up the other except through a stalled output. Registry and package
 //! data is untrusted text: it is never expanded, resolved, followed, executed or
@@ -9,6 +12,7 @@
 
 mod hints;
 mod inventory;
+pub mod observations;
 mod packages;
 #[cfg(test)]
 mod tests;
