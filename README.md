@@ -60,7 +60,12 @@ version values that each installer recorded and their types, run:
 
     .\target\release\stillwatch.exe --registered-details
 
-See [Registered version details](#registered-version-details). To list the
+See [Registered version details](#registered-version-details). To print them
+again whenever they change, until you press Ctrl+C, run:
+
+    .\target\release\stillwatch.exe --watch-registered-details
+
+See [Watching version details](#watching-version-details). To list the
 app packages of your own account once and exit, also without monitoring, run:
 
     .\target\release\stillwatch.exe --packages
@@ -83,7 +88,7 @@ or, for up to 16 folders in one pass, each quoted separately:
 See [Candidate tree](#candidate-tree). Stillwatch accepts no arguments,
 exactly `--paths-only`, exactly `--file-permissions`, exactly
 `--permissions`, exactly `--registered`, exactly `--registered-details`,
-exactly `--packages`, exactly `--candidates` followed by one folder, or
+exactly `--watch-registered-details`, exactly `--packages`, exactly `--candidates` followed by one folder, or
 exactly `--candidate-tree` followed by 1 to 16 folders. Earlier versions ignored arguments; any other
 argument, a repeated switch, a combination or a typo now prints a usage
 message and exits with an error before any work starts.
@@ -737,7 +742,8 @@ columns, to look into a version that seems wrong. It shows each recorded
 version value as it is, with its type, and tells a missing value from an
 empty or unusable one. It reads the same sources with the same rights,
 privacy notes and limits as `--registered`, and four more values of each
-registration. `--registered` and monitoring do not read those four values.
+registration. `--registered` does not read those four values. Monitoring
+without arguments does, but [never prints them](#watching-version-details).
 
 The first eight columns are those of `--registered`, unchanged. After them
 come:
@@ -823,8 +829,10 @@ account, not the one signed in. No other account is watched.
   itself.
 - A change of the name, publisher, version or component prints a line, so
   `changed` can show the same version twice. All direct registrations are
-  included, also those marked as components. Other values, such as the
-  install location, are not read.
+  included, also those marked as components. Four more version values are read
+  and kept in memory, but make no line; see
+  [Watching version details](#watching-version-details). Other values, such as
+  the install location, are not read.
 - Cells hold the same values, limits and escapes as in
   [Registered software](#registered-software), except that `component` is only
   ever `0`, `1` or blank. Any other number is treated as malformed. A blank
@@ -871,7 +879,9 @@ completely once, it prints no lines at all.
   once it can be read.
 - While a source has a subkey name that cannot be decoded, removals from that
   source are not reported.
-- Each source keeps at most 8,192 registrations and 8 MiB of text. Past
+- Each source keeps at most 8,192 registrations and 8 MiB of text, without the
+  four [version details](#watching-version-details), which add at most 1.5 KiB
+  of text to each registration. Past
   either limit, the source is incomplete and its changes are not reported
   until it is within them again.
 - Each key on the way to a source is opened separately and must not be a
@@ -899,6 +909,74 @@ Limits:
       Stillwatch: software monitoring unavailable.
       Stillwatch: software monitoring stopped unexpectedly.
       Stillwatch: software monitoring did not stop within 5 seconds.
+
+### Watching version details
+
+Run without arguments, Stillwatch also reads the `Version`, `VersionMajor`,
+`VersionMinor` and `WindowsInstaller` values of each registration, with their
+types, whenever it reads a source. It keeps only what it last read, in memory,
+and prints none of it. A change or an unusable value there makes no software
+line, does not make a source incomplete and is not retried.
+
+`stillwatch.exe --watch-registered-details` shows what such reading finds. It
+is a separate command that watches the same three registry sources by itself,
+with the same waits, retries and limits. It cannot show what another running
+Stillwatch has in memory, which may have been read at other moments. It needs
+no elevation, starts no ETW session, reads no app packages and prints no launch
+or software lines. It never writes to the registry and stores nothing. It runs
+until Ctrl+C ends it.
+
+The output is tab-separated text with LF line breaks and a header line:
+
+    event  scope  source  key  registered_version  registered_version_state  version_state  version_value  version_major_state  version_major  version_minor_state  version_minor  windows_installer_state  windows_installer
+
+`scope`, `source` and `key` are those of the software lines. The rest are the
+values and states of
+[Registered version details](#registered-version-details), escaped in the same
+way. For example, for a made-up registration (tabs shown as spaces, blank cells
+as `""`):
+
+    observed  machine  registry64  ExampleApp  1.2.3.4  sz  dword  16908291  dword  3  sz  04  absent  ""
+    observed  machine  registry64  ExampleApp  1.2.3.4  sz  unreadable_stale  ""  dword  3  sz  04  absent  ""
+    removed  machine  registry64  ExampleApp  ""  ""  ""  ""  ""  ""  ""  ""  ""  ""
+
+- An `observed` line comes with the first accepted reading of a registration,
+  and then only when a value or state in it differs from the last one. Nothing
+  is printed for a source until it was read completely once, while nothing
+  changed. Then each registration that could be read has a line. A change of
+  only the name, publisher, component or the spelling of the key prints none.
+- A `removed` line has blank cells after the key. It comes only once the
+  registration is shown to be gone, as for the software lines, and only if it
+  was read before.
+- If the name, publisher, `DisplayVersion` or component of a registration is
+  unusable, or it cannot be opened, that reading does not count and prints
+  nothing, also when it works again with the same values. `--registered-details`
+  can still list the rest of such a registration.
+- Each of the four other values can fail on its own: `too_long`, `unreadable` or
+  `invalid`. With `_stale` after it, an earlier value of the same name under
+  that key is still kept in memory. That value is never shown, and is no part of
+  the present reading. It may even be of another program that used the same key
+  name before. It is forgotten once the value is read again or absent, or the
+  registration is removed. If the key is deleted during these reads, all four
+  are `unreadable`.
+- A failed value is not retried by itself. It is read again only with its
+  source, after a change there or when something else is retried. Windows may
+  not signal that access was granted.
+- This is a list of readings, not a complete record or a snapshot. The values
+  of a line are read one after another. Changes between two readings are
+  missed, a line does not say when anything changed, and the last line of a key
+  may be out of date, above all while its source is incomplete.
+- No value proves which installer was used or that a program is still
+  installed. Stillwatch does not interpret or choose between them.
+- The lines name installed software, which is private. Share them with care.
+
+The notices about each source are printed to stderr as described above. If a
+line cannot be written, Stillwatch prints
+`Stillwatch: could not write the registration details.` and exits with 1. A
+closed reader is noticed only at the next line, and one that stops reading
+stalls the command. If watching fails, stderr says that software monitoring is
+unavailable or stopped unexpectedly, and the exit code is 1 as well. Ctrl+C
+ends the process at once, so the last line can be incomplete.
 
 ### Package changes
 
