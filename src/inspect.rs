@@ -543,6 +543,9 @@ pub struct Metadata {
     pub product_version: Option<String>,
     pub file_version: Option<String>,
     pub fixed: Option<pe::FixedVersions>,
+    /// The version texts as stored, before they were cleaned for display.
+    /// `None` without a version resource or if the check is incomplete.
+    pub evidence: Option<Box<pe::VersionEvidence>>,
 }
 
 impl Metadata {
@@ -714,6 +717,7 @@ fn observe<F: Read + Seek>(
             product_version,
             file_version,
             fixed,
+            evidence: image.evidence.map(Box::new),
         },
         incomplete,
     })
@@ -1116,7 +1120,7 @@ enum Tracking {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Sighting {
     /// A new or changed local executable, inspected unless in paths-only mode.
-    Launch(Launch),
+    Launch(Box<Launch>),
     /// A resolved path first seen in paths-only mode, or seen again after the
     /// path set filled (`cached` false). Nothing on the path was opened.
     Path { path: String, cached: bool },
@@ -1263,14 +1267,14 @@ impl Inspector {
             warn_full();
         }
         Ok(Some(Found::Report {
-            sighting: Sighting::Launch(Launch {
+            sighting: Sighting::Launch(Box::new(Launch {
                 path,
                 metadata,
                 change,
                 incomplete,
                 permissions,
                 replacement,
-            }),
+            })),
             facts: (assess == Assess::Off).then(|| FileFacts::of(&stamp)),
         }))
     }
@@ -1386,7 +1390,7 @@ mod tests {
     /// The launch of a successful full-mode lookup.
     fn launched(found: Result<Option<Sighting>, Failure>) -> Launch {
         match found {
-            Ok(Some(Sighting::Launch(launch))) => launch,
+            Ok(Some(Sighting::Launch(launch))) => *launch,
             other => panic!("{other:?}"),
         }
     }

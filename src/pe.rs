@@ -7,6 +7,7 @@
 //! all embedded data is treated as untrusted.
 
 use std::{
+    fmt,
     io::{self, Read, Seek, SeekFrom},
     ops::Range,
 };
@@ -35,8 +36,10 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_NODES: u32 = 512;
 /// Most declared translations tried, before the common fallbacks.
 const MAX_TRANSLATIONS: usize = 8;
-/// Most characters kept of each resource text value.
+/// Most characters displayed of each resource text value.
 const MAX_TEXT: usize = 256;
+/// Ends a displayed version that was shortened, within `MAX_TEXT`.
+const ELLIPSIS: &str = "...";
 
 const SECTION_SIZE: usize = 40;
 const RT_VERSION: u32 = 16;
@@ -77,7 +80,8 @@ pub struct FixedVersions {
     pub product: [u16; 4],
 }
 
-/// Embedded version details; `None` where absent.
+/// Embedded version details for display, cleaned and bounded; `None` where
+/// absent or blank.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Version {
     pub product: Option<String>,
@@ -89,6 +93,97 @@ pub struct Version {
     pub fixed: Option<FixedVersions>,
 }
 
+/// The two version texts as the version block stores them, in every string
+/// table consulted. All of it is untrusted, and none of it is displayed.
+///
+/// It covers only the one language and the tables that the display texts are
+/// looked up in, so it does not show everything that a file claims.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VersionEvidence {
+    /// The resource language of the version block.
+    pub language: u32,
+    /// The version resource has other languages, which were not read.
+    pub other_languages: bool,
+    /// More translations are declared than are tried.
+    pub more_translations: bool,
+    /// The block has string tables under keys that are not tried.
+    pub other_tables: bool,
+    /// The tables consulted, each once, in lookup order.
+    pub tables: Vec<TableEvidence>,
+    /// Which of `tables` each display text came from, if there is one.
+    pub product_version_from: Option<usize>,
+    pub file_version_from: Option<usize>,
+}
+
+/// The version texts of one string table.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TableEvidence {
+    /// The language and code page tried, as eight hex digits.
+    pub key: String,
+    pub product_version: Reading,
+    pub file_version: Reading,
+}
+
+/// What a string table holds for one field.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reading {
+    Absent,
+    /// The field appears more than once, so none of its values is kept.
+    Duplicate,
+    /// The value is typed binary, so it is not kept.
+    Binary,
+    Text(RawText),
+}
+
+/// A text value as stored. It is only as exact as its marks say.
+#[derive(PartialEq, Eq)]
+pub struct RawText {
+    /// The UTF-16 units without the terminator and zeros that only pad it, or
+    /// every unit of the value if it is `trailing`.
+    pub units: Vec<u16>,
+    pub shown: Shown,
+    /// The units hold an unpaired surrogate.
+    pub malformed: bool,
+    /// There is more than zeros after the first NUL of the value.
+    pub trailing: bool,
+    /// The node has nonzero bytes after its value, which are not kept.
+    pub excess: bool,
+    /// The declared length is more than the node holds, such as one counted in
+    /// bytes.
+    pub clamped: bool,
+}
+
+/// Leaves out the units, which are untrusted and can be private.
+impl fmt::Debug for RawText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawText")
+            .field("units", &self.units.len())
+            .field("shown", &self.shown)
+            .field("malformed", &self.malformed)
+            .field("trailing", &self.trailing)
+            .field("excess", &self.excess)
+            .field("clamped", &self.clamped)
+            .finish()
+    }
+}
+
+/// How a stored text compares with the text displayed when it is selected.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// Nothing is stored, so the lookup goes on.
+    Empty,
+    /// Nothing can be displayed of what is stored, so the lookup goes on.
+    Blank,
+    /// All units are displayed as they are.
+    Verbatim,
+    /// The displayed text was cleaned or cut at a NUL, but not shortened.
+    Altered,
+    /// The displayed text was too long and shortened, and maybe also altered.
+    Shortened,
+    /// The value has no terminator. A lookup that reaches it is incomplete.
+    Unterminated,
+}
+
 /// What was read of an image.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Image {
@@ -98,6 +193,9 @@ pub struct Image {
     /// is malformed, ambiguous, unsupported or over budget. An image without
     /// a version resource has an empty `Version`.
     pub version: Option<Version>,
+    /// Where the version texts came from. `None` without a complete `version`
+    /// or without a version resource.
+    pub evidence: Option<VersionEvidence>,
 }
 
 /// Why reading stopped before the end.
@@ -243,20 +341,29 @@ pub fn read(reader: impl Read + Seek, len: u64) -> Result<Image, Fault> {
         return Err(Fault::Header);
     }
     let machine = le16(&coff, 4).ok_or(Fault::Header)?;
-    let version = if filled < 24 {
-        None
+    let (version, evidence) = if filled < 24 {
+        (None, None)
     } else {
         match version(&mut source, offset, &coff) {
-            Ok(version) => Some(version),
-            Err(Stop::Incomplete) => None,
+            Ok((version, evidence)) => (Some(version), evidence),
+            Err(Stop::Incomplete) => (None, None),
             Err(Stop::Fault(fault)) => return Err(fault),
         }
     };
-    Ok(Image { machine, version })
+    Ok(Image {
+        machine,
+        version,
+        evidence,
+    })
 }
 
-/// Reads the version resource of the image whose PE header is at `pe`.
-fn version<R: Read + Seek>(source: &mut Source<R>, pe: u64, coff: &[u8; 24]) -> Step<Version> {
+/// Reads the version resource of the image whose PE header is at `pe`. There is
+/// only evidence if there is one.
+fn version<R: Read + Seek>(
+    source: &mut Source<R>,
+    pe: u64,
+    coff: &[u8; 24],
+) -> Step<(Version, Option<VersionEvidence>)> {
     let sections = usize::from(need(le16(coff, 6))?);
     if !(1..=MAX_SECTIONS).contains(&sections) {
         return incomplete();
@@ -282,12 +389,12 @@ fn version<R: Read + Seek>(source: &mut Source<R>, pe: u64, coff: &[u8; 24]) -> 
     }
     // The resource directory is the third data directory.
     if count < 3 {
-        return Ok(Version::default());
+        return Ok(Default::default());
     }
     let start = u64::from(need(le32(optional, directories + 16))?);
     let size = u64::from(need(le32(optional, directories + 20))?);
     match (start, size) {
-        (0, 0) => return Ok(Version::default()),
+        (0, 0) => return Ok(Default::default()),
         (0, _) | (_, 0) => return incomplete(),
         // Relative virtual addresses are 32-bit.
         _ if start + size > 1 << 32 => return incomplete(),
@@ -303,8 +410,8 @@ fn version<R: Read + Seek>(source: &mut Source<R>, pe: u64, coff: &[u8; 24]) -> 
         entries: 0,
     };
     match resources.version_block()? {
-        Some(block) => parse(&block),
-        None => Ok(Version::default()),
+        Some(block) => parse(&block).map(|(version, evidence)| (version, Some(evidence))),
+        None => Ok(Default::default()),
     }
 }
 
@@ -332,6 +439,14 @@ fn file_offset(sections: &[u8], rva: u64, count: u64) -> Option<u64> {
         }
     }
     found
+}
+
+/// The version block read from an image.
+struct Block {
+    bytes: Vec<u8>,
+    language: u32,
+    /// The version resource has other languages.
+    other_languages: bool,
 }
 
 /// The resource directory of an image.
@@ -383,7 +498,7 @@ impl<R: Read + Seek> Resources<'_, R> {
     /// Reads the version block at type 16, ID 1, preferring the neutral
     /// language, then US English, then the lowest language ID. `None` when
     /// there is no version resource.
-    fn version_block(&mut self) -> Step<Option<Vec<u8>>> {
+    fn version_block(&mut self) -> Step<Option<Block>> {
         let root = self.table(0)?;
         let Some(types) = only(&root, RT_VERSION)? else {
             return Ok(None);
@@ -419,11 +534,15 @@ impl<R: Read + Seek> Resources<'_, R> {
             return incomplete();
         }
         let at = need(file_offset(self.sections, data, u64::from(declared)))?;
-        let mut block = vec![0u8; usize::from(declared)];
-        let (head, rest) = block.split_at_mut(2);
+        let mut bytes = vec![0u8; usize::from(declared)];
+        let (head, rest) = bytes.split_at_mut(2);
         head.copy_from_slice(&length);
         self.source.fetch(at + 2, rest)?;
-        Ok(Some(block))
+        Ok(Some(Block {
+            bytes,
+            language,
+            other_languages: languages.len() > 1,
+        }))
     }
 }
 
@@ -554,7 +673,8 @@ struct Table {
 /// Parses a version block: root, string tables and their strings, and the
 /// translation list. Only nodes on these routes are parsed; other well
 /// bounded nodes are skipped.
-fn parse(block: &[u8]) -> Step<Version> {
+fn parse(source: &Block) -> Step<(Version, VersionEvidence)> {
+    let block = source.bytes.as_slice();
     let mut tree = Tree { block, nodes: 0 };
     let root = need(tree.next(&mut 0, block.len())?)?;
     if !tree.key_is(&root.key, "VS_VERSION_INFO") {
@@ -624,54 +744,79 @@ fn parse(block: &[u8]) -> Step<Version> {
             }
         }
     }
-    let mut keys: Vec<String> = translations
-        .unwrap_or_default()
-        .as_chunks::<4>()
-        .0
+    let translations = translations.unwrap_or_default().as_chunks::<4>().0;
+    let declared = translations
         .iter()
         .take(MAX_TRANSLATIONS)
         .map(|&[l0, l1, p0, p1]| {
             let language = u16::from_le_bytes([l0, l1]);
             let page = u16::from_le_bytes([p0, p1]);
             format!("{language:04x}{page:04x}")
-        })
-        .collect();
-    for fallback in FALLBACK_TABLES {
-        if !keys.iter().any(|key| key == fallback) {
-            keys.push(fallback.into());
+        });
+    // Each key once, so that no table is consulted or kept twice.
+    let mut keys: Vec<String> = Vec::new();
+    for key in declared.chain(FALLBACK_TABLES.map(Into::into)) {
+        if !keys.contains(&key) {
+            keys.push(key);
         }
     }
     // Each selected table must be unique and hold no value of its own.
     let tables = tables.unwrap_or_default();
     let mut chosen = Vec::new();
-    for key in &keys {
-        let mut matching = tables.iter().filter(|table| tree.key_is(&table.key, key));
+    for key in keys {
+        let mut matching = tables.iter().filter(|table| tree.key_is(&table.key, &key));
         if let Some(table) = matching.next() {
             if table.valued || matching.next().is_some() {
                 return incomplete();
             }
-            chosen.push(table);
+            chosen.push((key, table));
         }
     }
-    let mut text = [None, None, None, None];
-    for (field, found) in text.iter_mut().enumerate() {
-        *found = lookup(block, &chosen, field)?;
-    }
-    let [product, company, product_version, file_version] = text;
-    Ok(Version {
+    let [product, company] = [
+        lookup(block, &chosen, 0, clean)?,
+        lookup(block, &chosen, 1, clean)?,
+    ]
+    .map(|found| found.map(|(_, text)| text));
+    let version_text = |text: &str| clean_version(text).map(|(text, _)| text);
+    let (product_version_from, product_version) = lookup(block, &chosen, 2, version_text)?.unzip();
+    let (file_version_from, file_version) = lookup(block, &chosen, 3, version_text)?.unzip();
+    let evidence = VersionEvidence {
+        language: source.language,
+        other_languages: source.other_languages,
+        more_translations: translations.len() > MAX_TRANSLATIONS,
+        // Each chosen table is a different one.
+        other_tables: tables.len() > chosen.len(),
+        tables: chosen
+            .into_iter()
+            .map(|(key, table)| TableEvidence {
+                key,
+                product_version: Reading::of(block, &table.fields[2]),
+                file_version: Reading::of(block, &table.fields[3]),
+            })
+            .collect(),
+        product_version_from,
+        file_version_from,
+    };
+    let version = Version {
         product,
         company,
         product_version,
         file_version,
         fixed,
-    })
+    };
+    Ok((version, evidence))
 }
 
-/// Returns a field's text from the first chosen table that has a
-/// nonblank value. A duplicate, binary or unterminated value it reaches is
-/// incomplete.
-fn lookup(block: &[u8], tables: &[&Table], field: usize) -> Step<Option<String>> {
-    for table in tables {
+/// Returns a field's text, as `clean` displays it, from the first chosen table
+/// that has a nonblank value, and which table that is. A duplicate, binary or
+/// unterminated value it reaches is incomplete.
+fn lookup(
+    block: &[u8],
+    tables: &[(String, &Table)],
+    field: usize,
+    clean: fn(&str) -> Option<String>,
+) -> Step<Option<(usize, String)>> {
+    for (at, (_, table)) in tables.iter().enumerate() {
         let node = match &table.fields[field] {
             Field::Absent => continue,
             Field::Duplicate => return incomplete(),
@@ -685,28 +830,81 @@ fn lookup(block: &[u8], tables: &[&Table], field: usize) -> Step<Option<String>>
         if node.binary {
             return incomplete();
         }
-        let units: Vec<u16> = need(block.get(node.value.clone()))?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&unit| u16::from_le_bytes(unit))
-            .collect();
-        let end = match units.iter().position(|&unit| unit == 0) {
-            Some(end) => end,
-            // A length that leaves out the terminator is accepted when the
-            // one unit right after the value, still inside the node, is NUL.
-            None if node.value.end + 2 <= node.children.end
-                && le16(block, node.value.end) == Some(0) =>
-            {
-                units.len()
-            }
-            None => return incomplete(),
-        };
-        if let Some(text) = clean(&String::from_utf16_lossy(&units[..end])) {
-            return Ok(Some(text));
+        let (units, end) = text(block, node);
+        if let Some(text) = clean(&String::from_utf16_lossy(&units[..need(end)?])) {
+            return Ok(Some((at, text)));
         }
     }
     Ok(None)
+}
+
+/// Returns the units of a text value and where its text ends in them, `None`
+/// if it is unterminated.
+fn text(block: &[u8], node: &Node) -> (Vec<u16>, Option<usize>) {
+    let units: Vec<u16> = block
+        .get(node.value.clone())
+        .unwrap_or_default()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&unit| u16::from_le_bytes(unit))
+        .collect();
+    let end = units.iter().position(|&unit| unit == 0).or_else(|| {
+        // A length that leaves out the terminator is accepted when the one
+        // unit right after the value, still inside the node, is NUL.
+        let terminated =
+            node.value.end + 2 <= node.children.end && le16(block, node.value.end) == Some(0);
+        terminated.then_some(units.len())
+    });
+    (units, end)
+}
+
+impl Reading {
+    /// Keeps what a table holds for a field. Nothing here is incomplete, as
+    /// the lookup may not have reached it.
+    fn of(block: &[u8], field: &Field) -> Self {
+        let node = match field {
+            Field::Absent => return Self::Absent,
+            Field::Duplicate => return Self::Duplicate,
+            Field::Text(node) if node.binary && node.declared != 0 => return Self::Binary,
+            Field::Text(node) => node,
+        };
+        let (mut units, end) = text(block, node);
+        // A declared empty value needs no terminator.
+        let end = end.or((node.declared == 0).then_some(0));
+        let clamped = node.declared > units.len();
+        let trailing = end.is_some_and(|end| units[end..].iter().any(|&unit| unit != 0));
+        // From the value's own end, as its children start only once aligned.
+        let excess = block
+            .get(node.value.end..node.children.end)
+            .is_some_and(|rest| rest.iter().any(|&byte| byte != 0));
+        let shown = match end {
+            None => Shown::Unterminated,
+            Some(end) => {
+                let text = clean_version(&String::from_utf16_lossy(&units[..end]));
+                if !trailing {
+                    units.truncate(end);
+                }
+                match text {
+                    None if units.is_empty() && !excess => Shown::Empty,
+                    None => Shown::Blank,
+                    Some((_, true)) => Shown::Shortened,
+                    Some((text, _)) if text.encode_utf16().eq(units.iter().copied()) => {
+                        Shown::Verbatim
+                    }
+                    Some(_) => Shown::Altered,
+                }
+            }
+        };
+        Self::Text(RawText {
+            malformed: char::decode_utf16(units.iter().copied()).any(|unit| unit.is_err()),
+            units,
+            shown,
+            trailing,
+            excess,
+            clamped,
+        })
+    }
 }
 
 /// Reads a version number stored as its more significant DWORD, then the other,
@@ -721,16 +919,30 @@ fn components(info: &[u8], at: usize) -> Option<[u16; 4]> {
     ])
 }
 
+/// Replaces the control characters of untrusted resource text.
+fn printable(text: &str) -> impl Iterator<Item = char> {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c })
+}
+
 /// Trims, removes control characters and bounds untrusted resource text.
 fn clean(text: &str) -> Option<String> {
     let text = text.split('\0').next().unwrap_or_default();
-    let cleaned: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_TEXT)
-        .collect();
+    let cleaned: String = printable(text).take(MAX_TEXT).collect();
     let trimmed = cleaned.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Like `clean`, for a version up to its first NUL, but only bounds what is
+/// left after trimming, and marks a version that was shortened. Also returns
+/// whether it was, as a version can end like a shortened one.
+fn clean_version(text: &str) -> Option<(String, bool)> {
+    let cleaned: String = printable(text).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().nth(MAX_TEXT).is_none() {
+        return (!trimmed.is_empty()).then(|| (trimmed.to_owned(), false));
+    }
+    let kept = trimmed.chars().take(MAX_TEXT - ELLIPSIS.len());
+    Some((kept.chain(ELLIPSIS.chars()).collect(), true))
 }
 
 #[cfg(test)]
@@ -1244,6 +1456,269 @@ mod tests {
             version_of(long).unwrap().product,
             Some("w".repeat(MAX_TEXT))
         );
+    }
+
+    /// The version and evidence read from an image with `block` as its only
+    /// version resource.
+    fn evidence_of(block: Vec<u8>) -> (Version, VersionEvidence) {
+        let image = read_bytes(&x64(&versions(&[(1033, block)]))).unwrap();
+        (image.version.unwrap(), image.evidence.unwrap())
+    }
+
+    /// The displayed file version and stored text of an English table that only
+    /// holds `entry`, a file version.
+    fn file_version_of(entry: Vec<u8>) -> (Option<String>, RawText) {
+        let block = info(&[], &[strings(&[group("040904b0", &[entry])])]);
+        let (version, mut evidence) = evidence_of(block);
+        let table = evidence.tables.pop().unwrap();
+        assert!(evidence.tables.is_empty());
+        assert_eq!(table.product_version, Reading::Absent);
+        let from = version.file_version.is_some().then_some(0);
+        assert_eq!(evidence.file_version_from, from);
+        match table.file_version {
+            Reading::Text(text) => (version.file_version, text),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A stored text without any mark.
+    fn raw(text: &str, shown: Shown) -> RawText {
+        RawText {
+            units: text.encode_utf16().collect(),
+            shown,
+            malformed: false,
+            trailing: false,
+            excess: false,
+            clamped: false,
+        }
+    }
+
+    #[test]
+    fn versions_are_trimmed_before_they_are_shortened_and_kept_whole() {
+        let v = |count| "v".repeat(count);
+        let spaces = |count| " ".repeat(count);
+        for (stored, displayed, shown) in [
+            // Padding neither shortens nor hides the version.
+            (
+                spaces(249) + "1.2.3.4.5",
+                "1.2.3.4.5".into(),
+                Shown::Altered,
+            ),
+            (
+                spaces(256) + "1.2.3.4.5",
+                "1.2.3.4.5".into(),
+                Shown::Altered,
+            ),
+            (v(256), v(256), Shown::Verbatim),
+            (v(256) + " ", v(256), Shown::Altered),
+            (spaces(9) + &v(256), v(256), Shown::Altered),
+            (v(257), v(253) + "...", Shown::Shortened),
+            (spaces(9) + &v(257), v(253) + "...", Shown::Shortened),
+            // Displayed the same, but this is all of it.
+            (v(253) + "...", v(253) + "...", Shown::Verbatim),
+            // Characters outside the BMP are counted and kept as one.
+            (
+                "\u{1f4bb}".repeat(256),
+                "\u{1f4bb}".repeat(256),
+                Shown::Verbatim,
+            ),
+            (
+                "\u{1f4bb}".repeat(257),
+                "\u{1f4bb}".repeat(253) + "...",
+                Shown::Shortened,
+            ),
+            // A near-maximal block is kept whole.
+            (v(32_600), v(253) + "...", Shown::Shortened),
+            // These two are displayed the same.
+            ("1.2\t(b)".into(), "1.2 (b)".into(), Shown::Altered),
+            ("1.2 (b)".into(), "1.2 (b)".into(), Shown::Verbatim),
+        ] {
+            let found = file_version_of(string("FileVersion", &stored));
+            assert_eq!(found, (Some(displayed), raw(&stored, shown)));
+        }
+        // Names are still bounded before they are trimmed.
+        let padded = spaces(249) + "Contoso";
+        let hidden = spaces(256) + "Contoso";
+        let names = [("ProductName", &*hidden), ("CompanyName", &*padded)];
+        let (version, evidence) = evidence_of(info(&[], &[strings(&[table("040904b0", &names)])]));
+        assert_eq!(version, details(["", "Contoso", "", ""]));
+        assert_eq!(evidence.tables[0].file_version, Reading::Absent);
+        assert_eq!(evidence.file_version_from, None);
+    }
+
+    #[test]
+    fn stored_versions_are_marked_where_they_are_not_exact() {
+        let file =
+            |value: &[u8], declared| file_version_of(node("FileVersion", 1, value, declared, &[]));
+        let some = |text: &str| Some(text.to_owned());
+        let verbatim = || raw("Tool", Shown::Verbatim);
+        // The terminator, zeros after it and a length that leaves it out are
+        // ordinary. A length counted in bytes is only noted.
+        assert_eq!(file(&utf16z("Tool"), 5), (some("Tool"), verbatim()));
+        assert_eq!(file(&utf16z("Tool"), 4), (some("Tool"), verbatim()));
+        assert_eq!(file(&utf16z("Tool\0"), 6), (some("Tool"), verbatim()));
+        let clamped = RawText {
+            clamped: true,
+            ..verbatim()
+        };
+        assert_eq!(file(&utf16z("Tool"), 10), (some("Tool"), clamped));
+        // Nothing stored, however that is declared, and nothing to display.
+        for (value, declared) in [("", 1), ("", 0), ("\0", 2)] {
+            let empty = raw("", Shown::Empty);
+            assert_eq!(file(&utf16z(value), declared), (None, empty));
+        }
+        let entry = node("FileVersion", 0, &[], 0, &[]);
+        assert_eq!(file_version_of(entry), (None, raw("", Shown::Empty)));
+        assert_eq!(file(&utf16z(" \t "), 4), (None, raw(" \t ", Shown::Blank)));
+        // Data after the first NUL is kept as stored, but not displayed.
+        for (stored, displayed, shown) in [
+            ("One\0Two\0", some("One"), Shown::Altered),
+            ("\0Two\0", None, Shown::Blank),
+        ] {
+            let trailing = RawText {
+                trailing: true,
+                ..raw(stored, shown)
+            };
+            let found = file(&utf16(stored), stored.len() as u16);
+            assert_eq!(found, (displayed, trailing));
+        }
+        // Bytes that the declared length leaves out are noted, but not kept,
+        // even if only one of them, before any alignment, is not zero.
+        let excess = |text, shown| RawText {
+            excess: true,
+            ..raw(text, shown)
+        };
+        let found = file(&utf16z("Tool"), 0);
+        assert_eq!(found, (None, excess("", Shown::Blank)));
+        let found = file(&utf16z("1\0x"), 2);
+        assert_eq!(found, (some("1"), excess("1", Shown::Verbatim)));
+        let mut odd = utf16z("Tool");
+        odd.push(1);
+        let found = file(&odd, 5);
+        assert_eq!(found, (some("Tool"), excess("Tool", Shown::Verbatim)));
+        // An unpaired surrogate is kept, and replaced only for display.
+        let mut value = vec![0x00, 0xd8];
+        value.extend(utf16z("x"));
+        let malformed = RawText {
+            units: vec![0xd800, u16::from(b'x')],
+            malformed: true,
+            ..raw("", Shown::Altered)
+        };
+        assert_eq!(file(&value, 3), (some("\u{fffd}x"), malformed));
+    }
+
+    #[test]
+    fn evidence_keeps_each_table_consulted_and_tells_which_was_displayed() {
+        let texts = |product: &str, file: &str| {
+            [("ProductVersion", product), ("FileVersion", file)]
+                .map(|(key, text)| string(key, text))
+                .to_vec()
+        };
+        // The bad values come after the ones displayed.
+        let mut german = texts("3", "4");
+        german.push(string("fileversion", "5"));
+        german[0] = node("ProductVersion", 0, &[7], 1, &[]);
+        let mut neutral = texts("6", "7");
+        neutral[0] = node("ProductVersion", 1, &utf16("6"), 1, &[]);
+        let block = |japanese: &[Vec<u8>], pairs: &[(u16, u16)]| {
+            info(
+                &fixed(),
+                &[
+                    translation(pairs),
+                    strings(&[
+                        group("000004b0", &neutral),
+                        group("040704B0", &german),
+                        group("041104b0", japanese),
+                        table("040c04b0", &[("FileVersion", "8")]),
+                    ]),
+                ],
+            )
+        };
+        let pairs = [(0x0411, 0x04b0), (0x0411, 0x04b0), (0x0407, 0x04b0)];
+        let (version, evidence) = evidence_of(block(&texts("1", "2"), &pairs));
+        assert_eq!(version.product_version.as_deref(), Some("1"));
+        assert_eq!(version.file_version.as_deref(), Some("2"));
+        assert_eq!(version.fixed, Some(FIXED));
+        let text = |text, shown| Reading::Text(raw(text, shown));
+        let tables = vec![
+            TableEvidence {
+                key: "041104b0".into(),
+                product_version: text("1", Shown::Verbatim),
+                file_version: text("2", Shown::Verbatim),
+            },
+            TableEvidence {
+                key: "040704b0".into(),
+                product_version: Reading::Binary,
+                file_version: Reading::Duplicate,
+            },
+            TableEvidence {
+                key: "000004b0".into(),
+                product_version: text("6", Shown::Unterminated),
+                file_version: text("7", Shown::Verbatim),
+            },
+        ];
+        let expected = VersionEvidence {
+            language: 1033,
+            other_languages: false,
+            more_translations: false,
+            other_tables: true,
+            tables,
+            product_version_from: Some(0),
+            file_version_from: Some(0),
+        };
+        assert_eq!(evidence, expected);
+        // A bad value that the lookup reaches still leaves nothing.
+        for japanese in [texts("", "2"), texts("1", " ")] {
+            let bytes = x64(&versions(&[(1033, block(&japanese, &pairs))]));
+            let image = read_bytes(&bytes).unwrap();
+            assert_eq!((image.version, image.evidence), (None, None));
+        }
+
+        // Each text can come from another table, and what was not consulted is
+        // told. The fixed versions fill in nothing.
+        let mut pairs = [(0x0411, 0x04b0); 9];
+        pairs[8] = (0x0407, 0x04b0);
+        let block = info(
+            &fixed(),
+            &[
+                translation(&pairs),
+                strings(&[
+                    table("041104b0", &[("FileVersion", " ")]),
+                    table("040904b0", &[("FileVersion", "2")]),
+                ]),
+            ],
+        );
+        let languages = [(1036, typical()), (1031, block)];
+        let found = read_bytes(&x64(&versions(&languages))).unwrap();
+        let version = found.version.unwrap();
+        assert_eq!(version.product_version, None);
+        assert_eq!(version.file_version.as_deref(), Some("2"));
+        let evidence = found.evidence.unwrap();
+        assert_eq!(evidence.language, 1031);
+        assert!(evidence.other_languages && evidence.more_translations);
+        assert!(!evidence.other_tables);
+        assert_eq!(evidence.tables.len(), 2);
+        assert_eq!(evidence.tables[0].file_version, text(" ", Shown::Blank));
+        assert_eq!(evidence.product_version_from, None);
+        assert_eq!(evidence.file_version_from, Some(1));
+        // An image without a version resource has nothing to tell of.
+        assert_eq!(
+            read_bytes(&image(0x8664, true, None)).unwrap().evidence,
+            None
+        );
+    }
+
+    #[test]
+    fn stored_versions_are_left_out_of_debug_output() {
+        let texts = [("ProductVersion", "secret"), ("FileVersion", "secret\0x")];
+        let block = info(&[], &[strings(&[table("040904b0", &texts)])]);
+        let units = "secret".encode_utf16().collect::<Vec<_>>();
+        let image = read_bytes(&x64(&versions(&[(1033, block)]))).unwrap();
+        let shown = format!("{:?}", image.evidence.unwrap());
+        assert!(shown.contains("units: 6") && shown.contains("trailing: true"));
+        assert!(!shown.contains("secret"), "{shown}");
+        let listed = format!("{units:?}");
+        assert!(!shown.contains(listed.trim_matches(['[', ']'])), "{shown}");
     }
 
     #[test]
