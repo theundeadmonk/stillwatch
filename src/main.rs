@@ -62,7 +62,7 @@ use inspect::{
     Change, Failure, FileFacts, Found, Inspector, Launch, Mode, Reason, Scope, Sighting,
 };
 use lifecycle::{Cleanup, EXTERNAL_STOP, INVALID, Lifecycle};
-use pe::FixedVersions;
+use pe::{FixedVersions, VersionEvidence};
 use permissions::{Permissions, Replacement};
 use registry::Format;
 use std::{
@@ -318,7 +318,11 @@ trait Observer {
     fn retry(&self, route: Route, path: &str, missed: bool) -> bool;
 
     /// Takes one outcome. Returns whether there was no room for it.
-    fn observe(&mut self, outcome: Outcome<'_>) -> bool;
+    ///
+    /// `evidence` is what the version texts of a file inspected were made from,
+    /// unbounded by their limits. There is none for a failed or incomplete
+    /// inspection, or a file without a version resource.
+    fn observe(&mut self, outcome: Outcome<'_>, evidence: Option<&VersionEvidence>) -> bool;
 }
 
 /// Takes nothing, so that nothing is ever missed or read again.
@@ -328,7 +332,7 @@ impl Observer for Unobserved {
     fn retry(&self, _: Route, _: &str, _: bool) -> bool {
         false
     }
-    fn observe(&mut self, _: Outcome<'_>) -> bool {
+    fn observe(&mut self, _: Outcome<'_>, _: Option<&VersionEvidence>) -> bool {
         false
     }
 }
@@ -394,11 +398,12 @@ fn deliver_observed<C: Cleanup>(
             if attempted {
                 // Whether there was room is up to the observer to remember, as
                 // no version was read that the inspector could note as missed.
-                observer.observe(Outcome::Failed {
+                let failed = Outcome::Failed {
                     route,
                     path: &path,
                     reason,
-                });
+                };
+                observer.observe(failed, None);
             }
             warn(pid, &path, reason);
             return false;
@@ -421,7 +426,7 @@ fn deliver_observed<C: Cleanup>(
         } => (Some((path, metadata, *incomplete, facts)), true),
     };
     if let Some((path, metadata, incomplete, facts)) = inspected {
-        let missed = observer.observe(Outcome::Inspected(Inspected {
+        let outcome = Outcome::Inspected(Inspected {
             route,
             path,
             facts,
@@ -432,7 +437,8 @@ fn deliver_observed<C: Cleanup>(
             file_version: metadata.file_version.as_deref(),
             product_version: metadata.product_version.as_deref(),
             fixed: metadata.fixed,
-        }));
+        });
+        let missed = observer.observe(outcome, metadata.evidence.as_deref());
         // A version reported for the first time starts out not missed.
         if missed || again {
             INSPECTOR.with_borrow_mut(|slot| {
@@ -462,7 +468,7 @@ fn deliver_observed<C: Cleanup>(
 /// One tab-separated output line of nine fields, ten in file-permissions
 /// mode or eleven in permissions mode, without a line break.
 fn row(pid: u32, sighting: &Sighting) -> String {
-    let launch = match sighting {
+    let launch: &Launch = match sighting {
         Sighting::Launch(launch) => launch,
         Sighting::Path { path, cached } => {
             let name = path.rsplit('\\').next().unwrap_or_default();
@@ -836,7 +842,7 @@ mod tests {
             tests::{bare, gated, next, reap, snapshot},
         },
         lifecycle::tests::{CONSUMER, Fake, SESSION, calls, running},
-        pe::{fixture_with, le32, listed_fixture},
+        pe::{Reading, fixture_with, le32, listed_fixture},
     };
     use std::{
         cell::Cell,
@@ -865,14 +871,17 @@ mod tests {
         std::thread::scope(|scope| scope.spawn(test).join().unwrap())
     }
 
-    /// Gives each outcome to a closure, and never asks for a file again.
+    /// Gives each outcome to a closure, and never asks for a file again. Only a
+    /// complete inspection may come with evidence.
     struct Taking<F: FnMut(Outcome<'_>) -> bool>(F);
 
     impl<F: FnMut(Outcome<'_>) -> bool> Observer for Taking<F> {
         fn retry(&self, _: Route, _: &str, _: bool) -> bool {
             false
         }
-        fn observe(&mut self, outcome: Outcome<'_>) -> bool {
+        fn observe(&mut self, outcome: Outcome<'_>, evidence: Option<&VersionEvidence>) -> bool {
+            let complete = matches!(&outcome, Outcome::Inspected(seen) if !seen.incomplete);
+            assert!(complete || evidence.is_none());
             self.0(outcome)
         }
     }
@@ -1725,6 +1734,90 @@ mod tests {
         }
     }
 
+    /// Asks for every unchanged file again and hands each outcome to a worker.
+    /// Notes the stored product and file version of each complete inspection.
+    struct Evident(Worker, Vec<Option<[Vec<u16>; 2]>>);
+
+    impl Observer for Evident {
+        fn retry(&self, _: Route, _: &str, _: bool) -> bool {
+            true
+        }
+        fn observe(&mut self, outcome: Outcome<'_>, evidence: Option<&VersionEvidence>) -> bool {
+            self.1.push(evidence.map(|evidence| {
+                let [table] = &evidence.tables[..] else {
+                    panic!("{evidence:?}");
+                };
+                [&table.product_version, &table.file_version].map(|reading| match reading {
+                    Reading::Text(text) => text.units.clone(),
+                    other => panic!("{other:?}"),
+                })
+            }));
+            let missed = self.0.observe(outcome, evidence);
+            assert!(!missed && !self.0.lost());
+            missed
+        }
+    }
+
+    #[test]
+    fn stored_versions_are_lent_whole_while_the_row_and_worker_stay_bounded() {
+        bounded(|| {
+            assert!(install(Inspector::new(Mode::Full)));
+            let folder = Fixture::new("evidence");
+            let file = folder.path("a.exe");
+            let path = file.to_str().unwrap();
+            let padded = format!("{}1.2.3.4.5", " ".repeat(256));
+            let long = "v".repeat(300);
+            let shortened = format!("{}...", "v".repeat(253));
+            let (worker, gate, sunk) = gated(|| Ok(()));
+            drop(gate);
+            let mut observer = Evident(worker, Vec::new());
+            let mut sight = || {
+                let mut out = Vec::new();
+                let lifecycle = Lifecycle::new(NoEtw);
+                deliver_observed(&lifecycle, &mut out, Route::Live, 3, path, &mut observer);
+                let evidence = observer.1.pop().unwrap();
+                assert!(observer.1.is_empty());
+                (String::from_utf8(out).unwrap(), evidence, next(&sunk))
+            };
+            let stored = |product: &str, file: &str| {
+                Some([product, file].map(|text| text.encode_utf16().collect::<Vec<_>>()))
+            };
+
+            let texts = [("ProductVersion", &*padded), ("FileVersion", &*long)];
+            std::fs::write(&file, fixture_with(&texts)).unwrap();
+            let (row, evidence, taken) = sight();
+            assert!(
+                row.ends_with(&format!("\t1.2.3.4.5\t{shortened}\tnew\n")),
+                "{row}"
+            );
+            assert_eq!(evidence, stored(&padded, &long));
+            // The worker gets only what the row shows.
+            let texts =
+                format!("file_version: Some({shortened:?}), product_version: Some(\"1.2.3.4.5\")");
+            assert!(taken.contains(&texts), "{taken}");
+            // An unchanged file that is read again has the same evidence.
+            assert_eq!(sight(), (String::new(), stored(&padded, &long), taken));
+
+            // Each later outcome has only its own evidence.
+            let texts = [("ProductVersion", "2"), ("FileVersion", "2 ")];
+            std::fs::write(&file, fixture_with(&texts)).unwrap();
+            let (row, evidence, _) = sight();
+            assert!(
+                row.ends_with(&format!("\t2\t2\tchanged {shortened} -> 2\n")),
+                "{row}"
+            );
+            assert_eq!(evidence, stored("2", "2 "));
+            std::fs::write(&file, incomplete(0)).unwrap();
+            let (row, evidence, _) = sight();
+            assert!(row.ends_with("\t-\t-\tchanged 2 -> -\n"), "{row}");
+            assert_eq!(evidence, None);
+            std::fs::remove_file(&file).unwrap();
+            let (row, evidence, taken) = sight();
+            assert_eq!((row, evidence), (String::new(), None));
+            assert!(taken.contains("NotFound"), "{taken}");
+        });
+    }
+
     /// Output that fails the test if it is used before the one offer.
     struct AfterOffer<'a, W> {
         offers: &'a Cell<u32>,
@@ -2310,7 +2403,7 @@ mod tests {
     #[test]
     fn full_mode_rows_are_unchanged() {
         let launch = |path: &str, change| {
-            Sighting::Launch(Launch {
+            Sighting::Launch(Box::new(Launch {
                 path: path.into(),
                 metadata: Metadata {
                     arch: Some("x64".into()),
@@ -2319,12 +2412,13 @@ mod tests {
                     product_version: Some("1".into()),
                     file_version: Some("1.0".into()),
                     fixed: Some(LISTED_FIXED),
+                    evidence: None,
                 },
                 change,
                 incomplete: false,
                 permissions: None,
                 replacement: None,
-            })
+            }))
         };
         assert_eq!(
             row(4242, &launch("C:\\T\\a\tb.exe", Change::New)),
@@ -2356,7 +2450,7 @@ mod tests {
         permissions: Permissions,
         replacement: Option<Replacement>,
     ) -> Sighting {
-        Sighting::Launch(Launch {
+        Sighting::Launch(Box::new(Launch {
             path: path.into(),
             metadata: Metadata {
                 arch: Some("x64".into()),
@@ -2365,12 +2459,13 @@ mod tests {
                 product_version: Some(version.into()),
                 file_version: Some(version.into()),
                 fixed: Some(LISTED_FIXED),
+                evidence: None,
             },
             change,
             incomplete: false,
             permissions: Some(permissions),
             replacement,
-        })
+        }))
     }
 
     #[test]
@@ -2406,7 +2501,7 @@ mod tests {
             }
         }
         // An incomplete row, with its version details left out, has ten too.
-        let incomplete = Sighting::Launch(Launch {
+        let incomplete = Sighting::Launch(Box::new(Launch {
             path: "C:\\a.exe".into(),
             metadata: Metadata {
                 arch: Some("x64".into()),
@@ -2415,12 +2510,13 @@ mod tests {
                 product_version: None,
                 file_version: None,
                 fixed: None,
+                evidence: None,
             },
             change: Change::New,
             incomplete: true,
             permissions: Some(Permissions::Unknown),
             replacement: None,
-        });
+        }));
         assert_eq!(
             row(7, &incomplete),
             "7\ta.exe\tC:\\a.exe\tx64\t-\t-\t-\t-\tnew\tfile permissions unknown"

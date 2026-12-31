@@ -164,6 +164,20 @@ version resource embedded in the file; if a version string is absent, the
 numeric fixed version is used instead. Control characters in resource text
 are replaced and each value is limited to 256 characters.
 
+Spaces around a version string are removed before that limit applies, so
+padding neither hides nor cuts a version. A longer one is shown as its first
+253 characters and `...`. A version string can also end in `...` itself, and
+the line does not tell the two apart. Product and company names are cut at
+256 characters without a mark, and spaces before a name count towards them.
+
+While a file is reported, Stillwatch also holds both version strings as they
+are stored, from each string table it looks in, with marks for text that was
+altered for display or looks malformed. This is an internal step: nothing
+prints, saves or otherwise uses them yet, and they are dropped after the
+report. Other languages and string tables are only noted as present. If the
+version data cannot be read completely, as described below, none of it is
+held.
+
 The version resource is resource type 16, ID 1, in the language-neutral
 version if there is one, else US English, else the lowest language ID.
 Strings come from the first of up to eight declared translations that has

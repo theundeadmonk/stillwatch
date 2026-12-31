@@ -54,7 +54,7 @@
 use crate::{
     Inspected, Observer, Outcome, Route,
     inspect::{FileFacts, Reason},
-    pe::FixedVersions,
+    pe::{FixedVersions, VersionEvidence},
 };
 use std::{
     collections::HashSet,
@@ -376,7 +376,8 @@ impl Observer for Worker {
                 || self.recovered.as_ref().is_some_and(unrecovered))
     }
 
-    fn observe(&mut self, outcome: Outcome<'_>) -> bool {
+    /// Takes only the bounded texts, and none of the evidence for them.
+    fn observe(&mut self, outcome: Outcome<'_>, _: Option<&VersionEvidence>) -> bool {
         let offer = match outcome {
             Outcome::Inspected(seen) => self.offer(&seen),
             Outcome::Failed {
